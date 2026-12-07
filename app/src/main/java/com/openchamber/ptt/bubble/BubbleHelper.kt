@@ -19,12 +19,20 @@ import androidx.core.graphics.drawable.IconCompat
 import com.openchamber.ptt.BubbleActivity
 import com.openchamber.ptt.MainActivity
 import com.openchamber.ptt.R
+import com.openchamber.ptt.voice.ResponseFeedState
 
 enum class BubbleAvailability {
     AVAILABLE,
     DISABLED_BY_USER,
     NOTIFICATIONS_DISABLED,
 }
+
+internal data class BubbleContent(
+    val sessionTitle: String,
+    val statusSummary: String,
+    val userPrompt: String?,
+    val agentReply: String?,
+)
 
 object BubbleHelper {
     const val BUBBLE_CHANNEL_ID = "openchamber_ptt_bubble_channel"
@@ -223,5 +231,40 @@ object BubbleHelper {
         bubblePosted = false
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         runCatching { manager.cancel(BUBBLE_NOTIFICATION_ID) }
+    }
+
+    internal fun formatBubbleContent(
+        sessionTitle: String?,
+        statusSummary: String,
+        feed: ResponseFeedState?,
+        userTranscript: String?,
+        lastReply: String? = null,
+    ): BubbleContent {
+        val focused = feed?.focusedResponse
+        val triggerPrompt = focused?.let { item ->
+            val label = item.triggerLabel?.trim()?.takeIf { it.isNotEmpty() }
+            val text = item.triggerText?.trim()?.takeIf { it.isNotEmpty() }
+            when {
+                label != null && text != null -> "$label: $text"
+                text != null -> text
+                label != null -> label
+                else -> null
+            }
+        }
+        val userPrompt = userTranscript?.takeIf { it.isNotBlank() } ?: triggerPrompt
+        val rawReply = lastReply?.takeIf { it.isNotBlank() }
+            ?: focused?.assistantText?.takeIf { it.isNotBlank() }
+        val unreadCount = feed?.unreadQueue?.size ?: 0
+        val agentReply = when {
+            unreadCount > 0 && rawReply != null -> "$unreadCount unread · $rawReply"
+            unreadCount > 0 -> "$unreadCount unread"
+            else -> rawReply
+        }
+        return BubbleContent(
+            sessionTitle = sessionTitle?.trim()?.takeIf { it.isNotEmpty() } ?: "OpenChamber Voice",
+            statusSummary = statusSummary,
+            userPrompt = userPrompt,
+            agentReply = agentReply,
+        )
     }
 }

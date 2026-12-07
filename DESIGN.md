@@ -97,7 +97,7 @@ components:
     textColor: "{colors.deep-pine-ink}"
     typography: "{typography.label}"
     rounded: "{rounded.full}"
-    padding: "6px 12px"
+    padding: "5px 10px"
   button-primary:
     backgroundColor: "{colors.deep-pine-teal}"
     textColor: "{colors.surface-container-lowest}"
@@ -153,13 +153,13 @@ Rules:
 - The Semantic Signal Rule. Saturated `primary`, `tertiary`, and `error` containers belong strictly to live operational state, selected items, and primary CTAs—resting cards stay within neutral `surfaceContainer*` steps.
 - The Dynamic-First Fallback Rule. Components always consume `MaterialTheme.colorScheme` roles rather than raw hex constants so Material You wallpaper theming and dark mode resolve consistently across every screen and sheet.
 - The Scale-Role Discipline Rule. Map every string to a Material 3 `MaterialTheme.typography` role (`sp` scaled) and avoid fixed pixel text sizes or fixed-height wrappers that clip under `font_scale = 1.3`.
-- The Above-the-Fold Instrument Rule. Keep session switching, live PTT capture, and primary audio/voice toggles visible without scrolling in compact portrait and Bubble layouts; relegate deep settings, voice catalogs, and logs to sheets.
+- The Above-the-Fold Instrument Rule. Keep session switching, live PTT capture, and primary audio/voice toggles visible without scrolling in compact portrait and Bubble layouts; relegate quick pickers (`SessionPickerSheet`, Cockpit `VoicePickerSheet`) to `ModalBottomSheet`s and deep multi-tab settings, per-role voice catalogs, telemetry, and live audio diagnostics to full-screen `Scaffold` + `TopAppBar` routes.
 - The Tonal Step Over Shadow Rule. Never stack drop shadows or thick borders on cards, sheets, or list rows; convey separation by stepping one `surfaceContainer*` level up or down.
 Don't:
 - Don't add `material-icons-extended` or third-party icon font dependencies that bloat APK size.
 - Don't replace intrinsic line-height and padding with hardcoded fixed heights that truncate under large system font sizes.
 - Don't add persistent drop shadows to cards/sheets, decorative gradients, or non-Android iOS controls.
-- Don't block the main cockpit with full-screen modal interruptions when an inline banner or `ModalBottomSheet` belongs.
+- Don't block the main cockpit with full-screen modal interruptions when an inline banner or `ModalBottomSheet` quick picker belongs; reserve full-screen `Scaffold` routes for `SettingsScreen`, `VoicePickerScreen`, `VoiceUxLogScreen`, and `AudioDebugScreen`.
 Do:
 - Do keep `>=48dp` minimum touch targets (`heightIn(min = 48.dp)` or `minimumInteractiveComponentSize()`) on every interactive button, chip, slider tick, and list row.
 - (+4 more)

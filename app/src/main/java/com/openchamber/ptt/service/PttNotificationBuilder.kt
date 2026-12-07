@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
 import com.openchamber.ptt.MainActivity
@@ -16,6 +17,22 @@ internal data class PttNotificationActionSpec(
     val labelText: String?,
     val action: String,
     val requestCode: Int,
+)
+
+internal data class RecordingMirrorNotificationSpec(
+    val channelId: String = PttNotificationBuilder.RECORDING_MIRROR_CHANNEL_ID,
+    val notificationId: Int = PttNotificationBuilder.RECORDING_MIRROR_NOTIFICATION_ID,
+    val channelImportance: Int = NotificationManager.IMPORTANCE_DEFAULT,
+    val ongoing: Boolean = false,
+    val localOnly: Boolean = false,
+    val visibility: Int = NotificationCompat.VISIBILITY_PUBLIC,
+    val groupKey: String = PttNotificationBuilder.RECORDING_MIRROR_GROUP,
+    val soundNull: Boolean = true,
+    val vibrationEnabled: Boolean = false,
+    @DrawableRes val actionIconRes: Int = R.drawable.ic_stop,
+    @StringRes val actionTitleRes: Int = R.string.ptt_action_stop_recording,
+    val actionIntentAction: String = RecordingNotificationActionReceiver.ACTION_STOP_RECORDING_MIRROR,
+    val requestCode: Int = PttNotificationBuilder.REQUEST_CODE_STOP_RECORDING_MIRROR,
 )
 
 internal class PttNotificationBuilder(
@@ -42,6 +59,23 @@ internal class PttNotificationBuilder(
             setShowBadge(true)
         }
         notificationManager.createNotificationChannel(alertChannel)
+
+        val mirrorSpec = recordingMirrorSpec()
+        val recordingMirrorChannel = NotificationChannel(
+            mirrorSpec.channelId,
+            context.getString(R.string.ptt_recording_mirror_channel_name),
+            mirrorSpec.channelImportance,
+        ).apply {
+            description = context.getString(R.string.ptt_recording_mirror_channel_desc)
+            if (mirrorSpec.soundNull) {
+                setSound(null, null)
+            }
+            enableVibration(mirrorSpec.vibrationEnabled)
+            enableLights(false)
+            setShowBadge(false)
+            lockscreenVisibility = mirrorSpec.visibility
+        }
+        notificationManager.createNotificationChannel(recordingMirrorChannel)
     }
 
     fun statusTextForState(pttState: PttState): String =
@@ -49,9 +83,10 @@ internal class PttNotificationBuilder(
 
     fun buildNotification(
         pttState: PttState,
-        promotedForStandaloneTts: Boolean,
+        isStandalonePlayback: Boolean,
+        statusTextOverride: String? = null,
     ): Notification {
-        val status = statusTextForState(pttState)
+        val status = statusTextOverride?.takeIf { it.isNotBlank() } ?: statusTextForState(pttState)
         val builder = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_ptt_mic)
             .setContentTitle(context.getString(R.string.ptt_notification_title))
@@ -63,7 +98,7 @@ internal class PttNotificationBuilder(
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
 
-        for (spec in actionsForState(pttState, promotedForStandaloneTts)) {
+        for (spec in actionsForState(pttState, isStandalonePlayback)) {
             val label = spec.labelText ?: spec.labelRes?.let { context.getString(it) }.orEmpty()
             builder.addAction(
                 0,
@@ -77,11 +112,12 @@ internal class PttNotificationBuilder(
 
     fun notifyServiceState(
         pttState: PttState,
-        promotedForStandaloneTts: Boolean,
+        isStandalonePlayback: Boolean,
+        statusTextOverride: String? = null,
     ) {
         notificationManager.notify(
             NOTIFICATION_ID,
-            buildNotification(pttState, promotedForStandaloneTts),
+            buildNotification(pttState, isStandalonePlayback, statusTextOverride),
         )
     }
 
@@ -104,6 +140,53 @@ internal class PttNotificationBuilder(
 
     fun cancelPermissionAlertNotification() {
         runCatching { notificationManager.cancel(ALERT_NOTIFICATION_ID) }
+    }
+
+    fun buildRecordingMirrorNotification(sessionTitle: String?): Notification {
+        val spec = recordingMirrorSpec()
+        val body = sessionTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: context.getString(R.string.ptt_recording_mirror_body_fallback)
+        val stopIntent = Intent(context, RecordingNotificationActionReceiver::class.java)
+            .setAction(spec.actionIntentAction)
+        val stopPendingIntent = PendingIntent.getBroadcast(
+            context,
+            spec.requestCode,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        // Intentionally omit setCategory(CATEGORY_SERVICE) and setSilent(true) so smartwatch
+        // companions (e.g. Garmin Connect) mirror the notification and its Stop action.
+        return NotificationCompat.Builder(context, spec.channelId)
+            .setSmallIcon(R.drawable.ic_ptt_mic)
+            .setContentTitle(context.getString(R.string.ptt_recording_mirror_title))
+            .setContentText(body)
+            .setContentIntent(mainActivityPendingIntent())
+            .setOngoing(spec.ongoing)
+            .setLocalOnly(spec.localOnly)
+            .setVisibility(spec.visibility)
+            .setGroup(spec.groupKey)
+            .setAutoCancel(false)
+            .addAction(
+                spec.actionIconRes,
+                context.getString(spec.actionTitleRes),
+                stopPendingIntent,
+            )
+            .build()
+    }
+
+    fun postRecordingMirrorNotification(sessionTitle: String?) {
+        val spec = recordingMirrorSpec()
+        runCatching {
+            notificationManager.notify(
+                spec.notificationId,
+                buildRecordingMirrorNotification(sessionTitle),
+            )
+        }
+    }
+
+    fun cancelRecordingMirrorNotification() {
+        val spec = recordingMirrorSpec()
+        runCatching { notificationManager.cancel(spec.notificationId) }
     }
 
     private fun mainActivityPendingIntent(): PendingIntent =
@@ -131,8 +214,11 @@ internal class PttNotificationBuilder(
     companion object {
         const val NOTIFICATION_CHANNEL_ID = "openchamber_ptt_channel"
         const val ALERT_NOTIFICATION_CHANNEL_ID = "openchamber_ptt_alerts_channel"
+        const val RECORDING_MIRROR_CHANNEL_ID = "openchamber_ptt_recording_mirror_v1"
         const val NOTIFICATION_ID = 1001
         const val ALERT_NOTIFICATION_ID = 1002
+        const val RECORDING_MIRROR_NOTIFICATION_ID = 1004
+        const val RECORDING_MIRROR_GROUP = "openchamber_ptt_recording_mirror"
 
         const val REQUEST_CODE_ARM = 2001
         const val REQUEST_CODE_DISARM = 2002
@@ -141,6 +227,10 @@ internal class PttNotificationBuilder(
         const val REQUEST_CODE_DISCARD = 2005
         const val REQUEST_CODE_COMMIT_DRAFT = 2006
         const val REQUEST_CODE_PULL_BACK = 2007
+        const val REQUEST_CODE_STOP_RECORDING_MIRROR = 2008
+
+        internal fun recordingMirrorSpec(): RecordingMirrorNotificationSpec =
+            RecordingMirrorNotificationSpec()
 
         @StringRes
         internal fun statusTextResForState(pttState: PttState): Int = when (pttState) {
@@ -160,7 +250,7 @@ internal class PttNotificationBuilder(
 
         internal fun actionsForState(
             pttState: PttState,
-            promotedForStandaloneTts: Boolean,
+            isStandalonePlayback: Boolean,
         ): List<PttNotificationActionSpec> = when (pttState) {
             PttState.DISARMED -> listOf(
                 PttNotificationActionSpec(
@@ -168,6 +258,21 @@ internal class PttNotificationBuilder(
                     labelText = null,
                     action = PttForegroundService.ACTION_ARM,
                     requestCode = REQUEST_CODE_ARM,
+                ),
+            )
+
+            PttState.ARMED_IDLE -> listOf(
+                PttNotificationActionSpec(
+                    labelRes = R.string.ptt_action_talk,
+                    labelText = null,
+                    action = PttForegroundService.ACTION_TOGGLE_PTT,
+                    requestCode = REQUEST_CODE_TOGGLE,
+                ),
+                PttNotificationActionSpec(
+                    labelRes = R.string.ptt_action_disarm,
+                    labelText = null,
+                    action = PttForegroundService.ACTION_DISARM,
+                    requestCode = REQUEST_CODE_DISARM,
                 ),
             )
 
@@ -189,6 +294,18 @@ internal class PttNotificationBuilder(
                     labelText = null,
                     action = PttForegroundService.ACTION_DISCARD_CAPTURE,
                     requestCode = REQUEST_CODE_DISCARD,
+                ),
+            )
+
+            PttState.TRANSCRIBING_SEND,
+            PttState.TRANSCRIBING_STAGE,
+            PttState.WAITING_AGENT,
+            -> listOf(
+                PttNotificationActionSpec(
+                    labelRes = R.string.ptt_action_disarm,
+                    labelText = null,
+                    action = PttForegroundService.ACTION_DISARM,
+                    requestCode = REQUEST_CODE_DISARM,
                 ),
             )
 
@@ -230,16 +347,16 @@ internal class PttNotificationBuilder(
                 ),
             )
 
-            else -> buildList {
+            PttState.SPEAKING_TTS -> buildList {
                 add(
                     PttNotificationActionSpec(
-                        labelRes = if (pttState == PttState.SPEAKING_TTS) null else R.string.ptt_action_talk,
-                        labelText = if (pttState == PttState.SPEAKING_TTS) "Stop" else null,
+                        labelRes = null,
+                        labelText = "Stop",
                         action = PttForegroundService.ACTION_TOGGLE_PTT,
                         requestCode = REQUEST_CODE_TOGGLE,
                     ),
                 )
-                if (!promotedForStandaloneTts) {
+                if (!isStandalonePlayback) {
                     add(
                         PttNotificationActionSpec(
                             labelRes = R.string.ptt_action_disarm,
@@ -250,6 +367,23 @@ internal class PttNotificationBuilder(
                     )
                 }
             }
+
+            PttState.PERMISSION_BLOCKED,
+            PttState.ERROR,
+            -> listOf(
+                PttNotificationActionSpec(
+                    labelRes = R.string.ptt_action_arm,
+                    labelText = null,
+                    action = PttForegroundService.ACTION_ARM,
+                    requestCode = REQUEST_CODE_ARM,
+                ),
+                PttNotificationActionSpec(
+                    labelRes = R.string.ptt_action_disarm,
+                    labelText = null,
+                    action = PttForegroundService.ACTION_DISARM,
+                    requestCode = REQUEST_CODE_DISARM,
+                ),
+            )
         }
     }
 }

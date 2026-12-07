@@ -1,8 +1,14 @@
 package com.openchamber.ptt.service
 
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.support.v4.media.session.PlaybackStateCompat
 import com.openchamber.ptt.audio.ScoDropEvent
 import com.openchamber.ptt.audio.ScoDropSource
+import com.openchamber.ptt.audio.TelecomHangupAction
+import com.openchamber.ptt.audio.VolumeKeyEpisode
 import com.openchamber.ptt.storage.PinnedSession
+import com.openchamber.ptt.tts.VoiceRole
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -30,6 +36,22 @@ class PttForegroundServiceHelpersTest {
         assertEquals(
             "Tool permission needed on screen for unknown",
             PttForegroundService.formatPermissionAlertSpeech("   "),
+        )
+    }
+
+    @Test
+    fun `previewSampleTextForRole returns concise role-appropriate phrases`() {
+        assertEquals(
+            "Build succeeded cleanly. Ready for your next prompt.",
+            PttForegroundService.previewSampleTextForRole(VoiceRole.AGENT),
+        )
+        assertEquals(
+            "Switched to Spoken mode and Balanced detail.",
+            PttForegroundService.previewSampleTextForRole(VoiceRole.OPERATOR),
+        )
+        assertEquals(
+            "Summarizing.",
+            PttForegroundService.previewSampleTextForRole(VoiceRole.CUE),
         )
     }
 
@@ -147,6 +169,18 @@ class PttForegroundServiceHelpersTest {
             event = PttEvent.DiscardCapture,
             effects = emptyList(),
         )
+        val transportInterruptedToIdle = PttTransition(
+            previous = PttState.SPEAKING_TTS,
+            current = PttState.ARMED_IDLE,
+            event = PttEvent.PlaybackInterruptedByTransport,
+            effects = emptyList(),
+        )
+        val transportInterruptedToDraft = PttTransition(
+            previous = PttState.STAGED_DRAFT_SPEAKING,
+            current = PttState.STAGED_DRAFT,
+            event = PttEvent.PlaybackInterruptedByTransport,
+            effects = emptyList(),
+        )
         val whileRecording = PttTransition(
             previous = PttState.ARMED_IDLE,
             current = PttState.RECORDING,
@@ -157,9 +191,81 @@ class PttForegroundServiceHelpersTest {
         assertFalse(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(armFromDisarmed))
         assertFalse(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(bargeInToIdle))
         assertFalse(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(bargeInToDraft))
+        assertFalse(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(transportInterruptedToIdle))
+        assertFalse(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(transportInterruptedToDraft))
         assertTrue(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(ttsDoneToIdle))
         assertTrue(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(discardToDraft))
         assertFalse(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(whileRecording))
+    }
+
+    @Test
+    fun `resolveForegroundServiceType omits MICROPHONE in DISARMED or standalone TTS mode`() {
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            PttForegroundService.resolveForegroundServiceType(
+                state = PttState.DISARMED,
+                isStandalonePlayback = false,
+                hasRecordAudioPermission = true,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            ),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            PttForegroundService.resolveForegroundServiceType(
+                state = PttState.SPEAKING_TTS,
+                isStandalonePlayback = true,
+                hasRecordAudioPermission = true,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            ),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            PttForegroundService.resolveForegroundServiceType(
+                state = PttState.RECORDING,
+                isStandalonePlayback = false,
+                hasRecordAudioPermission = true,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            ),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            PttForegroundService.resolveForegroundServiceType(
+                state = PttState.ARMED_IDLE,
+                isStandalonePlayback = false,
+                hasRecordAudioPermission = false,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            ),
+        )
+    }
+
+    @Test
+    fun `arm during standalone SPEAKING_TTS preserves isStandalonePlayback and MEDIA_PLAYBACK-only FGS type`() {
+        val stateMachine = PttStateMachine()
+        val started = stateMachine.dispatch(PttEvent.PlayLastReply)
+        assertEquals(PttState.SPEAKING_TTS, started.current)
+        assertTrue(started.isStandalonePlayback)
+        assertTrue(stateMachine.isStandalonePlayback)
+
+        val armAttempt = stateMachine.dispatch(PttEvent.Arm(hasPersistedDraft = false))
+        assertEquals(PttState.SPEAKING_TTS, armAttempt.current)
+        assertFalse(armAttempt.changed)
+        assertTrue(armAttempt.isStandalonePlayback)
+        assertTrue(stateMachine.isStandalonePlayback)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            PttForegroundService.resolveForegroundServiceType(
+                state = stateMachine.currentState,
+                isStandalonePlayback = stateMachine.isStandalonePlayback,
+                hasRecordAudioPermission = true,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            ),
+        )
+
+        val stopped = stateMachine.dispatch(PttEvent.SingleTap)
+        assertEquals(PttState.DISARMED, stopped.current)
+        assertFalse(stopped.isStandalonePlayback)
+        assertFalse(stateMachine.isStandalonePlayback)
+        assertTrue(PttEffect.StopStandaloneForeground in stopped.effects)
     }
 
     @Test
@@ -185,11 +291,11 @@ class PttForegroundServiceHelpersTest {
             PttForegroundService.resolveScoDropAction(PttState.RECORDING, btButtonDrop),
         )
         assertEquals(
-            PttForegroundService.ScoDropAction.TRIGGER_BARGE_IN,
+            PttForegroundService.ScoDropAction.RELEASE_ONLY,
             PttForegroundService.resolveScoDropAction(PttState.SPEAKING_TTS, btButtonDrop),
         )
         assertEquals(
-            PttForegroundService.ScoDropAction.TRIGGER_BARGE_IN,
+            PttForegroundService.ScoDropAction.RELEASE_ONLY,
             PttForegroundService.resolveScoDropAction(PttState.STAGED_DRAFT_SPEAKING, btButtonDrop),
         )
         assertEquals(
@@ -207,6 +313,55 @@ class PttForegroundServiceHelpersTest {
         assertEquals(
             PttForegroundService.ScoDropAction.IGNORE,
             PttForegroundService.resolveScoDropAction(PttState.ARMED_IDLE, focusInterrupted),
+        )
+    }
+
+    @Test
+    fun `eventForTelecomHangupAction maps QUICK_SEND, SEND_IMMEDIATELY, and STAGE_DRAFT cleanly`() {
+        assertEquals(
+            PttEvent.SingleTap,
+            PttForegroundService.eventForTelecomHangupAction(TelecomHangupAction.QUICK_SEND),
+        )
+        assertEquals(
+            PttEvent.SendCaptureImmediately,
+            PttForegroundService.eventForTelecomHangupAction(TelecomHangupAction.SEND_IMMEDIATELY),
+        )
+        assertEquals(
+            PttEvent.StageCapture,
+            PttForegroundService.eventForTelecomHangupAction(TelecomHangupAction.STAGE_DRAFT),
+        )
+    }
+
+    @Test
+    fun `volumeEpisodeForState and resolveMediaSessionPlaybackState enforce screen-off draft routing`() {
+        assertEquals(VolumeKeyEpisode.RECORDING, PttForegroundService.volumeEpisodeForState(PttState.RECORDING))
+        assertEquals(VolumeKeyEpisode.DRAFT, PttForegroundService.volumeEpisodeForState(PttState.STAGED_DRAFT))
+        assertEquals(VolumeKeyEpisode.DRAFT, PttForegroundService.volumeEpisodeForState(PttState.STAGED_DRAFT_SPEAKING))
+        assertEquals(VolumeKeyEpisode.NONE, PttForegroundService.volumeEpisodeForState(PttState.ARMED_IDLE))
+
+        assertEquals(
+            PlaybackStateCompat.STATE_PAUSED,
+            PttForegroundService.resolveMediaSessionPlaybackState(
+                pttState = PttState.STAGED_DRAFT,
+                isScreenOff = false,
+                draftVolumeEnabled = true,
+            ),
+        )
+        assertEquals(
+            PlaybackStateCompat.STATE_PAUSED,
+            PttForegroundService.resolveMediaSessionPlaybackState(
+                pttState = PttState.STAGED_DRAFT,
+                isScreenOff = true,
+                draftVolumeEnabled = false,
+            ),
+        )
+        assertEquals(
+            PlaybackStateCompat.STATE_PLAYING,
+            PttForegroundService.resolveMediaSessionPlaybackState(
+                pttState = PttState.STAGED_DRAFT,
+                isScreenOff = true,
+                draftVolumeEnabled = true,
+            ),
         )
     }
 }

@@ -5,14 +5,8 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.util.Log
 import androidx.annotation.RawRes
 import com.openchamber.ptt.R
-import java.io.ByteArrayOutputStream
-import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -55,21 +49,29 @@ class EarconPlayer internal constructor(
     @Suppress("unused") private val streamType: Int = AudioManager.STREAM_MUSIC,
     private val volumePercent: Int = DEFAULT_VOLUME_PERCENT,
     private val useCommunicationUsage: () -> Boolean = { false },
+    private val onCuePlaybackStarted: ((durationMs: Int, useCommunicationUsage: Boolean) -> Unit)? = null,
+    private val onCuePlaybackStopped: ((useCommunicationUsage: Boolean) -> Unit)? = null,
     private val clipObserver: ((Earcon, DecodedClip) -> Unit)? = null,
     private val playbackSpecObserver: ((Earcon, PlaybackSpec) -> Unit)? = null,
+    private val customClipObserver: ((String?, PcmClip, PlaybackSpec) -> Unit)? = null,
 ) {
     constructor(
         context: Context? = null,
         streamType: Int = AudioManager.STREAM_MUSIC,
         volumePercent: Int = DEFAULT_VOLUME_PERCENT,
         useCommunicationUsage: () -> Boolean = { false },
+        onCuePlaybackStarted: ((durationMs: Int, useCommunicationUsage: Boolean) -> Unit)? = null,
+        onCuePlaybackStopped: ((useCommunicationUsage: Boolean) -> Unit)? = null,
     ) : this(
         context = context,
         streamType = streamType,
         volumePercent = volumePercent,
         useCommunicationUsage = useCommunicationUsage,
+        onCuePlaybackStarted = onCuePlaybackStarted,
+        onCuePlaybackStopped = onCuePlaybackStopped,
         clipObserver = null,
         playbackSpecObserver = null,
+        customClipObserver = null,
     )
 
     private val appContext = context?.applicationContext
@@ -89,6 +91,13 @@ class EarconPlayer internal constructor(
     }
     private var activeTrack: AudioTrack? = null
     private var activeReleaseFuture: ScheduledFuture<*>? = null
+    private var activeEarcon: Earcon? = null
+    private var activeKeepTag: String? = null
+    private var stopGeneration: Long = 0L
+    private var playSeq: Long = 0L
+    private var activePlaySeq: Long = 0L
+    private var cueActive: Boolean = false
+    private var activeUseCommunication: Boolean = false
     private val decodedClips = ConcurrentHashMap<Earcon, DecodedClip>()
 
     @Volatile
@@ -106,19 +115,104 @@ class EarconPlayer internal constructor(
 
     fun play(earcon: Earcon) {
         val useCommunication = useCommunicationUsage()
+        val estimatedDurationMs = decodedClips[earcon]?.durationMs ?: toneSpecFor(earcon).durationMs
+        val prevStopped: StoppedCueState
+        val myStopGeneration: Long
+        val myPlaySeq: Long
         val exec = synchronized(lock) {
             if (released) return
-            stopActiveTrackLocked()
-            playExecutor
-        } ?: return
+            val executor = playExecutor ?: return
+            prevStopped = stopActiveTrackLocked()
+            activeEarcon = earcon
+            activeKeepTag = null
+            cueActive = true
+            activeUseCommunication = useCommunication
+            myStopGeneration = stopGeneration
+            myPlaySeq = ++playSeq
+            activePlaySeq = myPlaySeq
+            executor
+        }
 
-        exec.execute {
-            if (released) return@execute
-            val clip = decodedClips[earcon] ?: appContext?.let { ctx ->
-                decodeRawOgg(ctx, rawResFor(earcon))?.also { decodedClips.putIfAbsent(earcon, it) }
-            } ?: synthesizeFallbackClip(earcon)
-            clipObserver?.invoke(earcon, clip)
-            playClip(earcon, clip, useCommunication)
+        if (prevStopped.wasActive) {
+            onCuePlaybackStopped?.invoke(prevStopped.useCommunication)
+        }
+        onCuePlaybackStarted?.invoke(estimatedDurationMs, useCommunication)
+
+        try {
+            exec.execute {
+                val stillValid = synchronized(lock) { !released && stopGeneration == myStopGeneration }
+                if (!stillValid) {
+                    notifyStoppedIfCurrentPlay(myStopGeneration, myPlaySeq)
+                    return@execute
+                }
+                val clip = decodedClips[earcon] ?: appContext?.let { ctx ->
+                    decodeRawOgg(ctx, rawResFor(earcon), myStopGeneration)?.also { decodedClips.putIfAbsent(earcon, it) }
+                } ?: synthesizeFallbackClip(earcon)
+                val activeForPlay = synchronized(lock) { !released && stopGeneration == myStopGeneration }
+                if (!activeForPlay) {
+                    notifyStoppedIfCurrentPlay(myStopGeneration, myPlaySeq)
+                    return@execute
+                }
+                clipObserver?.invoke(earcon, clip)
+                playClip(earcon, earcon.cueName, clip, useCommunication, myStopGeneration, myPlaySeq)
+            }
+        } catch (_: Throwable) {
+            notifyStoppedIfCurrentPlay(myStopGeneration, myPlaySeq)
+        }
+    }
+
+    fun playCustomClip(clip: PcmClip, keepTag: String? = null) {
+        if (clip.pcmBytes.isEmpty()) return
+        val useCommunication = useCommunicationUsage()
+        val durationMs = clip.durationMs.coerceAtLeast(20)
+        val prevStopped: StoppedCueState
+        val myStopGeneration: Long
+        val myPlaySeq: Long
+        val exec = synchronized(lock) {
+            if (released) return
+            val executor = playExecutor ?: return
+            prevStopped = stopActiveTrackLocked()
+            activeEarcon = null
+            activeKeepTag = keepTag
+            cueActive = true
+            activeUseCommunication = useCommunication
+            myStopGeneration = stopGeneration
+            myPlaySeq = ++playSeq
+            activePlaySeq = myPlaySeq
+            executor
+        }
+
+        if (prevStopped.wasActive) {
+            onCuePlaybackStopped?.invoke(prevStopped.useCommunication)
+        }
+        onCuePlaybackStarted?.invoke(durationMs, useCommunication)
+
+        val decoded = DecodedClip(
+            pcmBytes = clip.pcmBytes,
+            sampleRateHz = clip.sampleRateHz.coerceAtLeast(8_000),
+            channelCount = clip.channelCount.coerceIn(1, 2),
+            durationMs = durationMs,
+        )
+
+        try {
+            exec.execute {
+                val activeForPlay = synchronized(lock) { !released && stopGeneration == myStopGeneration }
+                if (!activeForPlay) {
+                    notifyStoppedIfCurrentPlay(myStopGeneration, myPlaySeq)
+                    return@execute
+                }
+                customClipObserver?.invoke(keepTag, clip, playbackSpecFor(useCommunication))
+                playClip(
+                    earcon = null,
+                    keepTag = keepTag,
+                    clip = decoded,
+                    useCommunication = useCommunication,
+                    myStopGeneration = myStopGeneration,
+                    myPlaySeq = myPlaySeq,
+                )
+            }
+        } catch (_: Throwable) {
+            notifyStoppedIfCurrentPlay(myStopGeneration, myPlaySeq)
         }
     }
 
@@ -128,19 +222,48 @@ class EarconPlayer internal constructor(
         return true
     }
 
+    fun stop() {
+        val stopped = synchronized(lock) {
+            stopGeneration += 1L
+            stopActiveTrackLocked()
+        }
+        if (stopped.wasActive) {
+            onCuePlaybackStopped?.invoke(stopped.useCommunication)
+        }
+    }
+
+    fun stopUnless(keep: Earcon) {
+        val stopped = synchronized(lock) {
+            if (activeEarcon == keep || activeKeepTag == keep.cueName) {
+                StoppedCueState(wasActive = false, useCommunication = false)
+            } else {
+                stopGeneration += 1L
+                stopActiveTrackLocked()
+            }
+        }
+        if (stopped.wasActive) {
+            onCuePlaybackStopped?.invoke(stopped.useCommunication)
+        }
+    }
+
     fun release() {
         val preloadToShutdown: ExecutorService?
         val playToShutdown: ExecutorService?
         val schedulerToShutdown: ScheduledExecutorService?
+        val stopped: StoppedCueState
         synchronized(lock) {
             released = true
+            stopGeneration += 1L
             preloadToShutdown = preloadExecutor
             preloadExecutor = null
             playToShutdown = playExecutor
             playExecutor = null
             schedulerToShutdown = releaseScheduler
             releaseScheduler = null
-            stopActiveTrackLocked()
+            stopped = stopActiveTrackLocked()
+        }
+        if (stopped.wasActive) {
+            onCuePlaybackStopped?.invoke(stopped.useCommunication)
         }
         runCatching { preloadToShutdown?.shutdownNow() }
         runCatching { playToShutdown?.shutdownNow() }
@@ -148,15 +271,38 @@ class EarconPlayer internal constructor(
         decodedClips.clear()
     }
 
-    private fun stopActiveTrackLocked() {
+    private fun notifyStoppedIfCurrentPlay(
+        expectedStopGen: Long,
+        expectedPlaySeq: Long,
+    ) {
+        val stopped = synchronized(lock) {
+            if (stopGeneration == expectedStopGen && activePlaySeq == expectedPlaySeq && cueActive) {
+                stopActiveTrackLocked()
+            } else {
+                StoppedCueState(wasActive = false, useCommunication = false)
+            }
+        }
+        if (stopped.wasActive) {
+            onCuePlaybackStopped?.invoke(stopped.useCommunication)
+        }
+    }
+
+    private fun stopActiveTrackLocked(): StoppedCueState {
         activeReleaseFuture?.cancel(false)
         activeReleaseFuture = null
+        activeEarcon = null
+        activeKeepTag = null
         val prev = activeTrack
         activeTrack = null
+        val wasCueActive = cueActive
+        val wasUseComm = activeUseCommunication
+        cueActive = false
+        activeUseCommunication = false
         if (prev != null) {
             runCatching { prev.stop() }
             runCatching { prev.release() }
         }
+        return StoppedCueState(wasActive = wasCueActive, useCommunication = wasUseComm)
     }
 
     private fun synthesizeFallbackClip(earcon: Earcon): DecodedClip {
@@ -187,13 +333,19 @@ class EarconPlayer internal constructor(
     }
 
     private fun playClip(
-        earcon: Earcon,
+        earcon: Earcon?,
+        keepTag: String?,
         clip: DecodedClip,
         useCommunication: Boolean,
+        myStopGeneration: Long,
+        myPlaySeq: Long,
     ) {
-        if (clip.pcmBytes.isEmpty()) return
+        if (clip.pcmBytes.isEmpty()) {
+            notifyStoppedIfCurrentPlay(myStopGeneration, myPlaySeq)
+            return
+        }
         val spec = playbackSpecFor(useCommunication)
-        playbackSpecObserver?.invoke(earcon, spec)
+        earcon?.let { playbackSpecObserver?.invoke(it, spec) }
         val channelMask = if (clip.channelCount >= 2) {
             AudioFormat.CHANNEL_OUT_STEREO
         } else {
@@ -217,15 +369,28 @@ class EarconPlayer internal constructor(
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .setBufferSizeInBytes(clip.pcmBytes.size)
                 .build()
-        }.getOrNull() ?: return
+        }.getOrNull()
+        if (track == null) {
+            notifyStoppedIfCurrentPlay(myStopGeneration, myPlaySeq)
+            return
+        }
 
         val scheduler = synchronized(lock) {
-            if (released) {
+            if (released || stopGeneration != myStopGeneration || activePlaySeq != myPlaySeq) {
                 runCatching { track.release() }
                 return
             }
-            stopActiveTrackLocked()
+            activeReleaseFuture?.cancel(false)
+            activeReleaseFuture = null
+            activeTrack?.let { prev ->
+                runCatching { prev.stop() }
+                runCatching { prev.release() }
+            }
+            activeEarcon = earcon
+            activeKeepTag = keepTag
             activeTrack = track
+            cueActive = true
+            activeUseCommunication = useCommunication
             releaseScheduler
         }
 
@@ -240,13 +405,37 @@ class EarconPlayer internal constructor(
         }
 
         if (!started || scheduler == null) {
-            synchronized(lock) {
+            val stopped = synchronized(lock) {
                 if (activeTrack === track) {
-                    activeTrack = null
+                    stopActiveTrackLocked()
+                } else {
+                    StoppedCueState(wasActive = false, useCommunication = false)
                 }
             }
             runCatching { track.stop() }
             runCatching { track.release() }
+            if (stopped.wasActive) {
+                onCuePlaybackStopped?.invoke(stopped.useCommunication)
+            }
+            return
+        }
+
+        val stillActive = synchronized(lock) {
+            !released && activeTrack === track && stopGeneration == myStopGeneration && activePlaySeq == myPlaySeq
+        }
+        if (!stillActive) {
+            val stopped = synchronized(lock) {
+                if (activeTrack === track) {
+                    stopActiveTrackLocked()
+                } else {
+                    StoppedCueState(wasActive = false, useCommunication = false)
+                }
+            }
+            runCatching { track.stop() }
+            runCatching { track.release() }
+            if (stopped.wasActive) {
+                onCuePlaybackStopped?.invoke(stopped.useCommunication)
+            }
             return
         }
 
@@ -254,157 +443,82 @@ class EarconPlayer internal constructor(
         val future = runCatching {
             scheduler.schedule(
                 {
-                    synchronized(lock) {
+                    var stoppedUseComm = false
+                    val shouldNotifyStop = synchronized(lock) {
                         if (activeTrack === track) {
                             activeTrack = null
                             activeReleaseFuture = null
+                            activeEarcon = null
+                            activeKeepTag = null
+                            val wasCueActive = cueActive
+                            stoppedUseComm = activeUseCommunication
+                            cueActive = false
+                            activeUseCommunication = false
+                            wasCueActive
+                        } else {
+                            false
                         }
                     }
                     runCatching { track.stop() }
                     runCatching { track.release() }
+                    if (shouldNotifyStop) {
+                        onCuePlaybackStopped?.invoke(stoppedUseComm)
+                    }
                 },
                 delayMs,
                 TimeUnit.MILLISECONDS,
             )
         }.getOrNull()
 
+        if (future == null) {
+            val stopped = synchronized(lock) {
+                if (activeTrack === track) {
+                    stopActiveTrackLocked()
+                } else {
+                    StoppedCueState(wasActive = false, useCommunication = false)
+                }
+            }
+            runCatching { track.stop() }
+            runCatching { track.release() }
+            if (stopped.wasActive) {
+                onCuePlaybackStopped?.invoke(stopped.useCommunication)
+            }
+            return
+        }
+
         synchronized(lock) {
             if (activeTrack === track) {
                 activeReleaseFuture = future
             } else {
-                future?.cancel(false)
+                future.cancel(false)
             }
         }
     }
 
-    private fun decodeRawOgg(context: Context, @RawRes resId: Int): DecodedClip? {
-        val extractor = MediaExtractor()
-        var codec: MediaCodec? = null
-        return try {
-            context.resources.openRawResourceFd(resId).use { afd ->
-                extractor.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-            }
-            var audioTrackIndex = -1
-            var inputFormat: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    inputFormat = fmt
-                    break
-                }
-            }
-            if (audioTrackIndex < 0 || inputFormat == null) return null
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return null
-            extractor.selectTrack(audioTrackIndex)
-
-            var sampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            } else {
-                44_100
-            }
-            var channelCount = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            } else {
-                1
-            }
-
-            codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(inputFormat, null, null, 0)
-            codec.start()
-
-            val pcmOut = ByteArrayOutputStream()
-            val bufferInfo = MediaCodec.BufferInfo()
-            var sawInputEos = false
-            var sawOutputEos = false
-
-            while (!sawOutputEos && !released) {
-                if (!sawInputEos) {
-                    val inIdx = codec.dequeueInputBuffer(10_000L)
-                    if (inIdx >= 0) {
-                        val inputBuffer = codec.getInputBuffer(inIdx)
-                        if (inputBuffer != null) {
-                            val sampleSize = extractor.readSampleData(inputBuffer, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(
-                                    inIdx,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                                )
-                                sawInputEos = true
-                            } else {
-                                val pts = extractor.sampleTime.coerceAtLeast(0L)
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
-                                extractor.advance()
-                            }
-                        }
-                    }
-                }
-
-                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val outFmt = codec.outputFormat
-                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        }
-                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        }
-                    }
-                    outIdx >= 0 -> {
-                        val outBuffer = codec.getOutputBuffer(outIdx)
-                        if (outBuffer != null && bufferInfo.size > 0) {
-                            outBuffer.position(bufferInfo.offset)
-                            outBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                            val chunk = ByteArray(bufferInfo.size)
-                            outBuffer.get(chunk)
-                            // Ensure little-endian PCM16 order if platform buffer used big-endian
-                            if (outBuffer.order() == ByteOrder.BIG_ENDIAN) {
-                                var i = 0
-                                while (i + 1 < chunk.size) {
-                                    val tmp = chunk[i]
-                                    chunk[i] = chunk[i + 1]
-                                    chunk[i + 1] = tmp
-                                    i += 2
-                                }
-                            }
-                            pcmOut.write(chunk)
-                        }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            sawOutputEos = true
-                        }
-                    }
-                }
-            }
-
-            val pcmBytes = pcmOut.toByteArray()
-            if (pcmBytes.isEmpty()) return null
-            val bytesPerSecond = sampleRate * channelCount.coerceAtLeast(1) * 2
-            val durationMs = if (bytesPerSecond > 0) {
-                ((pcmBytes.size * 1000L) / bytesPerSecond).toInt().coerceAtLeast(20)
-            } else {
-                250
-            }
-            DecodedClip(
-                pcmBytes = pcmBytes,
-                sampleRateHz = sampleRate,
-                channelCount = channelCount.coerceIn(1, 2),
-                durationMs = durationMs,
-            )
-        } catch (t: Throwable) {
-            runCatching { Log.w(TAG, "Failed decoding earcon raw resource $resId; using fallback tone", t) }
-            null
-        } finally {
-            runCatching { codec?.stop() }
-            runCatching { codec?.release() }
-            runCatching { extractor.release() }
-        }
+    private fun decodeRawOgg(
+        context: Context,
+        @RawRes resId: Int,
+        expectedStopGeneration: Long? = null,
+    ): DecodedClip? {
+        val pcmClip = AudioCodecDecoder.decodeRawResource(
+            context = context,
+            resId = resId,
+            shouldStop = {
+                released || (expectedStopGeneration != null && synchronized(lock) { stopGeneration != expectedStopGeneration })
+            },
+        ) ?: return null
+        return DecodedClip(
+            pcmBytes = pcmClip.pcmBytes,
+            sampleRateHz = pcmClip.sampleRateHz,
+            channelCount = pcmClip.channelCount.coerceIn(1, 2),
+            durationMs = pcmClip.durationMs.coerceAtLeast(20),
+        )
     }
+
+    private data class StoppedCueState(
+        val wasActive: Boolean,
+        val useCommunication: Boolean,
+    )
 
     internal data class DecodedClip(
         val pcmBytes: ByteArray,
@@ -424,7 +538,6 @@ class EarconPlayer internal constructor(
     )
 
     companion object {
-        private const val TAG = "EarconPlayer"
         private const val DEFAULT_VOLUME_PERCENT = 85
         private const val SYNTH_SAMPLE_RATE_HZ = 16_000
 

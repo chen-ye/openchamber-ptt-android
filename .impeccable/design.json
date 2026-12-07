@@ -174,19 +174,19 @@
       },
       "title": {
         "displayName": "Title",
-        "purpose": "Sheet headers, Hero PTT primary label, SessionPill title, and Markdown H1/H2."
+        "purpose": "TopAppBar titles, sheet headers, Hero PTT primary label, SessionPill title, and Markdown H1/H2."
       },
       "body": {
         "displayName": "Body",
-        "purpose": "List item labels, transcript prompts, Markdown replies, and helper subtitles."
+        "purpose": "List item labels, settings row titles, transcript prompts, Markdown replies, and helper subtitles."
       },
       "label": {
         "displayName": "Label",
-        "purpose": "Status pills, action buttons, slider ticks, and compact metadata badges."
+        "purpose": "Status pills, action buttons, ActiveGestureMapCard state column, slider ticks, and compact metadata badges."
       },
       "mono": {
         "displayName": "Monospace",
-        "purpose": "Markdown inline code, fenced code blocks, and JSONL telemetry log lines."
+        "purpose": "Markdown inline code, fenced code blocks, JSONL telemetry lines, and live audio diagnostics."
       }
     },
     "shadows": [
@@ -267,9 +267,9 @@
       "name": "Status Pill",
       "kind": "chip",
       "refersTo": "status-pill-armed",
-      "description": "Compact pill badge communicating live PTT state with an 8px indicator dot.",
-      "html": "<span class=\"ds-status-pill\"><span class=\"ds-status-dot\"></span>Armed — tap headset to talk</span>",
-      "css": ".ds-status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 9999px; background: #a2f2e2; color: #00201b; font: 600 12px/1.33 Roboto, system-ui, sans-serif; } .ds-status-dot { width: 8px; height: 8px; border-radius: 9999px; background: #0e6b5e; }"
+      "description": "Compact pill badge (10dp x 5dp padding) communicating live PTT state with a 7dp indicator dot.",
+      "html": "<span class=\"ds-status-pill\"><span class=\"ds-status-dot\"></span>Armed</span>",
+      "css": ".ds-status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 9999px; background: #a2f2e2; color: #00201b; font: 600 12px/1.33 Roboto, system-ui, sans-serif; } .ds-status-dot { width: 7px; height: 7px; border-radius: 9999px; background: #0e6b5e; }"
     },
     {
       "name": "Primary Filled Button",
@@ -291,7 +291,7 @@
       "name": "Selected Sheet Row",
       "kind": "card",
       "refersTo": "list-row-selected",
-      "description": "Selected session row inside SessionPickerSheet using a Soft Tonal Tint (12% primary composite over surfaceContainerHigh/surfaceContainer, 1dp 38% primary border, 6dp primary unread dot, optional 'Failed · ' prefix; child rows rest on surfaceContainer).",
+      "description": "Selected row across SessionPickerSheet, VoiceOptionRow (VoicePickerSheet & VoicePickerScreen), and SettingsSelectableRowCard using a Soft Tonal Tint (12% primary composite over surfaceContainerHigh/surfaceContainer, 1dp 38% primary border, 6dp primary unread dot, optional 'Failed · ' prefix; child rows rest on surfaceContainer).",
       "html": "<button class=\"ds-row-selected\"><span class=\"ds-row-unread\" aria-hidden=\"true\"></span><span class=\"ds-row-copy\"><span class=\"ds-row-title\">Refactor Voice State</span><span class=\"ds-row-sub\"><span class=\"ds-row-prefix\">Failed · </span>~/Projects/openchamber-ptt-android</span></span><svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"#0e6b5e\"><path d=\"M9,16.17L4.83,12l-1.42,1.41L9,19 21,7l-1.41,-1.41z\"/></svg></button>",
       "css": ".ds-row-selected { width: 100%; min-height: 56px; padding: 10px 14px; border-radius: 12px; border: 1px solid rgba(14, 107, 94, 0.38); background: #c9dad7; color: #171d1b; display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; cursor: pointer; } .ds-row-selected:focus-visible { outline: 2px solid #0e6b5e; outline-offset: 2px; } .ds-row-unread { width: 6px; height: 6px; border-radius: 9999px; background: #0e6b5e; flex-shrink: 0; } .ds-row-copy { display: flex; flex-direction: column; flex: 1; min-width: 0; } .ds-row-title { font: 600 16px/1.4 Roboto, system-ui, sans-serif; color: #171d1b; } .ds-row-sub { font: 400 12px/1.33 Roboto, system-ui, sans-serif; color: #3f4946; } .ds-row-prefix { font-weight: 500; }"
     },
@@ -304,12 +304,12 @@
       "css": ".ds-transcript-card { width: 100%; box-sizing: border-box; padding: 14px; border-radius: 16px; background: #eff5f2; color: #171d1b; display: flex; flex-direction: column; gap: 10px; font-family: Roboto, system-ui, sans-serif; } .ds-quick-answer { padding: 8px 12px 12px; border-radius: 10px; background: #e3e9e7; display: flex; flex-direction: column; gap: 4px; } .ds-qa-head { display: flex; align-items: center; justify-content: space-between; } .ds-qa-badge { display: inline-flex; align-items: center; gap: 8px; font: 600 12px/1.33 Roboto, system-ui, sans-serif; color: #0e6b5e; } .ds-qa-close { border: none; background: transparent; padding: 6px; cursor: pointer; display: inline-flex; } .ds-qa-q { font: 400 12px/1.33 Roboto, system-ui, sans-serif; color: #3f4946; } .ds-qa-a { font: 400 14px/1.43 Roboto, system-ui, sans-serif; color: #171d1b; } .ds-stepper-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; } .ds-stepper-label { font: 600 12px/1.33 Roboto, system-ui, sans-serif; color: #436278; } .ds-stepper-unread { color: #0e6b5e; } .ds-stepper-btns { display: inline-flex; gap: 2px; } .ds-icon-btn { border: none; background: transparent; color: #171d1b; min-width: 36px; min-height: 36px; border-radius: 9999px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; } .ds-icon-btn:disabled { opacity: 0.38; cursor: default; } .ds-transcript-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; } .ds-text-btn { min-height: 48px; padding: 0 12px; border: none; border-radius: 9999px; background: transparent; color: #0e6b5e; font: 600 13px/1.33 Roboto, system-ui, sans-serif; cursor: pointer; } .ds-tonal-btn { min-height: 48px; padding: 0 16px; border: none; border-radius: 9999px; background: #cce8e1; color: #06201b; font: 600 12px/1.33 Roboto, system-ui, sans-serif; cursor: pointer; } .ds-queue-strip { padding: 10px 12px; border-radius: 10px; background: #e3e9e7; display: flex; align-items: center; gap: 8px; } .ds-queue-dot { width: 6px; height: 6px; border-radius: 9999px; background: #0e6b5e; } .ds-queue-text { font: 500 12px/1.33 Roboto, system-ui, sans-serif; color: #171d1b; }"
     },
     {
-      "name": "Settings Switch Card",
+      "name": "Settings Group & Switch Card",
       "kind": "input",
       "refersTo": "list-row",
-      "description": "Toggleable 12dp surfaceContainer switch card in SettingsBottomSheet (such as Local quick-turn answers).",
-      "html": "<label class=\"ds-switch-card\"><span class=\"ds-switch-copy\"><span class=\"ds-switch-title\">Local quick-turn answers</span><span class=\"ds-switch-sub\">Answer quick follow-ups about the latest reply locally without prompting the session (live tuning commands stay active)</span></span><span class=\"ds-switch-track\" aria-hidden=\"true\"><span class=\"ds-switch-thumb\"></span></span></label>",
-      "css": ".ds-switch-card { width: 100%; box-sizing: border-box; min-height: 48px; padding: 10px 14px; border-radius: 12px; background: #e9efed; color: #171d1b; display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; } .ds-switch-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; } .ds-switch-title { font: 400 14px/1.43 Roboto, system-ui, sans-serif; color: #171d1b; } .ds-switch-sub { font: 400 12px/1.33 Roboto, system-ui, sans-serif; color: #3f4946; } .ds-switch-track { width: 52px; height: 32px; border-radius: 9999px; background: #0e6b5e; padding: 4px; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: flex-end; flex-shrink: 0; } .ds-switch-thumb { width: 24px; height: 24px; border-radius: 9999px; background: #ffffff; }"
+      "description": "Grouped 12dp surfaceContainer card (SettingsGroupCard) holding toggleable SettingsSwitchRow items, SettingsChevronRow drill-ins, and ActiveGestureMapCard rows in SettingsScreen.",
+      "html": "<div class=\"ds-group-card\"><label class=\"ds-switch-card\"><span class=\"ds-switch-copy\"><span class=\"ds-switch-title\">Local quick-turn answers</span><span class=\"ds-switch-sub\">Answer quick follow-ups about the latest reply locally without prompting the session (live tuning commands stay active)</span></span><span class=\"ds-switch-track\" aria-hidden=\"true\"><span class=\"ds-switch-thumb\"></span></span></label><div class=\"ds-group-divider\"></div><button class=\"ds-chevron-row\"><span class=\"ds-switch-copy\"><span class=\"ds-switch-title\">Live Audio &amp; BT Debug</span><span class=\"ds-switch-sub\">Real-time SCO, Telecom, media-button, and volume-key monitor.</span></span><svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"#3f4946\"><path d=\"M10,6L8.59,7.41 13.17,12l-4.58,4.59L10,18l6,-6z\"/></svg></button></div>",
+      "css": ".ds-group-card { width: 100%; border-radius: 12px; background: #e9efed; overflow: hidden; } .ds-group-divider { height: 1px; margin: 0 14px; background: rgba(191, 201, 197, 0.55); } .ds-switch-card { width: 100%; box-sizing: border-box; min-height: 52px; padding: 10px 14px; background: transparent; color: #171d1b; display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; } .ds-chevron-row { width: 100%; box-sizing: border-box; min-height: 52px; padding: 10px 14px; border: none; background: transparent; color: #171d1b; display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; cursor: pointer; } .ds-switch-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; } .ds-switch-title { font: 500 14px/1.43 Roboto, system-ui, sans-serif; color: #171d1b; } .ds-switch-sub { font: 400 12px/1.33 Roboto, system-ui, sans-serif; color: #3f4946; } .ds-switch-track { width: 52px; height: 32px; border-radius: 9999px; background: #0e6b5e; padding: 4px; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: flex-end; flex-shrink: 0; } .ds-switch-thumb { width: 24px; height: 24px; border-radius: 9999px; background: #ffffff; }"
     },
     {
       "name": "Outlined Text Field",
@@ -322,12 +322,12 @@
   ],
   "narrative": {
     "northStar": "The Quiet Console",
-    "overview": "OpenChamber PTT treats voice-driven coding like Google Pixel Recorder treats audio capture: a calm, purely tonal Material Design 3 instrument panel where resting surfaces step back into soft mineral tones and saturated color speaks only when the microphone, grace timer, or voice playback is live. On Android 12 and newer, `OpenChamberPttTheme` adopts Material You dynamic wallpaper color (`dynamicLightColorScheme` / `dynamicDarkColorScheme`) while preserving exact semantic role separation; on older builds or fallback contexts, it settles into a cool pine-and-mineral palette in both light and dark themes.\n\nHierarchy relies on tonal contrast, generous `>=48dp` interactive targets, and progressive disclosure rather than drop shadows or heavy borders. The primary screen centers on four essentials—the active session pill, the circular Hero PTT orb, quick audio/voice toggles, and the latest turn transcript—while server connections, voice catalogs, session switching, and UX telemetry tuck cleanly into full-height `ModalBottomSheet` surfaces. Confirmed anti-references include decorative gradients, persistent card shadows, and non-native iOS chrome.",
+    "overview": "OpenChamber PTT treats voice-driven coding like Google Pixel Recorder treats audio capture: a calm, purely tonal Material Design 3 instrument panel where resting surfaces step back into soft mineral tones and saturated color speaks only when the microphone, grace timer, or voice playback is live. On Android 12 and newer, `OpenChamberPttTheme` adopts Material You dynamic wallpaper color (`dynamicLightColorScheme` / `dynamicDarkColorScheme`) while preserving exact semantic role separation; on older builds or fallback contexts, it settles into a cool pine-and-mineral palette in both light and dark themes.\n\nHierarchy relies on tonal contrast, generous `>=48dp` interactive targets, and progressive disclosure rather than drop shadows or heavy borders. The primary cockpit (`OpenChamber PTT` app bar) centers on four essentials—the active session pill, the circular Hero PTT orb, quick audio/voice toggles, and the latest turn transcript—while following a 2-tier Material 3 Android-system-app navigation architecture: quick Cockpit pickers (`SessionPickerSheet` and Cockpit `VoicePickerSheet`) open in `ModalBottomSheet`s (`skipPartiallyExpanded = true`), whereas multi-tab `SettingsScreen`, `Settings -> Voice Roles` (`VoicePickerScreen`), `VoiceUxLogScreen`, and `AudioDebugScreen` push full-screen `Scaffold` + `TopAppBar` destinations with a back chevron. Confirmed anti-references include decorative gradients, persistent card shadows, and non-native iOS chrome.",
     "keyCharacteristics": [
       "Purely tonal Material 3 surface hierarchy (`surfaceContainerLowest` through `surfaceContainerHighest`) with zero card drop shadows.",
       "Pixel Recorder-inspired central circular capture orb (`HeroPttControl`) anchored above the fold with clear 12-state color transitions.",
       "Semantic signal restraint: saturated primary, tertiary, and error tones appear only for live PTT state, active selection, and primary actions.",
-      "Native Android discipline: edge-to-edge system bar/IME insets, predictive back handling, `FlowRow` wrapping, and strict `>=48dp` touch targets."
+      "Native Android discipline: 2-tier sheet/full-screen navigation, edge-to-edge system bar/IME insets, predictive back handling, `FlowRow` wrapping, and strict `>=48dp` touch targets."
     ],
     "rules": [
       {
@@ -347,7 +347,7 @@
       },
       {
         "name": "The Above-the-Fold Instrument Rule",
-        "body": "Keep session switching, live PTT capture, and primary audio/voice toggles visible without scrolling in compact portrait and Bubble layouts; relegate deep settings, voice catalogs, and logs to sheets.",
+        "body": "Keep session switching, live PTT capture, and primary audio/voice toggles visible without scrolling in compact portrait and Bubble layouts; relegate quick pickers (`SessionPickerSheet`, Cockpit `VoicePickerSheet`) to `ModalBottomSheet`s and deep multi-tab settings, per-role voice catalogs, telemetry, and live audio diagnostics to full-screen `Scaffold` + `TopAppBar` routes.",
         "section": "layout"
       },
       {
@@ -360,14 +360,14 @@
       "Do keep `>=48dp` minimum touch targets (`heightIn(min = 48.dp)` or `minimumInteractiveComponentSize()`) on every interactive button, chip, slider tick, and list row.",
       "Do wrap multi-button toolbars in `FlowRow` so `font_scale = 1.3` wraps naturally without clipped labels.",
       "Do step surfaces tonally (`surfaceContainerLow` → `surfaceContainer` → `surfaceContainerHigh`) and consume `MaterialTheme.colorScheme` roles so light, dark, and dynamic wallpaper schemes stay coherent.",
-      "Do use minimal local `24dp` vector drawables in `app/src/main/res/drawable/`, honor `Settings.Global.ANIMATOR_DURATION_SCALE` via `shouldAnimateMotion`, and open multi-section sheets with `skipPartiallyExpanded = true`.",
+      "Do use minimal local `24dp` vector drawables in `app/src/main/res/drawable/`, honor `Settings.Global.ANIMATOR_DURATION_SCALE` via `shouldAnimateMotion`, and open Cockpit `ModalBottomSheet` pickers with `skipPartiallyExpanded = true`.",
       "Do verify every UI change on `openchamber_api35` in both light and dark themes (and check `font_scale = 1.3`)."
     ],
     "donts": [
       "Don't add `material-icons-extended` or third-party icon font dependencies that bloat APK size.",
       "Don't replace intrinsic line-height and padding with hardcoded fixed heights that truncate under large system font sizes.",
       "Don't add persistent drop shadows to cards/sheets, decorative gradients, or non-Android iOS controls.",
-      "Don't block the main cockpit with full-screen modal interruptions when an inline banner or `ModalBottomSheet` belongs."
+      "Don't block the main cockpit with full-screen modal interruptions when an inline banner or `ModalBottomSheet` quick picker belongs; reserve full-screen `Scaffold` routes for `SettingsScreen`, `VoicePickerScreen`, `VoiceUxLogScreen`, and `AudioDebugScreen`."
     ]
   }
 }

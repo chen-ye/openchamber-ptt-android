@@ -1,5 +1,7 @@
 package com.openchamber.ptt.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.SystemClock
 import android.provider.Settings
@@ -56,7 +58,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -66,7 +67,6 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -74,6 +74,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.openchamber.ptt.R
+import com.openchamber.ptt.service.ControlHintFormatter
+import com.openchamber.ptt.service.ControlSchemeConfig
 import com.openchamber.ptt.service.PttState
 import com.openchamber.ptt.storage.PinnedSession
 import com.openchamber.ptt.storage.StagedDraft
@@ -177,6 +179,15 @@ internal fun shouldAnimateMotion(context: Context): Boolean {
             1f,
         ) != 0f
     }.getOrDefault(true)
+}
+
+internal fun copyPlainTextToClipboard(
+    context: Context,
+    label: String,
+    text: String,
+) {
+    context.getSystemService(ClipboardManager::class.java)
+        ?.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
 @Composable
@@ -306,6 +317,8 @@ internal fun HeroPttControl(
     onPullBackToDraft: (() -> Unit)? = null,
     sendGraceRemainingMs: Long? = null,
     pendingQuickTranscript: String? = null,
+    controlScheme: ControlSchemeConfig = ControlSchemeConfig(),
+    hasDraft: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -440,23 +453,14 @@ internal fun HeroPttControl(
         PttState.ERROR -> "Tap to Re-Arm"
     }
 
-    val helperText = when (pttState) {
-        PttState.DISARMED -> if (canArm) {
-            "Starts foreground audio for screen-off & headset PTT"
-        } else {
-            "Select a pinned session above to arm"
-        }
-        PttState.ARMED_IDLE -> "1x headset tap: talk · 2x/Next: read latest reply"
-        PttState.RECORDING -> "1x: quick send · 2x/Next: stage & organize · 3x/Prev: discard"
-        PttState.TRANSCRIBING_SEND, PttState.TRANSCRIBING_STAGE, PttState.WAITING_AGENT -> statusText
-        PttState.SEND_GRACE -> pendingQuickTranscript?.takeIf { it.isNotBlank() }
-            ?: "Sending shortly — tap anywhere to pull into staged draft"
-        PttState.STAGED_DRAFT -> "1x: append voice · 2x/Next: send draft · 3x/Prev: discard"
-        PttState.STAGED_DRAFT_SPEAKING -> "1x: pause preview · 2x/Next: send now · 3x/Prev: discard"
-        PttState.SPEAKING_TTS -> "Tap anytime to barge in and interrupt speech"
-        PttState.PERMISSION_BLOCKED -> statusText
-        PttState.ERROR -> statusText
-    }
+    val helperText = ControlHintFormatter.formatCockpitHelper(
+        config = controlScheme,
+        pttState = pttState,
+        hasDraft = hasDraft,
+        statusText = statusText,
+        pendingQuickTranscript = pendingQuickTranscript,
+        canArm = canArm,
+    )
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -540,7 +544,7 @@ internal fun HeroPttControl(
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
             },
-            maxLines = 3,
+            maxLines = 4,
             overflow = TextOverflow.Ellipsis,
         )
 
@@ -795,6 +799,7 @@ internal fun PermissionWarningBanner(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError,
                     ),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_open_in_new),
@@ -807,6 +812,7 @@ internal fun PermissionWarningBanner(
                 OutlinedButton(
                     onClick = onReArm,
                     enabled = canReArm,
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Re-Arm")
                 }
@@ -1066,8 +1072,6 @@ internal fun TurnTranscriptPanel(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 val panelContext = LocalContext.current
-                @Suppress("DEPRECATION")
-                val clipboardManager = LocalClipboardManager.current
 
                 if (inspectable.size <= 1 && unreadQueue.isEmpty()) {
                     Row(
@@ -1089,7 +1093,7 @@ internal fun TurnTranscriptPanel(
                             ) {
                                 IconButton(
                                     onClick = {
-                                        clipboardManager.setText(AnnotatedString(replyText))
+                                        copyPlainTextToClipboard(panelContext, "OpenChamber reply", replyText)
                                         Toast.makeText(panelContext, "Copied reply", Toast.LENGTH_SHORT).show()
                                     },
                                 ) {
@@ -1194,7 +1198,7 @@ internal fun TurnTranscriptPanel(
                             if (replyText != null) {
                                 IconButton(
                                     onClick = {
-                                        clipboardManager.setText(AnnotatedString(replyText))
+                                        copyPlainTextToClipboard(panelContext, "OpenChamber reply", replyText)
                                         Toast.makeText(panelContext, "Copied reply", Toast.LENGTH_SHORT).show()
                                     },
                                     modifier = Modifier.align(Alignment.CenterVertically),

@@ -46,6 +46,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openchamber.ptt.network.OpenChamberHttp
+import com.openchamber.ptt.service.BluetoothCaptureMode
 import com.openchamber.ptt.service.PttForegroundService
 import com.openchamber.ptt.service.PttState
 import com.openchamber.ptt.session.SessionRepository
@@ -83,7 +84,7 @@ class BubbleActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val appContext = applicationContext
-        val tokenStore = TokenStore(appContext)
+        val tokenStore = TokenStore.getInstance(appContext)
         val httpClient = OpenChamberHttp.createClient(
             tokenForUrlProvider = { url -> tokenStore.getTokenForUrl(url) },
         )
@@ -107,6 +108,13 @@ class BubbleActivity : ComponentActivity() {
                             }
                             startActivity(launchIntent)
                         },
+                        onOpenFullAppSettings = {
+                            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                putExtra(MainActivity.EXTRA_OPEN_SETTINGS_SECTION, "VOICE")
+                            }
+                            startActivity(launchIntent)
+                        },
                     )
                 }
             }
@@ -120,6 +128,9 @@ class BubbleActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (!isChangingConfigurations) {
+            boundService?.stopVoicePreview()
+        }
         if (isServiceBound) {
             runCatching { unbindService(serviceConnection) }
             isServiceBound = false
@@ -137,6 +148,7 @@ private fun BubbleCockpitScreen(
     ttsClient: TtsClient,
     boundService: PttForegroundService?,
     onOpenFullApp: () -> Unit,
+    onOpenFullAppSettings: () -> Unit,
 ) {
     val cockpit = rememberVoiceCockpitState(
         tokenStore = tokenStore,
@@ -208,7 +220,9 @@ private fun BubbleCockpitScreen(
                     )
                     OutlinedButton(
                         onClick = onOpenFullApp,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
                     ) {
                         Text("Open Setup")
                     }
@@ -254,6 +268,8 @@ private fun BubbleCockpitScreen(
                 onPullBackToDraft = { cockpit.pullBackToDraft() },
                 sendGraceRemainingMs = cockpit.sendGraceRemainingMs,
                 pendingQuickTranscript = cockpit.pendingQuickTranscript,
+                controlScheme = cockpit.controlSchemeConfig,
+                hasDraft = cockpit.activeDraft != null,
             )
 
             FlowRow(
@@ -261,10 +277,18 @@ private fun BubbleCockpitScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val headsetMicLabel = if (cockpit.useBluetoothMic &&
+                    cockpit.bluetoothCaptureMode == BluetoothCaptureMode.TELECOM_HFP
+                ) {
+                    "Headset mic · Call"
+                } else {
+                    "Headset mic"
+                }
                 FilterChip(
-                    selected = cockpit.pinSco,
-                    onClick = { cockpit.togglePinSco() },
-                    label = { Text("Headset mic") },
+                    selected = cockpit.useBluetoothMic,
+                    onClick = { cockpit.toggleUseBluetoothMic() },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    label = { Text(headsetMicLabel) },
                     leadingIcon = {
                         Icon(
                             painter = painterResource(R.drawable.ic_bluetooth_audio),
@@ -276,6 +300,7 @@ private fun BubbleCockpitScreen(
 
                 AssistChip(
                     onClick = { cockpit.openVoicePicker() },
+                    modifier = Modifier.heightIn(min = 48.dp),
                     label = {
                         Text(
                             text = cockpit.activeVoiceChipLabel,
@@ -343,6 +368,6 @@ private fun BubbleCockpitScreen(
         state = cockpit,
         onSignInServer = { onOpenFullApp() },
         onAddServer = onOpenFullApp,
-        onOpenSettings = onOpenFullApp,
+        onOpenSettings = onOpenFullAppSettings,
     )
 }

@@ -1,6 +1,7 @@
 package com.openchamber.ptt.voice
 
 import com.openchamber.ptt.network.OpenChamberHttp
+import com.openchamber.ptt.session.SessionApiException
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
@@ -12,6 +13,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 
@@ -208,5 +210,82 @@ class EventStreamClientTest {
         )
         assertNull(otherSession.turnEvent)
         assertEquals("evt-62", otherSession.eventId)
+    }
+
+    @Test
+    fun `fails immediately with SessionApiException 401 on unauthorized handshake without reconnecting`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(401)
+                .setBody("""{"error":"Unauthorized"}"""),
+        )
+        // Enqueue a second valid upgrade so any erroneous reconnect would succeed instead of throwing.
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send("""{"type":"ready","scope":"global"}""")
+                        webSocket.send(
+                            """{"type":"event","eventId":"evt-70","payload":{"id":"evt-70","type":"session.execution.succeeded","data":{"sessionID":"ses_target"}}}""",
+                        )
+                    }
+                },
+            ),
+        )
+
+        val streamClient = EventStreamClient(
+            httpClient = OpenChamberHttp.createClient(tokenProvider = { "expired_token" }),
+            initialReconnectDelayMs = 10L,
+            maxReconnectDelayMs = 50L,
+        )
+
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        try {
+            streamClient
+                .observeTurnEvents(serverUrl = baseUrl, targetSessionId = "ses_target")
+                .take(1)
+                .toList()
+            fail("Expected SessionApiException(401) on HTTP 401 WebSocket handshake")
+        } catch (e: SessionApiException) {
+            assertEquals(401, e.statusCode)
+        }
+
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `reconnects after transient 503 handshake error and delivers turn events`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .setBody("Service Unavailable"),
+        )
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send("""{"type":"ready","scope":"global"}""")
+                        webSocket.send(
+                            """{"type":"event","eventId":"evt-71","payload":{"id":"evt-71","type":"session.execution.succeeded","data":{"sessionID":"ses_target"}}}""",
+                        )
+                    }
+                },
+            ),
+        )
+
+        val streamClient = EventStreamClient(
+            httpClient = OpenChamberHttp.createClient(tokenProvider = { "oc_client_retry" }),
+            initialReconnectDelayMs = 10L,
+            maxReconnectDelayMs = 50L,
+        )
+
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val events = streamClient
+            .observeTurnEvents(serverUrl = baseUrl, targetSessionId = "ses_target")
+            .take(1)
+            .toList()
+
+        assertEquals(listOf(TurnEvent.Completed), events)
+        assertEquals(2, server.requestCount)
     }
 }

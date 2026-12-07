@@ -283,14 +283,7 @@ internal fun SessionPickerSheet(
                 )
 
                 if (serverGroups.size > 1 || totalUnreadCount > 0 || unreadOnly) {
-                    val tonalChipColors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary
-                            .copy(alpha = 0.14f)
-                            .compositeOver(MaterialTheme.colorScheme.surfaceContainerLow),
-                        selectedLabelColor = MaterialTheme.colorScheme.onSurface,
-                        selectedLeadingIconColor = MaterialTheme.colorScheme.primary,
-                    )
-                    val selectedChipBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
+                    val tonalChipColors = tonalSelectedChipColors()
 
                     Row(
                         modifier = Modifier
@@ -306,12 +299,7 @@ internal fun SessionPickerSheet(
                                 onClick = { selectedServerFilterId = null },
                                 label = { Text("All ($totalRootCount)") },
                                 colors = tonalChipColors,
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = allSelected,
-                                    selectedBorderColor = selectedChipBorderColor,
-                                    selectedBorderWidth = 1.dp,
-                                ),
+                                border = tonalSelectedChipBorder(allSelected),
                                 modifier = Modifier.heightIn(min = 48.dp),
                             )
                             serverGroups.forEach { group ->
@@ -327,12 +315,7 @@ internal fun SessionPickerSheet(
                                     },
                                     label = { Text(group.server.displayLabel) },
                                     colors = tonalChipColors,
-                                    border = FilterChipDefaults.filterChipBorder(
-                                        enabled = true,
-                                        selected = srvSelected,
-                                        selectedBorderColor = selectedChipBorderColor,
-                                        selectedBorderWidth = 1.dp,
-                                    ),
+                                    border = tonalSelectedChipBorder(srvSelected),
                                     modifier = Modifier.heightIn(min = 48.dp),
                                 )
                             }
@@ -343,12 +326,7 @@ internal fun SessionPickerSheet(
                                 onClick = { unreadOnly = !unreadOnly },
                                 label = { Text("Unread ($scopedUnreadCount)") },
                                 colors = tonalChipColors,
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = unreadOnly,
-                                    selectedBorderColor = selectedChipBorderColor,
-                                    selectedBorderWidth = 1.dp,
-                                ),
+                                border = tonalSelectedChipBorder(unreadOnly),
                                 leadingIcon = if (unreadOnly) {
                                     {
                                         Icon(

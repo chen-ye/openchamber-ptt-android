@@ -25,11 +25,16 @@ class EarconPlayerTest {
     fun `JVM fallback synthesizes non-empty PCM16 clips for all cues and stops after release`() {
         val played = CopyOnWriteArrayList<Pair<Earcon, EarconPlayer.DecodedClip>>()
         val latch = CountDownLatch(Earcon.entries.size)
+        val isReleased = AtomicBoolean(false)
+        val afterReleaseLatch = CountDownLatch(1)
         val player = EarconPlayer(
             context = null,
             clipObserver = { earcon, clip ->
                 played.add(earcon to clip)
                 latch.countDown()
+                if (isReleased.get()) {
+                    afterReleaseLatch.countDown()
+                }
             },
         )
         try {
@@ -51,9 +56,13 @@ class EarconPlayerTest {
         }
 
         // Calls after release are ignored cleanly
+        isReleased.set(true)
         val afterReleaseCount = played.size
         player.play(Earcon.ARMED)
-        Thread.sleep(50L)
+        assertFalse(
+            "Expected clipObserver not to fire after release",
+            afterReleaseLatch.await(50, TimeUnit.MILLISECONDS),
+        )
         assertEquals(afterReleaseCount, played.size)
         assertNotNull(EarconPlayer.toneSpecFor(Earcon.ARMED))
     }
@@ -107,6 +116,70 @@ class EarconPlayerTest {
                 ),
                 observedSpecs[1],
             )
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun `public constructor accepts cue lifecycle hooks and stop is safe without active track`() {
+        val player = EarconPlayer(
+            context = null,
+            useCommunicationUsage = { false },
+            onCuePlaybackStarted = { _, _ -> },
+            onCuePlaybackStopped = { _ -> },
+        )
+        try {
+            player.play(Earcon.ARMED)
+            player.stop()
+            player.stop()
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun `playCustomClip dispatches PCM16 clip via playbackSpec and stopUnless preserves REC_START`() {
+        val customPlayed = CopyOnWriteArrayList<Pair<String?, PcmClip>>()
+        val earconsPlayed = CopyOnWriteArrayList<Earcon>()
+        val customLatch = CountDownLatch(1)
+        val recLatch = CountDownLatch(1)
+        val player = EarconPlayer(
+            context = null,
+            useCommunicationUsage = { true },
+            clipObserver = { earcon, _ ->
+                earconsPlayed += earcon
+                if (earcon == Earcon.REC_START) recLatch.countDown()
+            },
+            customClipObserver = { tag, clip, spec ->
+                assertEquals(
+                    EarconPlayer.PlaybackSpec(
+                        usage = AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                        contentType = AudioAttributes.CONTENT_TYPE_SONIFICATION,
+                    ),
+                    spec,
+                )
+                customPlayed += tag to clip
+                customLatch.countDown()
+            },
+        )
+        try {
+            val pcmClip = PcmClip(
+                pcmBytes = byteArrayOf(0x01, 0x02, 0x03, 0x04),
+                sampleRateHz = 24_000,
+                channelCount = 1,
+                durationMs = 80,
+            )
+            player.playCustomClip(pcmClip, keepTag = "empty_speech")
+            assertTrue(customLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(1, customPlayed.size)
+            assertEquals("empty_speech", customPlayed[0].first)
+            assertEquals(pcmClip, customPlayed[0].second)
+
+            player.play(Earcon.REC_START)
+            assertTrue(recLatch.await(3, TimeUnit.SECONDS))
+            player.stopUnless(Earcon.REC_START)
+            assertEquals(listOf(Earcon.REC_START), earconsPlayed.toList())
         } finally {
             player.release()
         }
