@@ -180,14 +180,24 @@ object VoicePipelineDefaults {
         openAiVoice: String,
         systemVoiceLabel: String?,
     ): String {
-        return when (primaryEnabledEngine(pipeline)) {
-            TtsEngine.GEMINI_BRIDGE -> "Gemini · ${geminiVoice.ifBlank { "Kore" }}"
-            TtsEngine.MLKIT_GENAI -> "ML Kit · ${mlKitVoice?.takeIf { it.isNotBlank() } ?: "Auto"}"
-            TtsEngine.OPENAI_CLOUD -> "OpenAI · ${openAiVoice.ifBlank { DEFAULT_OPENAI_VOICE }}"
-            TtsEngine.LOCAL_KOKORO -> "Kokoro · Host"
-            TtsEngine.ANDROID_SYSTEM -> "System · ${systemVoiceLabel?.takeIf { it.isNotBlank() } ?: "Default"}"
-            null -> "TTS disabled"
-        }
+        val primary = primaryEnabledEngine(pipeline) ?: return "TTS disabled"
+        val cleanSystemLabel = systemVoiceLabel?.trim()?.takeIf { it.isNotBlank() }
+        val profiles = RoleVoiceProfileMap(
+            agent = RoleVoiceAssignment(
+                preferredEngine = primary,
+                geminiVoice = geminiVoice.trim().takeIf { it.isNotBlank() } ?: TtsClient.DEFAULT_TTS_VOICE,
+                openAiVoice = openAiVoice.trim().takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_VOICE,
+                mlKitVoice = mlKitVoice?.trim()?.takeIf { it.isNotBlank() },
+                systemVoice = cleanSystemLabel,
+            ),
+        )
+        return VoiceRoleResolver.formatRoleSummaryLabel(
+            role = VoiceRole.AGENT,
+            basePipeline = pipeline,
+            profiles = profiles,
+            availableSystemVoiceLabels = cleanSystemLabel?.let { mapOf(it to it) } ?: emptyMap(),
+            includeAutoSuffix = false,
+        )
     }
 }
 
@@ -269,6 +279,11 @@ data class ResolvedEngineVoice(
     val isAutoAssigned: Boolean,
 )
 
+/**
+ * Resolves per-[VoiceRole] TTS fallback chains, collision-free auto voice defaults across
+ * [VoiceRole.AGENT], [VoiceRole.OPERATOR], and [VoiceRole.CUE], and canonical UI summary labels
+ * shared by the Cockpit chip, Settings, and Voice Picker.
+ */
 object VoiceRoleResolver {
     private val GEMINI_ROLE_CANDIDATES = listOf(
         "Puck", "Zephyr", "Charon", "Aoede", "Fenrir", "Leda", "Orus",
@@ -278,6 +293,10 @@ object VoiceRoleResolver {
         "sage", "ash", "echo", "shimmer", "coral", "nova", "onyx", "ballad", "fable",
     )
 
+    /**
+     * Builds the ordered enabled TTS chain for a role, placing [RoleVoiceAssignment.preferredEngine]
+     * first (when set) followed by enabled fallback engines from [basePipeline].
+     */
     fun resolvePipelineForRole(
         basePipeline: List<TtsEngineOption>,
         roleAssignment: RoleVoiceAssignment,
@@ -292,6 +311,10 @@ object VoiceRoleResolver {
         }
     }
 
+    /**
+     * Resolves the concrete voice or Kokoro speaker ID for [role] on [engine], guaranteeing
+     * distinct auto-assigned defaults across roles whenever the provider pool allows it.
+     */
     fun resolveVoiceForEngine(
         engine: TtsEngine,
         role: VoiceRole,
@@ -411,6 +434,10 @@ object VoiceRoleResolver {
         }
     }
 
+    /**
+     * Formats a concise display label (for example `"OpenAI · Alloy"` or `"ML Kit · Auto"`) for
+     * [role]'s top enabled engine and resolved voice.
+     */
     fun formatRoleSummaryLabel(
         role: VoiceRole,
         basePipeline: List<TtsEngineOption>,
@@ -418,6 +445,8 @@ object VoiceRoleResolver {
         availableGeminiVoices: List<String> = emptyList(),
         availableMlKitVoices: List<String> = emptyList(),
         availableSystemVoiceLabels: Map<String, String> = emptyMap(),
+        includeAutoSuffix: Boolean = true,
+        availableLocalSystemVoices: List<String> = availableSystemVoiceLabels.keys.toList(),
     ): String {
         val rolePipeline = resolvePipelineForRole(basePipeline, profiles[role])
         val primary = VoicePipelineDefaults.primaryEnabledEngine(rolePipeline) ?: return "TTS disabled"
@@ -427,9 +456,9 @@ object VoiceRoleResolver {
             profiles = profiles,
             availableGeminiVoices = availableGeminiVoices,
             availableMlKitVoices = availableMlKitVoices,
-            availableSystemVoices = availableSystemVoiceLabels.keys.toList(),
+            availableSystemVoices = availableLocalSystemVoices,
         )
-        val autoSuffix = if (resolved.isAutoAssigned) " (Auto)" else ""
+        val autoSuffix = if (includeAutoSuffix && resolved.isAutoAssigned) " (Auto)" else ""
         return when (primary) {
             TtsEngine.GEMINI_BRIDGE -> {
                 val name = resolved.voiceId?.takeIf { it.isNotBlank() } ?: TtsClient.DEFAULT_TTS_VOICE

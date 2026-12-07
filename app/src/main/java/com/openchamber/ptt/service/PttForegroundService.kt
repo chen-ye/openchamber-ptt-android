@@ -1,19 +1,16 @@
 package com.openchamber.ptt.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.media.MediaRecorder
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -22,26 +19,22 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
-import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
-import android.view.KeyEvent
 import android.widget.Toast
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import androidx.core.content.IntentCompat
-import androidx.media.session.MediaButtonReceiver
 import com.openchamber.ptt.audio.AudioOutputCoordinator
 import com.openchamber.ptt.audio.BluetoothAudioRouter
 import com.openchamber.ptt.audio.CueEvent
 import com.openchamber.ptt.audio.CuePackWarmState
 import com.openchamber.ptt.audio.CuePlayer
 import com.openchamber.ptt.audio.EarconPlayer
-import com.openchamber.ptt.audio.RecordingVolumeKeyController
 import com.openchamber.ptt.audio.ScoDropEvent
 import com.openchamber.ptt.audio.TelecomCallStartResult
 import com.openchamber.ptt.audio.TelecomCaptureCoordinator
 import com.openchamber.ptt.audio.VocalCuePackWarmer
 import com.openchamber.ptt.audio.VolumeKeyAction
+import com.openchamber.ptt.audio.VolumeKeyActionController
 import com.openchamber.ptt.audio.VolumeKeyEpisode
 import com.openchamber.ptt.bubble.BubbleHelper
 import com.openchamber.ptt.diagnostics.AudioDebugCategory
@@ -49,7 +42,6 @@ import com.openchamber.ptt.diagnostics.AudioDebugOutcome
 import com.openchamber.ptt.diagnostics.AudioDebugRegistry
 import com.openchamber.ptt.diagnostics.AudioPlatformDiagnosticMonitor
 import com.openchamber.ptt.logging.VoiceUxLogger
-import java.util.concurrent.atomic.AtomicLong
 import com.openchamber.ptt.logging.VoiceUxSummary
 import com.openchamber.ptt.network.OpenChamberHttp
 import com.openchamber.ptt.session.SessionApiException
@@ -74,7 +66,7 @@ import com.openchamber.ptt.voice.ResponseFeedState
 import com.openchamber.ptt.voice.SessionClient
 import com.openchamber.ptt.voice.TurnTriggerKind
 import com.openchamber.ptt.voice.VoiceControlPlane
-import kotlinx.coroutines.CancellationException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -89,6 +81,20 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+/**
+ * Foreground service coordinating OpenChamber push-to-talk capture, agent turns, staged drafts,
+ * standalone Read-Aloud playback, Bluetooth/Telecom audio routing, `MediaSessionCompat` headset
+ * buttons, screen-off volume-key actions, and wearable recording mirror notifications.
+ *
+ * Runtime invariants:
+ * - [PttStateMachine] is the single writer for [PttState] and standalone playback promotion
+ *   ([PttStateMachine.isStandalonePlayback]); standalone Read-Aloud always uses
+ *   `FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK` only and tears down on [PttEffect.StopStandaloneForeground].
+ * - [TokenStore.getInstance] is the single writer for server credentials, voice preferences, and
+ *   hardware control settings (`useBluetoothMic`, Bluetooth capture mode, volume/headset modes).
+ * - [SessionResponseController.feedState] is the single writer for [lastReply] and
+ *   [lastSpokenSummary], projected via [syncFromResponseFeed].
+ */
 class PttForegroundService : Service() {
     inner class PttBinder : Binder() {
         val service: PttForegroundService
@@ -105,7 +111,6 @@ class PttForegroundService : Service() {
     private val _lastSpokenSummary = MutableStateFlow<String?>(null)
     private val _lastTtsInfo = MutableStateFlow<String?>(null)
     private val _lastError = MutableStateFlow<String?>(null)
-    private val _pinBluetoothSco = MutableStateFlow(false)
     private val _recordingStartedAtElapsedMs = MutableStateFlow<Long?>(null)
     private val _stagedDraft = MutableStateFlow<StagedDraft?>(null)
     private val _pendingQuickTranscript = MutableStateFlow<String?>(null)
@@ -120,7 +125,6 @@ class PttForegroundService : Service() {
     val lastTtsInfo: StateFlow<String?> = _lastTtsInfo.asStateFlow()
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
     val permissionPrompt: StateFlow<String?> = stateMachine.permissionPrompt
-    val pinBluetoothScoFlow: StateFlow<Boolean> = _pinBluetoothSco.asStateFlow()
     val recordingStartedAtElapsedMs: StateFlow<Long?> = _recordingStartedAtElapsedMs.asStateFlow()
     val stagedDraft: StateFlow<StagedDraft?> = _stagedDraft.asStateFlow()
     val pendingQuickTranscript: StateFlow<String?> = _pendingQuickTranscript.asStateFlow()
@@ -132,31 +136,17 @@ class PttForegroundService : Service() {
     val cuePackWarmState: StateFlow<CuePackWarmState>
         get() = vocalCuePackWarmer.state
 
-    var pinBluetoothSco: Boolean
-        get() = _pinBluetoothSco.value
-        set(value) {
-            if (_pinBluetoothSco.value != value) {
-                _pinBluetoothSco.value = value
-                if (::tokenStore.isInitialized && tokenStore.getPinBluetoothSco() != value) {
-                    tokenStore.setPinBluetoothSco(value)
-                }
-                if (::serviceScope.isInitialized) {
-                    updateDiagnosticLiveStatus()
-                }
-            }
-        }
-
     private lateinit var audioOutputCoordinator: AudioOutputCoordinator
     private lateinit var earconPlayer: EarconPlayer
     private lateinit var vocalCuePackWarmer: VocalCuePackWarmer
     private lateinit var cuePlayer: CuePlayer
     private lateinit var bluetoothAudioRouter: BluetoothAudioRouter
     private lateinit var telecomCaptureCoordinator: TelecomCaptureCoordinator
-    private lateinit var recordingVolumeKeyController: RecordingVolumeKeyController
+    private lateinit var volumeKeyActionController: VolumeKeyActionController
     private lateinit var recordingMirrorController: RecordingMirrorNotificationController
     private lateinit var audioDiagnosticMonitor: AudioPlatformDiagnosticMonitor
     private lateinit var gestureDetector: MediaButtonGestureDetector
-    private var mediaSession: MediaSessionCompat? = null
+    private lateinit var mediaSessionController: PttMediaSessionController
     private lateinit var notificationBuilder: PttNotificationBuilder
     private lateinit var powerManager: PowerManager
     private var screenStateReceiver: BroadcastReceiver? = null
@@ -174,14 +164,13 @@ class PttForegroundService : Service() {
     private lateinit var agentTurnRunner: AgentTurnRunner
 
     private var sendGraceJob: Job? = null
-    private var previewJob: Job? = null
     private var loadedSessionKey: String? = null
 
     @Volatile
     private var sendGraceStartedAtMs: Long = 0L
 
     @Volatile
-    private var promotedForStandaloneTts: Boolean = false
+    private var playbackFocusGranted: Boolean = false
 
     @Volatile
     private var lastTtsStopElapsedMs: Long = 0L
@@ -196,9 +185,6 @@ class PttForegroundService : Service() {
 
     @Volatile
     private var diagnosticScoConfirmed: Boolean = false
-
-    @Volatile
-    private var lastMediaSessionPlaybackState: Int = PlaybackStateCompat.STATE_NONE
 
     override fun onCreate() {
         super.onCreate()
@@ -356,8 +342,7 @@ class PttForegroundService : Service() {
             }
         }
 
-        tokenStore = TokenStore(applicationContext)
-        _pinBluetoothSco.value = tokenStore.getPinBluetoothSco()
+        tokenStore = TokenStore.getInstance(applicationContext)
         val httpClient = OpenChamberHttp.createClient(
             tokenForUrlProvider = { url -> tokenStore.getTokenForUrl(url) },
             directoryForUrlProvider = { url -> tokenStore.getDirectoryForUrl(url) },
@@ -385,11 +370,6 @@ class PttForegroundService : Service() {
                     ?: sessionResponseController.feedState.value.speakingMessageId
                 if (resolvedMsgId != null) {
                     sessionResponseController.recordSpokenSummary(resolvedMsgId, spoken)
-                    if (sessionResponseController.feedState.value.focusedResponse?.messageId == resolvedMsgId) {
-                        _lastSpokenSummary.value = spoken
-                    }
-                } else {
-                    _lastSpokenSummary.value = spoken
                 }
             },
             onSpeakStats = { stats ->
@@ -467,7 +447,7 @@ class PttForegroundService : Service() {
             sessionKeyProvider = { activeSessionKey() },
             lastTtsStopElapsedMsProvider = { lastTtsStopElapsedMs },
             hasRecordAudioPermission = { hasRecordAudioPermission() },
-            pinBluetoothScoProvider = { pinBluetoothSco },
+            useBluetoothMicProvider = { tokenStore.getUseBluetoothMic() },
             sttEngineProvider = { tokenStore.getEffectiveSttEngine() },
             sttFallbackToParakeetProvider = { tokenStore.getEffectiveSttFallbackToParakeet() },
             onPlayWarningCue = { cuePlayer.play(CueEvent.MAX_DURATION_WARNING) },
@@ -518,6 +498,18 @@ class PttForegroundService : Service() {
                     null
                 }
             },
+            onUnauthorized = { failedServerId ->
+                if (failedServerId == tokenStore.getActiveServer()?.id) {
+                    serviceScope.launch(Dispatchers.Main) {
+                        if (failedServerId == tokenStore.getActiveServer()?.id &&
+                            stateMachine.currentState != PttState.DISARMED &&
+                            stateMachine.currentState != PttState.ERROR
+                        ) {
+                            onError("Session expired — please sign in again", isAuthExpired = true)
+                        }
+                    }
+                }
+            },
         )
 
         var lastEffectiveServerId = tokenStore.getActiveServer()?.id
@@ -527,6 +519,7 @@ class PttForegroundService : Service() {
         var lastEffectivePipeline = tokenStore.getEffectiveTtsPipeline(lastEffectiveServerId)
         var lastEffectiveRoles = tokenStore.getEffectiveRoleVoiceProfiles(lastEffectiveServerId)
         var lastControlConfig = tokenStore.getControlSchemeConfig()
+        var lastPinnedTitle = tokenStore.getPinnedSession()?.title
         serviceScope.launch {
             tokenStore.changes.collect {
                 val curServerId = tokenStore.getActiveServer()?.id
@@ -536,6 +529,7 @@ class PttForegroundService : Service() {
                 val curPipeline = tokenStore.getEffectiveTtsPipeline(curServerId)
                 val curRoles = tokenStore.getEffectiveRoleVoiceProfiles(curServerId)
                 val curControlConfig = tokenStore.getControlSchemeConfig()
+                val curPinnedTitle = tokenStore.getPinnedSession()?.title
                 val serverChanged = curServerId != lastEffectiveServerId
                 val summaryConfigChanged = serverChanged ||
                     curMode != lastEffectiveInputMode ||
@@ -546,6 +540,7 @@ class PttForegroundService : Service() {
                     curRoles != lastEffectiveRoles
                 val controlConfigChanged = curControlConfig != lastControlConfig
                 val tapModeChanged = curControlConfig.headsetTapMode != lastControlConfig.headsetTapMode
+                val pinnedTitleChanged = curPinnedTitle != lastPinnedTitle
 
                 lastEffectiveServerId = curServerId
                 lastEffectiveInputMode = curMode
@@ -554,10 +549,8 @@ class PttForegroundService : Service() {
                 lastEffectivePipeline = curPipeline
                 lastEffectiveRoles = curRoles
                 lastControlConfig = curControlConfig
+                lastPinnedTitle = curPinnedTitle
 
-                if (_pinBluetoothSco.value != curControlConfig.pinBluetoothSco) {
-                    _pinBluetoothSco.value = curControlConfig.pinBluetoothSco
-                }
                 if (tapModeChanged && ::gestureDetector.isInitialized) {
                     gestureDetector.cancelPending()
                 }
@@ -567,20 +560,24 @@ class PttForegroundService : Service() {
                 if (cueConfigChanged) {
                     vocalCuePackWarmer.ensureWarmedAsync()
                 }
-                synchronized(dispatchLock) {
-                    syncMediaSessionAndVolumeControlsLocked(stateMachine.currentState)
+                if (controlConfigChanged) {
+                    synchronized(dispatchLock) {
+                        syncMediaSessionAndVolumeControlsLocked(stateMachine.currentState)
+                    }
+                    if (stateMachine.currentState != PttState.DISARMED) {
+                        updateForegroundNotification(stateMachine.currentState)
+                    }
+                    updateDiagnosticLiveStatus()
                 }
-                if (::recordingMirrorController.isInitialized) {
+                if ((controlConfigChanged || serverChanged || pinnedTitleChanged) &&
+                    ::recordingMirrorController.isInitialized
+                ) {
                     recordingMirrorController.sync(
                         isRecording = stateMachine.currentState == PttState.RECORDING,
                         featureEnabled = curControlConfig.mirrorRecordingNotification,
-                        sessionTitle = tokenStore.getPinnedSession()?.title,
+                        sessionTitle = curPinnedTitle,
                     )
                 }
-                if (controlConfigChanged && stateMachine.currentState != PttState.DISARMED) {
-                    updateForegroundNotification(stateMachine.currentState)
-                }
-                updateDiagnosticLiveStatus()
             }
         }
 
@@ -618,17 +615,14 @@ class PttForegroundService : Service() {
                 }
             },
             withStandalonePlaybackFocus = { block ->
-                val granted = bluetoothAudioRouter.acquirePlaybackFocus(
+                val focusGen = bluetoothAudioRouter.acquirePlaybackFocus(
                     onAudioFocusChange = ::handlePlaybackAudioFocusChange,
                 )
-                if (granted) {
+                if (focusGen != null) {
                     try {
                         block()
                     } finally {
-                        val cur = stateMachine.currentState
-                        if (cur != PttState.SPEAKING_TTS && cur != PttState.STAGED_DRAFT_SPEAKING) {
-                            bluetoothAudioRouter.releasePlaybackFocus()
-                        }
+                        bluetoothAudioRouter.releasePlaybackFocus(expectedGeneration = focusGen)
                     }
                 }
             },
@@ -640,9 +634,9 @@ class PttForegroundService : Service() {
             clearPendingQuickTranscript = { _pendingQuickTranscript.value = null },
             setPendingQuickTranscript = { _pendingQuickTranscript.value = it },
             currentLastReply = { _lastReply.value },
-            updateLastReply = { _lastReply.value = it },
+            updateLastReply = {},
             updateLastTranscript = { _lastTranscript.value = it },
-            updateLastSpokenSummary = { _lastSpokenSummary.value = it },
+            updateLastSpokenSummary = {},
             updateStatusText = { _statusText.value = it },
             setOrganizingDraft = { _isOrganizingDraft.value = it },
             syncActiveBubble = { statusSummary -> syncActiveBubble(statusSummary ?: _statusText.value) },
@@ -682,6 +676,17 @@ class PttForegroundService : Service() {
                     cuePlayer.play(cue)
                 }
             },
+            speakPreview = { req ->
+                ttsPlayer.speakPreview(
+                    serverUrl = req.serverUrl,
+                    text = req.text,
+                    engine = req.engine,
+                    voiceId = req.voiceId,
+                    kokoroSpeakerId = req.kokoroSpeakerId,
+                    role = req.role,
+                )
+            },
+            isPlaybackFocusGranted = { playbackFocusGranted },
         )
 
         val mainHandler = Handler(Looper.getMainLooper())
@@ -739,9 +744,15 @@ class PttForegroundService : Service() {
 
         restoreDraftForActiveSession()
         _statusText.value = notificationBuilder.statusTextForState(stateMachine.currentState)
-        initMediaSession()
-        recordingVolumeKeyController = RecordingVolumeKeyController(
-            mediaSession = checkNotNull(mediaSession),
+        mediaSessionController = PttMediaSessionController(
+            context = this,
+            currentState = { stateMachine.currentState },
+            currentGroupingMode = ::currentGroupingMode,
+            isAvrcpTrackControlsEnabled = ::isAvrcpTrackControlsEnabled,
+            onRawInput = { rawInput, mode -> gestureDetector.onInput(rawInput, mode) },
+        )
+        volumeKeyActionController = VolumeKeyActionController(
+            mediaSession = mediaSessionController.mediaSession,
             onVolumeAction = { action, direction ->
                 handleVolumeKeyAction(action, direction)
             },
@@ -783,6 +794,7 @@ class PttForegroundService : Service() {
             context = applicationContext,
             buffer = AudioDebugRegistry.shared,
             onAudioBecomingNoisy = {
+                stopVoicePreview()
                 dispatchInternal(
                     PttEvent.PlaybackInterruptedByTransport,
                     requiredStates = setOf(PttState.SPEAKING_TTS, PttState.STAGED_DRAFT_SPEAKING),
@@ -799,20 +811,19 @@ class PttForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent != null) {
-            if (intent.hasExtra(EXTRA_PIN_SCO)) {
-                pinBluetoothSco = intent.getBooleanExtra(EXTRA_PIN_SCO, pinBluetoothSco)
-            }
             when (intent.action) {
                 Intent.ACTION_MEDIA_BUTTON -> {
                     startForegroundWithState(stateMachine.currentState)
-                    mediaSession?.let { MediaButtonReceiver.handleIntent(it, intent) }
+                    if (::mediaSessionController.isInitialized) {
+                        mediaSessionController.handleMediaButtonIntent(intent)
+                    }
                     if (stateMachine.currentState == PttState.DISARMED) {
                         stopForegroundAndSelf()
                     }
                 }
                 ACTION_ARM -> {
                     startForegroundWithState(stateMachine.currentState)
-                    if (!arm()) {
+                    if (!arm() && stateMachine.currentState == PttState.DISARMED) {
                         stopForegroundAndSelf()
                     }
                 }
@@ -892,8 +903,8 @@ class PttForegroundService : Service() {
         if (::recordingMirrorController.isInitialized) {
             recordingMirrorController.release()
         }
-        if (::recordingVolumeKeyController.isInitialized) {
-            recordingVolumeKeyController.release()
+        if (::volumeKeyActionController.isInitialized) {
+            volumeKeyActionController.release()
         }
         screenStateReceiver?.let { rx ->
             runCatching { unregisterReceiver(rx) }
@@ -908,6 +919,7 @@ class PttForegroundService : Service() {
         if (::sessionResponseController.isInitialized) {
             sessionResponseController.setArmed(false)
         }
+        stopVoicePreview()
         cancelAllTurnJobs(stopTts = true)
         if (::telecomCaptureCoordinator.isInitialized) {
             telecomCaptureCoordinator.release()
@@ -916,6 +928,7 @@ class PttForegroundService : Service() {
             notificationBuilder.cancelPermissionAlertNotification()
         }
         releaseWakeAndWifiLocks()
+        playbackFocusGranted = false
         if (::bluetoothAudioRouter.isInitialized) {
             bluetoothAudioRouter.stopMonitoring()
             bluetoothAudioRouter.release()
@@ -935,12 +948,9 @@ class PttForegroundService : Service() {
         if (::ttsCache.isInitialized) {
             ttsCache.close()
         }
-        mediaSession?.let { session ->
-            session.isActive = false
-            session.release()
+        if (::mediaSessionController.isInitialized) {
+            mediaSessionController.release()
         }
-        mediaSession = null
-        lastMediaSessionPlaybackState = PlaybackStateCompat.STATE_NONE
         updateDiagnosticLiveStatus()
         if (::serviceScope.isInitialized) {
             serviceScope.cancel()
@@ -956,7 +966,6 @@ class PttForegroundService : Service() {
             cuePlayer.play(CueEvent.ERROR)
             return false
         }
-        promotedForStandaloneTts = false
         _lastError.value = null
         val restored = restoreDraftForActiveSession()
         if (restored != null) {
@@ -991,7 +1000,6 @@ class PttForegroundService : Service() {
 
     fun disarm() {
         gestureDetector.cancelPending()
-        promotedForStandaloneTts = false
         if (::sessionResponseController.isInitialized) {
             sessionResponseController.setArmed(false)
         }
@@ -1212,24 +1220,17 @@ class PttForegroundService : Service() {
         }
 
         val sampleText = previewSampleTextForRole(role)
-        previewJob?.cancel()
-        var jobRef: Job? = null
-        val job = serviceScope.launch {
-            try {
-                ttsPlayer.speakPreview(
-                    serverUrl = serverUrl,
-                    text = sampleText,
-                    engine = engine,
-                    voiceId = voiceId,
-                    kokoroSpeakerId = kokoroSpeakerId,
-                    role = role,
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                if (serverId != null) {
-                    handleUnauthorizedIfNeeded(serverId, t)
-                }
+        agentTurnRunner.speakVoicePreview(
+            request = VoicePreviewRequest(
+                serverUrl = serverUrl,
+                text = sampleText,
+                engine = engine,
+                voiceId = voiceId,
+                kokoroSpeakerId = kokoroSpeakerId,
+                role = role,
+            ),
+            serverId = serverId,
+            onPreviewFailed = { t ->
                 val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
                 voiceUxLogger.log(
                     category = VoiceUxLogger.CAT_TTS,
@@ -1242,27 +1243,20 @@ class PttForegroundService : Service() {
                         "error" to errMsg,
                     ),
                 )
-                Toast.makeText(
-                    applicationContext,
-                    "Preview failed: $errMsg",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            } finally {
-                if (previewJob === jobRef) {
-                    previewJob = null
+                serviceScope.launch(Dispatchers.Main) {
+                    Toast.makeText(
+                        applicationContext,
+                        "Preview failed: $errMsg",
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 }
-            }
-        }
-        jobRef = job
-        previewJob = job
+            },
+        )
     }
 
     fun stopVoicePreview() {
-        val hadPreview = previewJob?.isActive == true
-        previewJob?.cancel()
-        previewJob = null
-        if (hadPreview && !stateMachine.currentState.isBusyWithTurn && ::ttsPlayer.isInitialized) {
-            ttsPlayer.stop()
+        if (::agentTurnRunner.isInitialized) {
+            agentTurnRunner.stopVoicePreview()
         }
     }
 
@@ -1280,8 +1274,6 @@ class PttForegroundService : Service() {
         loadedSessionKey = nextKey
         if (sessionChanged) {
             _lastTranscript.value = null
-            _lastReply.value = null
-            _lastSpokenSummary.value = null
             _lastTtsInfo.value = null
         }
         val restored = restoreDraftForActiveSession()
@@ -1312,8 +1304,6 @@ class PttForegroundService : Service() {
             if (forceClearOnSessionChange) {
                 loadedSessionKey = null
                 _lastTranscript.value = null
-                _lastReply.value = null
-                _lastSpokenSummary.value = null
                 _lastTtsInfo.value = null
                 _stagedDraft.value = null
                 if (::sessionResponseController.isInitialized) {
@@ -1331,8 +1321,6 @@ class PttForegroundService : Service() {
         val nextKey = bound.sessionKey
         if (forceClearOnSessionChange && loadedSessionKey != null && loadedSessionKey != nextKey) {
             _lastTranscript.value = null
-            _lastReply.value = null
-            _lastSpokenSummary.value = null
             _lastTtsInfo.value = null
         }
         loadedSessionKey = nextKey
@@ -1369,18 +1357,11 @@ class PttForegroundService : Service() {
         if (::sessionResponseController.isInitialized) {
             sessionResponseController.bindSession(bound, forceClear = false)
         }
-        val wasDisarmed = current == PttState.DISARMED
-        if (wasDisarmed) {
-            promotedForStandaloneTts = true
-        }
         val transition = dispatch(PttEvent.PlayLastReply)
-        if (transition.current != PttState.SPEAKING_TTS) {
-            if (wasDisarmed) {
-                promotedForStandaloneTts = false
-            }
-            return
-        }
-        if (transition.previous == PttState.DISARMED) {
+        if (transition.previous == PttState.DISARMED &&
+            transition.current == PttState.SPEAKING_TTS &&
+            transition.isStandalonePlayback
+        ) {
             runCatching {
                 val fgIntent = Intent(this, PttForegroundService::class.java).apply {
                     action = ACTION_ENSURE_MEDIA_FOREGROUND
@@ -1389,6 +1370,7 @@ class PttForegroundService : Service() {
                 startForegroundWithState(
                     pttState = transition.current,
                     serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    isStandalonePlayback = transition.isStandalonePlayback,
                 )
             }
         }
@@ -1459,7 +1441,7 @@ class PttForegroundService : Service() {
                 )
             }
             if (tr.changed) {
-                updateForegroundNotification(tr.current)
+                updateForegroundNotification(tr.current, isStandalonePlayback = tr.isStandalonePlayback)
             }
             _transitions.tryEmit(tr)
             tr
@@ -1592,44 +1574,33 @@ class PttForegroundService : Service() {
     }
 
     private fun syncActiveBubble(statusSummary: String = _statusText.value) {
-        val title = tokenStore.getPinnedSession()?.title ?: "OpenChamber Voice"
         val feed = if (::sessionResponseController.isInitialized) {
             sessionResponseController.feedState.value
         } else {
             null
         }
-        val focused = feed?.focusedResponse
-        val triggerPrompt = focused?.let { item ->
-            val label = item.triggerLabel?.trim()?.takeIf { it.isNotEmpty() }
-            val text = item.triggerText?.trim()?.takeIf { it.isNotEmpty() }
-            when {
-                label != null && text != null -> "$label: $text"
-                text != null -> text
-                label != null -> label
-                else -> null
-            }
-        }
-        val userPrompt = _lastTranscript.value?.takeIf { it.isNotBlank() } ?: triggerPrompt
-        val rawReply = _lastReply.value?.takeIf { it.isNotBlank() }
-            ?: focused?.assistantText?.takeIf { it.isNotBlank() }
-        val unreadCount = feed?.unreadQueue?.size ?: 0
-        val agentReply = when {
-            unreadCount > 0 && rawReply != null -> "$unreadCount unread · $rawReply"
-            unreadCount > 0 -> "$unreadCount unread"
-            else -> rawReply
-        }
+        val content = BubbleHelper.formatBubbleContent(
+            sessionTitle = if (::tokenStore.isInitialized) tokenStore.getPinnedSession()?.title else null,
+            statusSummary = statusSummary,
+            feed = feed,
+            userTranscript = _lastTranscript.value,
+        )
         BubbleHelper.updateIfPosted(
             context = this,
-            sessionTitle = title,
-            statusSummary = statusSummary,
-            userPrompt = userPrompt,
-            agentReply = agentReply,
+            sessionTitle = content.sessionTitle,
+            statusSummary = content.statusSummary,
+            userPrompt = content.userPrompt,
+            agentReply = content.agentReply,
         )
     }
 
     private fun applyEffects(transition: PttTransition) {
         var deferRecStartCueForBurst = false
         var playbackFocusDenied = false
+        var stopStandaloneForeground = false
+        if (transition.event is PttEvent.DraftPreviewReady) {
+            stopVoicePreview()
+        }
         for (effect in transition.effects) {
             when (effect) {
                 is PttEffect.PlayCue -> {
@@ -1644,14 +1615,16 @@ class PttForegroundService : Service() {
                 PttEffect.AcquireWakeAndWifiLocks -> acquireWakeAndWifiLocks()
                 PttEffect.ReleaseWakeAndWifiLocks -> releaseWakeAndWifiLocks()
                 PttEffect.AcquireCaptureAudio -> {
+                    stopVoicePreview()
                     audioOutputCoordinator.invalidateSinkWarmth()
                     captureSeqCounter.incrementAndGet()
-                    val useTelecom = pinBluetoothSco && tokenStore.getTelecomCallForRecording()
+                    val controlConfig = tokenStore.getControlSchemeConfig()
+                    val useTelecom = controlConfig.isTelecomActiveWithHeadsetMic
                     activeBurstUseTelecom = useTelecom
                     activeTelecomCallGeneration = null
                     deferRecStartCueForBurst = useTelecom
                     bluetoothAudioRouter.acquireCaptureAudio(
-                        pinSco = pinBluetoothSco,
+                        useBluetoothMic = controlConfig.useBluetoothMic,
                         telecomManaged = useTelecom,
                         onAudioFocusChange = ::handleCaptureAudioFocusChange,
                     )
@@ -1668,23 +1641,27 @@ class PttForegroundService : Service() {
                     }
                     bluetoothAudioRouter.releaseCaptureAudio()
                     if (wasTelecom && transition.current != PttState.DISARMED) {
-                        mediaSession?.let { session ->
-                            session.isActive = true
+                        val isSessionActive = if (::mediaSessionController.isInitialized) {
+                            mediaSessionController.reassertActive()
+                        } else {
+                            false
                         }
                         AudioDebugRegistry.shared.record(
                             category = AudioDebugCategory.TELECOM,
                             event = "MEDIA_SESSION_REASSERTED",
                             outcome = AudioDebugOutcome.STATE_CHANGE,
                             pttState = transition.current.name,
-                            details = mapOf("mediaSessionActive" to (mediaSession?.isActive == true)),
+                            details = mapOf("mediaSessionActive" to isSessionActive),
                         )
                     }
                 }
                 PttEffect.AcquirePlaybackFocus -> {
-                    val granted = bluetoothAudioRouter.acquirePlaybackFocus(
+                    stopVoicePreview()
+                    val focusGen = bluetoothAudioRouter.acquirePlaybackFocus(
                         onAudioFocusChange = ::handlePlaybackAudioFocusChange,
                     )
-                    if (!granted) {
+                    playbackFocusGranted = focusGen != null
+                    if (focusGen == null) {
                         playbackFocusDenied = true
                         serviceScope.launch(Dispatchers.Main) {
                             dispatchInternal(
@@ -1696,6 +1673,7 @@ class PttForegroundService : Service() {
                     }
                 }
                 PttEffect.ReleasePlaybackFocus -> {
+                    playbackFocusGranted = false
                     bluetoothAudioRouter.releasePlaybackFocus()
                 }
                 PttEffect.StartRecording -> {
@@ -1732,6 +1710,9 @@ class PttForegroundService : Service() {
                     }
                     stopTtsWithBargeInCooldown()
                 }
+                PttEffect.StopStandaloneForeground -> {
+                    stopStandaloneForeground = true
+                }
                 PttEffect.StartSendGraceTimer -> startSendGraceCountdown()
                 PttEffect.CancelSendGraceTimer -> {
                     cancelSendGraceCountdown(
@@ -1744,8 +1725,14 @@ class PttForegroundService : Service() {
                 }
                 is PttEffect.OrganizeAndSpeakDraft -> agentTurnRunner.organizeAndSpeakDraft(effect.burst)
                 is PttEffect.DispatchPrompt -> agentTurnRunner.dispatchPrompt(fromStagedDraft = effect.fromStagedDraft)
-                PttEffect.ReadLastReply -> if (!playbackFocusDenied) agentTurnRunner.readLastReply()
-                PttEffect.SpeakPendingReplies -> if (!playbackFocusDenied) agentTurnRunner.speakPendingReplies()
+                PttEffect.ReadLastReply -> {
+                    stopVoicePreview()
+                    if (!playbackFocusDenied) agentTurnRunner.readLastReply()
+                }
+                PttEffect.SpeakPendingReplies -> {
+                    stopVoicePreview()
+                    if (!playbackFocusDenied) agentTurnRunner.speakPendingReplies()
+                }
                 PttEffect.ClearDraft -> {
                     val key = activeSessionKey()
                     if (key != null) {
@@ -1768,10 +1755,6 @@ class PttForegroundService : Service() {
                 cancelAllTurnJobs(stopTts = transition.effects.none { it is PttEffect.StopTts })
                 notificationBuilder.cancelPermissionAlertNotification()
                 releaseWakeAndWifiLocks()
-                if (promotedForStandaloneTts) {
-                    promotedForStandaloneTts = false
-                    stopForegroundAndSelf()
-                }
             }
 
             PttState.ARMED_IDLE,
@@ -1781,13 +1764,14 @@ class PttForegroundService : Service() {
                     agentTurnRunner.cancelActiveTurnAndReadReply("Returned to ${transition.current.name}")
                 }
                 releaseWakeAndWifiLocks()
-                if (promotedForStandaloneTts) {
-                    promotedForStandaloneTts = false
-                }
             }
 
             PttState.PERMISSION_BLOCKED -> releaseWakeAndWifiLocks()
             else -> Unit
+        }
+
+        if (stopStandaloneForeground) {
+            stopForegroundAndSelf()
         }
     }
 
@@ -1808,8 +1792,6 @@ class PttForegroundService : Service() {
     }
 
     private fun stopTtsWithBargeInCooldown() {
-        previewJob?.cancel()
-        previewJob = null
         lastTtsStopElapsedMs = SystemClock.elapsedRealtime()
         if (::agentTurnRunner.isInitialized) {
             agentTurnRunner.cancelSpeechJobs()
@@ -1922,7 +1904,7 @@ class PttForegroundService : Service() {
                     } else {
                         activeBurstUseTelecom = false
                         bluetoothAudioRouter.acquireCaptureAudio(
-                            pinSco = pinBluetoothSco,
+                            useBluetoothMic = tokenStore.getUseBluetoothMic(),
                             telecomManaged = false,
                             onAudioFocusChange = ::handleCaptureAudioFocusChange,
                         )
@@ -1981,6 +1963,9 @@ class PttForegroundService : Service() {
                 }
                 stopTtsWithBargeInCooldown()
             } else {
+                if (!stateMachine.currentState.isBusyWithTurn) {
+                    stopVoicePreview()
+                }
                 dispatchInternal(
                     PttEvent.PlaybackInterruptedByTransport,
                     requiredStates = setOf(PttState.SPEAKING_TTS, PttState.STAGED_DRAFT_SPEAKING),
@@ -2060,8 +2045,7 @@ class PttForegroundService : Service() {
     }
 
     private fun cancelAllTurnJobs(stopTts: Boolean) {
-        previewJob?.cancel()
-        previewJob = null
+        stopVoicePreview()
         sendGraceJob?.cancel()
         sendGraceJob = null
         _sendGraceRemainingMs.value = null
@@ -2173,231 +2157,6 @@ class PttForegroundService : Service() {
         }
     }
 
-    private fun initMediaSession() {
-        val mbrComponent = ComponentName(this, MediaButtonReceiver::class.java)
-        val mbrIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
-            component = mbrComponent
-        }
-        val mbrPendingIntent = PendingIntent.getBroadcast(
-            this,
-            0,
-            mbrIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val session = MediaSessionCompat(this, MEDIA_SESSION_TAG, mbrComponent, mbrPendingIntent).apply {
-            setPlaybackToLocal(AudioManager.STREAM_MUSIC)
-            setCallback(
-                object : MediaSessionCompat.Callback() {
-                    override fun onMediaButtonEvent(mediaButtonEvent: Intent): Boolean {
-                        if (stateMachine.currentState == PttState.DISARMED) {
-                            AudioDebugRegistry.shared.record(
-                                category = AudioDebugCategory.MEDIA_BUTTON,
-                                event = "onMediaButtonEvent",
-                                outcome = AudioDebugOutcome.IGNORED,
-                                pttState = PttState.DISARMED.name,
-                                details = mapOf("reason" to "disarmed"),
-                            )
-                            return false
-                        }
-                        val keyEvent = IntentCompat.getParcelableExtra(
-                            mediaButtonEvent,
-                            Intent.EXTRA_KEY_EVENT,
-                            KeyEvent::class.java,
-                        )
-                        if (keyEvent == null) {
-                            AudioDebugRegistry.shared.record(
-                                category = AudioDebugCategory.MEDIA_BUTTON,
-                                event = "onMediaButtonEvent",
-                                outcome = AudioDebugOutcome.IGNORED,
-                                pttState = stateMachine.currentState.name,
-                                details = mapOf(
-                                    "reason" to "missing_key_event",
-                                    "action" to (mediaButtonEvent.action ?: "null"),
-                                ),
-                            )
-                            return super.onMediaButtonEvent(mediaButtonEvent)
-                        }
-                        val keyCodeName = KeyEvent.keyCodeToString(keyEvent.keyCode)
-                        val actionName = keyActionName(keyEvent.action)
-                        val rawInput = when (keyEvent.keyCode) {
-                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                            KeyEvent.KEYCODE_HEADSETHOOK,
-                            KeyEvent.KEYCODE_MEDIA_PLAY,
-                            KeyEvent.KEYCODE_MEDIA_PAUSE,
-                            -> RawMediaInput.PRIMARY_TAP
-                            KeyEvent.KEYCODE_MEDIA_NEXT -> RawMediaInput.NEXT
-                            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> RawMediaInput.PREVIOUS
-                            KeyEvent.KEYCODE_MEDIA_STOP -> RawMediaInput.STOP
-                            else -> null
-                        }
-                        if (rawInput == null) {
-                            AudioDebugRegistry.shared.record(
-                                category = AudioDebugCategory.MEDIA_BUTTON,
-                                event = "onMediaButtonEvent($keyCodeName)",
-                                outcome = AudioDebugOutcome.IGNORED,
-                                pttState = stateMachine.currentState.name,
-                                details = mapOf(
-                                    "reason" to "unhandled_keycode",
-                                    "keyCode" to keyCodeName,
-                                    "action" to actionName,
-                                    "repeatCount" to keyEvent.repeatCount,
-                                    "source" to (keyEvent.device?.name ?: "unknown"),
-                                ),
-                            )
-                            return super.onMediaButtonEvent(mediaButtonEvent)
-                        }
-                        if (keyEvent.action != KeyEvent.ACTION_DOWN || keyEvent.repeatCount != 0) {
-                            val ignoreReason = if (keyEvent.action != KeyEvent.ACTION_DOWN) {
-                                "non_down_action"
-                            } else {
-                                "repeat_event"
-                            }
-                            AudioDebugRegistry.shared.record(
-                                category = AudioDebugCategory.MEDIA_BUTTON,
-                                event = "onMediaButtonEvent($keyCodeName)",
-                                outcome = AudioDebugOutcome.IGNORED,
-                                pttState = stateMachine.currentState.name,
-                                details = mapOf(
-                                    "reason" to ignoreReason,
-                                    "keyCode" to keyCodeName,
-                                    "action" to actionName,
-                                    "repeatCount" to keyEvent.repeatCount,
-                                    "rawInput" to rawInput.name,
-                                ),
-                            )
-                            return true
-                        }
-                        if ((rawInput == RawMediaInput.NEXT || rawInput == RawMediaInput.PREVIOUS) &&
-                            !isAvrcpTrackControlsEnabled()
-                        ) {
-                            AudioDebugRegistry.shared.record(
-                                category = AudioDebugCategory.MEDIA_BUTTON,
-                                event = "onMediaButtonEvent($keyCodeName)",
-                                outcome = AudioDebugOutcome.IGNORED,
-                                pttState = stateMachine.currentState.name,
-                                details = mapOf(
-                                    "reason" to "avrcp_track_controls_disabled",
-                                    "keyCode" to keyCodeName,
-                                    "rawInput" to rawInput.name,
-                                ),
-                            )
-                            return true
-                        }
-                        val mode = currentGroupingMode()
-                        AudioDebugRegistry.shared.record(
-                            category = AudioDebugCategory.MEDIA_BUTTON,
-                            event = "onMediaButtonEvent($keyCodeName)",
-                            outcome = AudioDebugOutcome.ACCEPTED,
-                            pttState = stateMachine.currentState.name,
-                            details = mapOf(
-                                "keyCode" to keyCodeName,
-                                "action" to actionName,
-                                "rawInput" to rawInput.name,
-                                "groupingMode" to mode.name,
-                                "source" to (keyEvent.device?.name ?: "unknown"),
-                            ),
-                        )
-                        gestureDetector.onInput(rawInput, mode)
-                        return true
-                    }
-
-                    override fun onPlay() {
-                        if (stateMachine.currentState == PttState.DISARMED) return
-                        val mode = currentGroupingMode()
-                        AudioDebugRegistry.shared.record(
-                            category = AudioDebugCategory.MEDIA_BUTTON,
-                            event = "MediaSession.onPlay",
-                            outcome = AudioDebugOutcome.ACCEPTED,
-                            pttState = stateMachine.currentState.name,
-                            details = mapOf("rawInput" to RawMediaInput.PRIMARY_TAP.name, "groupingMode" to mode.name),
-                        )
-                        gestureDetector.onInput(RawMediaInput.PRIMARY_TAP, mode)
-                    }
-
-                    override fun onPause() {
-                        if (stateMachine.currentState == PttState.DISARMED) return
-                        val mode = currentGroupingMode()
-                        AudioDebugRegistry.shared.record(
-                            category = AudioDebugCategory.MEDIA_BUTTON,
-                            event = "MediaSession.onPause",
-                            outcome = AudioDebugOutcome.ACCEPTED,
-                            pttState = stateMachine.currentState.name,
-                            details = mapOf("rawInput" to RawMediaInput.PRIMARY_TAP.name, "groupingMode" to mode.name),
-                        )
-                        gestureDetector.onInput(RawMediaInput.PRIMARY_TAP, mode)
-                    }
-
-                    override fun onSkipToNext() {
-                        if (stateMachine.currentState == PttState.DISARMED) return
-                        if (!isAvrcpTrackControlsEnabled()) {
-                            AudioDebugRegistry.shared.record(
-                                category = AudioDebugCategory.MEDIA_BUTTON,
-                                event = "MediaSession.onSkipToNext",
-                                outcome = AudioDebugOutcome.IGNORED,
-                                pttState = stateMachine.currentState.name,
-                                details = mapOf(
-                                    "reason" to "avrcp_track_controls_disabled",
-                                    "rawInput" to RawMediaInput.NEXT.name,
-                                ),
-                            )
-                            return
-                        }
-                        val mode = currentGroupingMode()
-                        AudioDebugRegistry.shared.record(
-                            category = AudioDebugCategory.MEDIA_BUTTON,
-                            event = "MediaSession.onSkipToNext",
-                            outcome = AudioDebugOutcome.ACCEPTED,
-                            pttState = stateMachine.currentState.name,
-                            details = mapOf("rawInput" to RawMediaInput.NEXT.name, "groupingMode" to mode.name),
-                        )
-                        gestureDetector.onInput(RawMediaInput.NEXT, mode)
-                    }
-
-                    override fun onSkipToPrevious() {
-                        if (stateMachine.currentState == PttState.DISARMED) return
-                        if (!isAvrcpTrackControlsEnabled()) {
-                            AudioDebugRegistry.shared.record(
-                                category = AudioDebugCategory.MEDIA_BUTTON,
-                                event = "MediaSession.onSkipToPrevious",
-                                outcome = AudioDebugOutcome.IGNORED,
-                                pttState = stateMachine.currentState.name,
-                                details = mapOf(
-                                    "reason" to "avrcp_track_controls_disabled",
-                                    "rawInput" to RawMediaInput.PREVIOUS.name,
-                                ),
-                            )
-                            return
-                        }
-                        val mode = currentGroupingMode()
-                        AudioDebugRegistry.shared.record(
-                            category = AudioDebugCategory.MEDIA_BUTTON,
-                            event = "MediaSession.onSkipToPrevious",
-                            outcome = AudioDebugOutcome.ACCEPTED,
-                            pttState = stateMachine.currentState.name,
-                            details = mapOf("rawInput" to RawMediaInput.PREVIOUS.name, "groupingMode" to mode.name),
-                        )
-                        gestureDetector.onInput(RawMediaInput.PREVIOUS, mode)
-                    }
-
-                    override fun onStop() {
-                        if (stateMachine.currentState == PttState.DISARMED) return
-                        val mode = currentGroupingMode()
-                        AudioDebugRegistry.shared.record(
-                            category = AudioDebugCategory.MEDIA_BUTTON,
-                            event = "MediaSession.onStop",
-                            outcome = AudioDebugOutcome.ACCEPTED,
-                            pttState = stateMachine.currentState.name,
-                            details = mapOf("rawInput" to RawMediaInput.STOP.name, "groupingMode" to mode.name),
-                        )
-                        gestureDetector.onInput(RawMediaInput.STOP, mode)
-                    }
-                },
-            )
-        }
-        mediaSession = session
-        updateMediaSessionPlaybackState(stateMachine.currentState, isScreenOff = isScreenOffNow())
-    }
-
     private fun isScreenOffNow(): Boolean =
         if (::powerManager.isInitialized) !powerManager.isInteractive else false
 
@@ -2412,9 +2171,16 @@ class PttForegroundService : Service() {
 
     private fun syncMediaSessionAndVolumeControlsLocked(pttState: PttState) {
         val screenOff = isScreenOffNow()
-        updateMediaSessionPlaybackState(pttState, isScreenOff = screenOff)
-        if (::recordingVolumeKeyController.isInitialized && ::tokenStore.isInitialized) {
-            recordingVolumeKeyController.sync(
+        val draftVolumeEnabled = ::tokenStore.isInitialized && tokenStore.getVolumeKeyDraftMode().isEnabled
+        if (::mediaSessionController.isInitialized) {
+            mediaSessionController.updatePlaybackState(
+                pttState = pttState,
+                isScreenOff = screenOff,
+                draftVolumeEnabled = draftVolumeEnabled,
+            )
+        }
+        if (::volumeKeyActionController.isInitialized && ::tokenStore.isInitialized) {
+            volumeKeyActionController.sync(
                 episode = volumeEpisodeForState(pttState),
                 isScreenOff = screenOff,
                 recordingMode = tokenStore.getVolumeKeyRecordingMode(),
@@ -2480,29 +2246,6 @@ class PttForegroundService : Service() {
         }
     }
 
-    private fun updateMediaSessionPlaybackState(
-        pttState: PttState,
-        isScreenOff: Boolean = isScreenOffNow(),
-    ) {
-        val session = mediaSession ?: return
-        val shouldBeActive = pttState != PttState.DISARMED
-        if (session.isActive != shouldBeActive) {
-            session.isActive = shouldBeActive
-        }
-        val draftVolumeEnabled = ::tokenStore.isInitialized && tokenStore.getVolumeKeyDraftMode().isEnabled
-        val playbackStateCode = resolveMediaSessionPlaybackState(
-            pttState = pttState,
-            isScreenOff = isScreenOff,
-            draftVolumeEnabled = draftVolumeEnabled,
-        )
-        lastMediaSessionPlaybackState = playbackStateCode
-        val stateObj = PlaybackStateCompat.Builder()
-            .setActions(MEDIA_SESSION_ACTIONS)
-            .setState(playbackStateCode, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f)
-            .build()
-        session.setPlaybackState(stateObj)
-    }
-
     private fun recordComponentDiagnostic(
         category: AudioDebugCategory,
         event: String,
@@ -2539,15 +2282,17 @@ class PttForegroundService : Service() {
         val currentState = stateMachine.currentState
         val scoPinned = ::bluetoothAudioRouter.isInitialized && bluetoothAudioRouter.isScoPinned
         val telecomActive = ::telecomCaptureCoordinator.isInitialized && telecomCaptureCoordinator.isCallActive
+        val controlConfig = if (::tokenStore.isInitialized) tokenStore.getControlSchemeConfig() else null
+        val useBluetoothMic = controlConfig?.useBluetoothMic == true
+        val useTelecomMode = controlConfig?.isTelecomCallEnabled == true
         val transportLabel = when {
             telecomActive -> "TELECOM_CALL"
             activeBurstUseTelecom && currentState == PttState.RECORDING -> "TELECOM_STARTING"
             scoPinned -> "CLASSIC_BT_SCO"
-            currentState == PttState.RECORDING && pinBluetoothSco -> "PIN_SCO_REQUESTED"
+            currentState == PttState.RECORDING && useBluetoothMic -> "PIN_SCO_REQUESTED"
             currentState == PttState.RECORDING -> "SYSTEM_DEFAULT_MIC"
-            pinBluetoothSco && ::tokenStore.isInitialized && tokenStore.getTelecomCallForRecording() ->
-                "IDLE (armed: TELECOM)"
-            pinBluetoothSco -> "IDLE (armed: BT_SCO)"
+            useBluetoothMic && useTelecomMode -> "IDLE (armed: TELECOM)"
+            useBluetoothMic -> "IDLE (armed: BT_SCO)"
             else -> "SYSTEM_DEFAULT"
         }
         val telecomLabel = when {
@@ -2555,11 +2300,16 @@ class PttForegroundService : Service() {
             activeBurstUseTelecom && currentState == PttState.RECORDING -> "STARTING"
             else -> "IDLE"
         }
-        val sessionActive = mediaSession?.isActive == true
-        val playbackStateLabel = playbackStateName(lastMediaSessionPlaybackState)
+        val sessionActive = ::mediaSessionController.isInitialized && mediaSessionController.isActive
+        val playbackStateCode = if (::mediaSessionController.isInitialized) {
+            mediaSessionController.lastPlaybackState
+        } else {
+            PlaybackStateCompat.STATE_NONE
+        }
+        val playbackStateLabel = playbackStateName(playbackStateCode)
         val screenOff = isScreenOffNow()
-        val volMode = if (::recordingVolumeKeyController.isInitialized && recordingVolumeKeyController.isAttached) {
-            "REMOTE (${recordingVolumeKeyController.activeEpisode.name}, SCREEN_OFF)"
+        val volMode = if (::volumeKeyActionController.isInitialized && volumeKeyActionController.isAttached) {
+            "REMOTE (${volumeKeyActionController.activeEpisode.name}, SCREEN_OFF)"
         } else if (!screenOff) {
             "LOCAL (SCREEN_ON)"
         } else {
@@ -2584,18 +2334,22 @@ class PttForegroundService : Service() {
 
     private fun startForegroundWithState(
         pttState: PttState,
-        serviceType: Int = resolveForegroundServiceType(),
+        serviceType: Int = resolveForegroundServiceType(pttState),
+        isStandalonePlayback: Boolean = stateMachine.isStandalonePlayback,
     ) {
         val statusOverride = if (::tokenStore.isInitialized) {
             ControlHintFormatter.formatNotificationStatus(tokenStore.getControlSchemeConfig(), pttState)
         } else {
             null
         }
-        val notification = notificationBuilder.buildNotification(pttState, promotedForStandaloneTts, statusOverride)
+        val notification = notificationBuilder.buildNotification(pttState, isStandalonePlayback, statusOverride)
         ServiceCompat.startForeground(this, PttNotificationBuilder.NOTIFICATION_ID, notification, serviceType)
     }
 
-    private fun updateForegroundNotification(pttState: PttState) {
+    private fun updateForegroundNotification(
+        pttState: PttState,
+        isStandalonePlayback: Boolean = stateMachine.isStandalonePlayback,
+    ) {
         if (pttState == PttState.DISARMED) {
             return
         }
@@ -2605,22 +2359,25 @@ class PttForegroundService : Service() {
             null
         }
         if (pttState == PttState.RECORDING && hasRecordAudioPermission()) {
-            val notification = notificationBuilder.buildNotification(pttState, promotedForStandaloneTts, statusOverride)
+            val notification = notificationBuilder.buildNotification(pttState, isStandalonePlayback, statusOverride)
             ServiceCompat.startForeground(
                 this,
                 PttNotificationBuilder.NOTIFICATION_ID,
                 notification,
-                resolveForegroundServiceType(),
+                resolveForegroundServiceType(pttState, isStandalonePlayback),
             )
         } else {
-            notificationBuilder.notifyServiceState(pttState, promotedForStandaloneTts, statusOverride)
+            notificationBuilder.notifyServiceState(pttState, isStandalonePlayback, statusOverride)
         }
     }
 
-    private fun resolveForegroundServiceType(): Int =
+    private fun resolveForegroundServiceType(
+        state: PttState = stateMachine.currentState,
+        isStandalonePlayback: Boolean = stateMachine.isStandalonePlayback,
+    ): Int =
         resolveForegroundServiceType(
-            state = stateMachine.currentState,
-            promotedForStandaloneTts = promotedForStandaloneTts,
+            state = state,
+            isStandalonePlayback = isStandalonePlayback,
             hasRecordAudioPermission = hasRecordAudioPermission(),
         )
 
@@ -2655,7 +2412,6 @@ class PttForegroundService : Service() {
         const val ACTION_PULL_BACK_DRAFT = "com.openchamber.ptt.action.PULL_BACK_DRAFT"
         const val ACTION_STOP_SERVICE = "com.openchamber.ptt.action.STOP_SERVICE"
         const val ACTION_ENSURE_MEDIA_FOREGROUND = "com.openchamber.ptt.action.ENSURE_MEDIA_FOREGROUND"
-        const val EXTRA_PIN_SCO = "com.openchamber.ptt.extra.PIN_SCO"
 
         const val SAMPLE_RATE_HZ = 16_000
         const val CHUNK_DURATION_MS = 200
@@ -2668,25 +2424,13 @@ class PttForegroundService : Service() {
         const val PERMISSION_ALERT_DELAY_MS = 4_000L
         const val VOICE_PROMPT_PREFIX = "[voice]"
 
-        private const val MEDIA_SESSION_TAG = "OpenChamberPttMediaSession"
         private const val WAKE_LOCK_TAG = "OpenChamberPtt::PttWakeLock"
         private const val WIFI_LOCK_TAG = "OpenChamberPtt::PttWifiLock"
         private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 1000L
 
-        private const val MEDIA_SESSION_ACTIONS =
-            PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                PlaybackStateCompat.ACTION_PLAY or
-                PlaybackStateCompat.ACTION_PAUSE or
-                PlaybackStateCompat.ACTION_STOP or
-                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
-
-        fun startIntent(context: Context, action: String, pinSco: Boolean? = null): Intent =
+        fun startIntent(context: Context, action: String): Intent =
             Intent(context, PttForegroundService::class.java).apply {
                 this.action = action
-                if (pinSco != null) {
-                    putExtra(EXTRA_PIN_SCO, pinSco)
-                }
             }
 
         internal fun eventForTelecomHangupAction(action: com.openchamber.ptt.audio.TelecomHangupAction): PttEvent =
@@ -2740,13 +2484,14 @@ class PttForegroundService : Service() {
                 (transition.previous == PttState.SPEAKING_TTS && transition.event is PttEvent.SingleTap)
         }
 
+        @SuppressLint("InlinedApi")
         internal fun resolveForegroundServiceType(
             state: PttState,
-            promotedForStandaloneTts: Boolean,
+            isStandalonePlayback: Boolean,
             hasRecordAudioPermission: Boolean,
             sdkInt: Int = Build.VERSION.SDK_INT,
         ): Int {
-            if (promotedForStandaloneTts || state == PttState.DISARMED) {
+            if (isStandalonePlayback || state == PttState.DISARMED) {
                 return ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             }
             var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
@@ -2846,55 +2591,6 @@ class PttForegroundService : Service() {
             val elapsed = nowElapsedMs - lastTtsStopElapsedMs
             if (elapsed < 0L) return cooldownMs
             return (cooldownMs - elapsed).coerceAtLeast(0L)
-        }
-
-        private fun parseDiagnosticOutcome(outcome: String): AudioDebugOutcome = when (outcome.uppercase()) {
-            "ACCEPTED" -> AudioDebugOutcome.ACCEPTED
-            "IGNORED" -> AudioDebugOutcome.IGNORED
-            "DROPPED" -> AudioDebugOutcome.DROPPED
-            "ERROR" -> AudioDebugOutcome.ERROR
-            else -> AudioDebugOutcome.STATE_CHANGE
-        }
-
-        private fun keyActionName(action: Int): String = when (action) {
-            KeyEvent.ACTION_DOWN -> "ACTION_DOWN"
-            KeyEvent.ACTION_UP -> "ACTION_UP"
-            else -> "ACTION_$action"
-        }
-
-        private fun focusChangeName(focusChange: Int): String = when (focusChange) {
-            AudioManager.AUDIOFOCUS_GAIN -> "GAIN"
-            AudioManager.AUDIOFOCUS_LOSS -> "LOSS"
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> "LOSS_TRANSIENT"
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> "LOSS_TRANSIENT_CAN_DUCK"
-            else -> focusChange.toString()
-        }
-
-        private fun playbackStateName(state: Int): String = when (state) {
-            PlaybackStateCompat.STATE_PLAYING -> "STATE_PLAYING"
-            PlaybackStateCompat.STATE_PAUSED -> "STATE_PAUSED"
-            PlaybackStateCompat.STATE_STOPPED -> "STATE_STOPPED"
-            PlaybackStateCompat.STATE_NONE -> "NONE"
-            else -> "STATE($state)"
-        }
-
-        private fun audioSourceLabel(source: Int): String = when (source) {
-            MediaRecorder.AudioSource.DEFAULT -> "DEFAULT"
-            MediaRecorder.AudioSource.MIC -> "MIC"
-            MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_RECOGNITION"
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
-            MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED"
-            else -> "SOURCE($source)"
-        }
-
-        private fun audioDeviceTypeLabel(type: Int): String = when (type) {
-            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "BUILTIN_MIC"
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "BT_SCO"
-            AudioDeviceInfo.TYPE_BLE_HEADSET -> "BLE_HEADSET"
-            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "WIRED_HEADSET"
-            AudioDeviceInfo.TYPE_USB_HEADSET -> "USB_HEADSET"
-            AudioDeviceInfo.TYPE_USB_DEVICE -> "USB_DEVICE"
-            else -> "DEV($type)"
         }
     }
 }

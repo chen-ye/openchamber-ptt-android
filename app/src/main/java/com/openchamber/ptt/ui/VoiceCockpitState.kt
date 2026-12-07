@@ -107,7 +107,6 @@ internal class VoiceCockpitState(
     voicePickerInitialEngineState: MutableState<TtsEngine>,
     voicePickerInitialRoleState: MutableState<VoiceRole>,
     val mlKitTtsSpeaker: MlKitTtsSpeaker,
-    initialPinSco: Boolean,
     private val onSessionExpiredAuthErrorState: State<(String) -> Unit>,
 ) {
     var permissionSnapshot by mutableStateOf(readPermissionSnapshot(context))
@@ -172,10 +171,8 @@ internal class VoiceCockpitState(
     var audioCueMode by mutableStateOf(tokenStore.getEffectiveAudioCueMode())
         private set
 
-    var volumeKeyStopRecording by mutableStateOf(tokenStore.getVolumeKeyStopRecording())
-        private set
-    var telecomCallForRecording by mutableStateOf(tokenStore.getTelecomCallForRecording())
-        private set
+    private val useBluetoothMicState = mutableStateOf(tokenStore.getUseBluetoothMic())
+    val useBluetoothMic: Boolean by useBluetoothMicState
     var bluetoothCaptureMode by mutableStateOf(tokenStore.getBluetoothCaptureMode())
         private set
     var telecomHangupAction by mutableStateOf(tokenStore.getTelecomHangupAction())
@@ -202,14 +199,12 @@ internal class VoiceCockpitState(
     var isDownloadingMlKitTts by mutableStateOf(false)
         private set
 
-    var pinSco by mutableStateOf(initialPinSco)
-        internal set
     var storeChangeVersion by mutableLongStateOf(tokenStore.changes.value)
         private set
 
     val controlSchemeConfig: ControlSchemeConfig
         get() = ControlSchemeConfig(
-            pinBluetoothSco = pinSco,
+            useBluetoothMic = useBluetoothMic,
             bluetoothCaptureMode = bluetoothCaptureMode,
             telecomHangupAction = telecomHangupAction,
             headsetTapMode = headsetTapMode,
@@ -287,6 +282,9 @@ internal class VoiceCockpitState(
     val systemVoiceLabels: Map<String, String>
         get() = systemVoices.associate { it.name to it.label }
 
+    val localSystemVoiceNames: List<String>
+        get() = TtsPlayer.localVoiceNamesFrom(systemVoices)
+
     val availableGeminiVoiceIds: List<String>
         get() = voices.map { it.id }
 
@@ -294,15 +292,17 @@ internal class VoiceCockpitState(
         get() = mlKitTtsVoices
             .filter { it.availability == MlKitAvailability.AVAILABLE }
             .map { it.name }
-            .ifEmpty { mlKitTtsVoices.map { it.name } }
 
     val activeVoiceChipLabel: String
-        get() = VoicePipelineDefaults.resolveActiveVoiceChipLabel(
-            pipeline = VoiceRoleResolver.resolvePipelineForRole(ttsPipeline, roleVoiceProfiles.agent),
-            geminiVoice = selectedVoice,
-            mlKitVoice = selectedMlKitTtsVoice,
-            openAiVoice = selectedOpenAiVoice,
-            systemVoiceLabel = selectedSystemVoiceLabel,
+        get() = VoiceRoleResolver.formatRoleSummaryLabel(
+            role = VoiceRole.AGENT,
+            basePipeline = ttsPipeline,
+            profiles = roleVoiceProfiles,
+            availableGeminiVoices = availableGeminiVoiceIds,
+            availableMlKitVoices = availableMlKitVoiceNames,
+            availableSystemVoiceLabels = systemVoiceLabels,
+            availableLocalSystemVoices = localSystemVoiceNames,
+            includeAutoSuffix = false,
         )
 
     fun refreshPermissionSnapshot() {
@@ -370,16 +370,15 @@ internal class VoiceCockpitState(
         pinnedSession = active?.lastPinnedSession
         storeChangeVersion = tokenStore.changes.value
         syncEffectiveVoiceState(active?.id)
-        pinSco = boundService?.pinBluetoothSco ?: tokenStore.getPinBluetoothSco()
-        volumeKeyStopRecording = tokenStore.getVolumeKeyStopRecording()
-        telecomCallForRecording = tokenStore.getTelecomCallForRecording()
-        bluetoothCaptureMode = tokenStore.getBluetoothCaptureMode()
-        telecomHangupAction = tokenStore.getTelecomHangupAction()
-        headsetTapMode = tokenStore.getHeadsetTapMode()
-        avrcpTrackControlsEnabled = tokenStore.getAvrcpTrackControlsEnabled()
-        volumeKeyRecordingMode = tokenStore.getVolumeKeyRecordingMode()
-        volumeKeyDraftMode = tokenStore.getVolumeKeyDraftMode()
-        mirrorRecordingNotification = tokenStore.getMirrorRecordingNotification()
+        val scheme = tokenStore.getControlSchemeConfig()
+        useBluetoothMicState.value = scheme.useBluetoothMic
+        bluetoothCaptureMode = scheme.bluetoothCaptureMode
+        telecomHangupAction = scheme.telecomHangupAction
+        headsetTapMode = scheme.headsetTapMode
+        avrcpTrackControlsEnabled = scheme.avrcpTrackControlsEnabled
+        volumeKeyRecordingMode = scheme.volumeKeyRecordingMode
+        volumeKeyDraftMode = scheme.volumeKeyDraftMode
+        mirrorRecordingNotification = scheme.mirrorRecordingNotification
     }
 
     private fun cancelSessionRefresh() {
@@ -517,11 +516,12 @@ internal class VoiceCockpitState(
             val (ttsAvail, ttsVoices) = mlKitTtsSpeaker.inspectStatus(context)
             mlKitTtsStatus = ttsAvail
             mlKitTtsVoices = ttsVoices
-            if (selectedMlKitTtsVoice == null && ttsVoices.isNotEmpty()) {
+            if (selectedMlKitTtsVoice == null) {
                 val pick = ttsVoices.firstOrNull { it.availability == MlKitAvailability.AVAILABLE }?.name
-                    ?: ttsVoices.first().name
-                selectedMlKitTtsVoice = pick
-                tokenStore.setMlKitTtsVoice(pick)
+                if (pick != null) {
+                    selectedMlKitTtsVoice = pick
+                    tokenStore.setMlKitTtsVoice(pick)
+                }
             }
         }
     }
@@ -672,8 +672,6 @@ internal class VoiceCockpitState(
                     ttsPipeline = ttsPipeline,
                     ttsInputMode = ttsInputMode,
                     spokenDetailLevel = spokenDetailLevel,
-                    geminiVoice = selectedVoice,
-                    openAiVoice = selectedOpenAiVoice,
                     sttEngine = sttEngine,
                     sttFallbackToParakeet = sttFallbackToParakeet,
                     quickTurnDirectAnswer = quickTurnDirectAnswer,
@@ -732,21 +730,8 @@ internal class VoiceCockpitState(
         syncServerStateFromStore()
     }
 
-    fun setVolumeKeyStop(enabled: Boolean) {
-        volumeKeyStopRecording = enabled
-        tokenStore.setVolumeKeyStopRecording(enabled)
-        syncServerStateFromStore()
-    }
-
-    fun setTelecomCallMode(enabled: Boolean) {
-        telecomCallForRecording = enabled
-        tokenStore.setTelecomCallForRecording(enabled)
-        syncServerStateFromStore()
-    }
-
     fun selectBluetoothCaptureMode(mode: BluetoothCaptureMode) {
         bluetoothCaptureMode = mode
-        telecomCallForRecording = mode == BluetoothCaptureMode.TELECOM_HFP
         tokenStore.setBluetoothCaptureMode(mode)
         syncServerStateFromStore()
     }
@@ -771,7 +756,6 @@ internal class VoiceCockpitState(
 
     fun selectVolumeKeyRecordingMode(mode: VolumeKeyRecordingMode) {
         volumeKeyRecordingMode = mode
-        volumeKeyStopRecording = mode.isEnabled
         tokenStore.setVolumeKeyRecordingMode(mode)
         syncServerStateFromStore()
     }
@@ -837,21 +821,20 @@ internal class VoiceCockpitState(
         sessionsError = null
     }
 
-    fun setPinSco(enabled: Boolean) {
-        pinSco = enabled
-        tokenStore.setPinBluetoothSco(enabled)
-        boundService?.pinBluetoothSco = enabled
+    fun setUseBluetoothMic(enabled: Boolean) {
+        useBluetoothMicState.value = enabled
+        tokenStore.setUseBluetoothMic(enabled)
+        syncServerStateFromStore()
     }
 
-    fun togglePinSco() {
-        setPinSco(!pinSco)
+    fun toggleUseBluetoothMic() {
+        setUseBluetoothMic(!useBluetoothMic)
     }
 
     fun armPtt() {
         val intent = PttForegroundService.startIntent(
             context = context,
             action = PttForegroundService.ACTION_ARM,
-            pinSco = pinSco,
         )
         ContextCompat.startForegroundService(context, intent)
     }
@@ -1033,7 +1016,6 @@ internal fun rememberVoiceCockpitState(
             voicePickerInitialEngineState = voicePickerInitialEngineState,
             voicePickerInitialRoleState = voicePickerInitialRoleState,
             mlKitTtsSpeaker = mlKitTtsSpeaker,
-            initialPinSco = boundService?.pinBluetoothSco ?: tokenStore.getPinBluetoothSco(),
             onSessionExpiredAuthErrorState = onSessionExpiredAuthErrorState,
         )
     }
@@ -1053,13 +1035,6 @@ internal fun rememberVoiceCockpitState(
         }
     }
     activeDraftHolder.value = serviceStagedDraft ?: persistedDraftFallback
-
-    val servicePinSco = boundService?.pinBluetoothScoFlow?.collectAsState()?.value
-    LaunchedEffect(servicePinSco) {
-        if (servicePinSco != null) {
-            state.pinSco = servicePinSco
-        }
-    }
 
     LaunchedEffect(state.showVoicePicker) {
         if (state.showVoicePicker) {
@@ -1114,7 +1089,6 @@ internal fun VoiceCockpitSheets(
     onSignInServer: (ServerProfile) -> Unit,
     onAddServer: () -> Unit,
     onOpenSettings: () -> Unit,
-    includeVoicePickerSheet: Boolean = true,
 ) {
     if (state.showSessionPicker) {
         SessionPickerSheet(
@@ -1133,7 +1107,7 @@ internal fun VoiceCockpitSheets(
         )
     }
 
-    if (includeVoicePickerSheet && state.showVoicePicker) {
+    if (state.showVoicePicker) {
         VoicePickerSheet(
             ttsPipeline = state.ttsPipeline,
             roleProfiles = state.roleVoiceProfiles,
@@ -1154,6 +1128,7 @@ internal fun VoiceCockpitSheets(
             },
             onSelectOpenAiVoice = { role, voiceId -> state.selectRoleOpenAiVoice(role, voiceId) },
             systemVoices = state.systemVoices,
+            localSystemVoiceNames = state.localSystemVoiceNames,
             isLoadingSystemVoices = state.isLoadingSystemVoices,
             onRefreshSystemVoices = { state.refreshSystemVoices() },
             onSelectSystemVoice = { role, voiceName -> state.selectRoleSystemVoice(role, voiceName) },

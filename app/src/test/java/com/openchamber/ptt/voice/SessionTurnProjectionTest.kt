@@ -531,4 +531,305 @@ class SessionTurnProjectionTest {
             ),
         )
     }
+
+    @Test
+    fun `isStrictlyAfterAnchor handles null, Uninitialized, in-window, and evicted truncated-page anchors`() {
+        val records = listOf(
+            ParsedSessionRecord.UserRecord("z_u2", 0L, "Turn 2"),
+            ParsedSessionRecord.AssistantRecord("z_a2", 0L, 500L, "stop", true, "Zero-ts reply"),
+            ParsedSessionRecord.UserRecord("a_u3", 500L, "Turn 3"),
+            ParsedSessionRecord.AssistantRecord("a_a3", 500L, 500L, "stop", true, "Equal-ts reply"),
+            ParsedSessionRecord.UserRecord("b_u4", 700L, "Turn 4"),
+            ParsedSessionRecord.AssistantRecord("b_a4", 800L, 850L, "stop", true, "Later reply"),
+        )
+        val turns = SessionTurnProjection.buildSessionTurns(records)
+        val responses = turns.flatMap { it.responses }
+        val itemZeroTs = responses[0]
+        val itemEqualTs = responses[1]
+        val itemLater = responses[2]
+
+        // Null watermark allows when disarmed, blocks when armed
+        assertTrue(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemZeroTs,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = null,
+                armed = false,
+            ),
+        )
+        assertFalse(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemZeroTs,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = null,
+                armed = true,
+            ),
+        )
+
+        // Uninitialized watermark always blocks
+        assertFalse(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemLater,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = AutoSpeakWatermark.Uninitialized(armEpoch = 1L),
+                armed = true,
+            ),
+        )
+
+        // SESSION_START_BASELINE always allows
+        assertTrue(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemZeroTs,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = AutoSpeakWatermark.Established(
+                    armEpoch = 1L,
+                    anchorMessageId = SessionTurnProjection.SESSION_START_BASELINE,
+                    anchorCreatedAtMs = 0L,
+                ),
+                armed = true,
+            ),
+        )
+
+        // In-window anchor compares index strictly (immune to lexicographic order or equal/zero timestamps)
+        val inWindowAnchor = AutoSpeakWatermark.Established(
+            armEpoch = 1L,
+            anchorMessageId = "z_a2",
+            anchorCreatedAtMs = 500L,
+        )
+        assertFalse(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemZeroTs,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = inWindowAnchor,
+                armed = true,
+            ),
+        )
+        assertTrue(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemEqualTs,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = inWindowAnchor,
+                armed = true,
+            ),
+        )
+
+        // N2 fix: anchor evicted off truncated newest page (!reachedHistoryStart) with item in window
+        // returns true directly even when anchorCreatedAtMs > 0L and item.createdAtMs is 0L or equal!
+        val evictedWithPositiveTs = AutoSpeakWatermark.Established(
+            armEpoch = 2L,
+            anchorMessageId = "evicted_old_anchor",
+            anchorCreatedAtMs = 500L,
+        )
+        assertTrue(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemZeroTs,
+                records = records,
+                reachedHistoryStart = false,
+                watermark = evictedWithPositiveTs,
+                armed = true,
+            ),
+        )
+        assertTrue(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemEqualTs,
+                records = records,
+                reachedHistoryStart = false,
+                watermark = evictedWithPositiveTs,
+                armed = true,
+            ),
+        )
+        val evictedWithZeroTs = AutoSpeakWatermark.Established(
+            armEpoch = 2L,
+            anchorMessageId = "evicted_old_anchor",
+            anchorCreatedAtMs = 0L,
+        )
+        assertTrue(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemZeroTs,
+                records = records,
+                reachedHistoryStart = false,
+                watermark = evictedWithZeroTs,
+                armed = true,
+            ),
+        )
+
+        // When full history IS loaded (reachedHistoryStart = true), missing anchor falls back to timestamp
+        assertFalse(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemZeroTs,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = evictedWithPositiveTs,
+                armed = true,
+            ),
+        )
+        assertFalse(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemEqualTs,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = evictedWithPositiveTs,
+                armed = true,
+            ),
+        )
+        assertTrue(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemLater,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = evictedWithPositiveTs,
+                armed = true,
+            ),
+        )
+        assertFalse(
+            SessionTurnProjection.isStrictlyAfterAnchor(
+                item = itemLater,
+                records = records,
+                reachedHistoryStart = true,
+                watermark = evictedWithZeroTs,
+                armed = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `classifyPromptTurnSettlement distinguishes all four settlement states cleanly`() {
+        val baseRecords = listOf(
+            ParsedSessionRecord.UserRecord("u1", 100L, "One"),
+            ParsedSessionRecord.AssistantRecord("a1", 200L, 250L, "stop", true, "First reply"),
+            ParsedSessionRecord.IdleRecord("idle_1", 300L, "succeeded"),
+        )
+        val watermark = AutoSpeakWatermark.Established(
+            armEpoch = 1L,
+            anchorMessageId = "idle_1",
+            anchorCreatedAtMs = 300L,
+        )
+        val cursor = SessionReplyCursor(
+            armedBaselineMessageId = "idle_1",
+            armedBaselineCreatedAtMs = 300L,
+        )
+
+        fun classify(
+            records: List<ParsedSessionRecord>,
+            sentUserMessageId: String? = "u2",
+            preSendLatestRecordId: String? = "idle_1",
+            effectiveCursor: SessionReplyCursor? = cursor,
+        ): PromptTurnSettlement {
+            val turns = SessionTurnProjection.buildSessionTurns(records)
+            val window = TurnsWindow(
+                records = records,
+                turns = turns,
+                reachedHistoryStart = true,
+                latestSettledMessageId = SessionTurnProjection.computeLatestSettledMessageId(records, turns),
+            )
+            val feed = SessionTurnProjection.projectResponseFeed(
+                chronologicalRecords = records,
+                turns = turns,
+                cursor = effectiveCursor,
+                previousState = ResponseFeedState(),
+                reachedHistoryStart = true,
+            )
+            return SessionTurnProjection.classifyPromptTurnSettlement(
+                window = window,
+                feed = feed,
+                sentUserMessageId = sentUserMessageId,
+                preSendLatestRecordId = preSendLatestRecordId,
+                watermark = watermark,
+                armed = true,
+            )
+        }
+
+        // 1) sentUserMessageId absent even if an earlier subagent completed -> TurnStillRunning
+        val earlierSubagent = baseRecords + listOf(
+            ParsedSessionRecord.SyntheticRecord("syn_sub", 350L, TurnTriggerKind.SUBAGENT_REPORT, "explore", "done"),
+            ParsedSessionRecord.AssistantRecord("a_sub", 360L, 380L, "stop", true, "Subagent reply"),
+            ParsedSessionRecord.IdleRecord("idle_sub", 390L, "succeeded"),
+        )
+        assertEquals(PromptTurnSettlement.TurnStillRunning, classify(earlierSubagent))
+
+        // 2) sentUserMessageId opened with 0 assistants -> TurnStillRunning
+        assertEquals(
+            PromptTurnSettlement.TurnStillRunning,
+            classify(baseRecords + ParsedSessionRecord.UserRecord("u2", 400L, "Two")),
+        )
+
+        // 3) sentUserMessageId with completed tool-calls-only assistant -> TurnStillRunning
+        assertEquals(
+            PromptTurnSettlement.TurnStillRunning,
+            classify(
+                baseRecords + listOf(
+                    ParsedSessionRecord.UserRecord("u2", 400L, "Two"),
+                    ParsedSessionRecord.AssistantRecord("a2_1", 450L, 460L, "tool-calls", true, "Checking..."),
+                ),
+            ),
+        )
+
+        // 4) Incomplete post-send assistant -> FlushLagRetryNeeded
+        assertEquals(
+            PromptTurnSettlement.FlushLagRetryNeeded,
+            classify(
+                baseRecords + listOf(
+                    ParsedSessionRecord.UserRecord("u2", 400L, "Two"),
+                    ParsedSessionRecord.AssistantRecord("a2", 450L, null, null, true, "Partial..."),
+                ),
+            ),
+        )
+
+        // 5) No new records after preSendLatestRecordId when sentUserMessageId is null -> FlushLagRetryNeeded
+        assertEquals(
+            PromptTurnSettlement.FlushLagRetryNeeded,
+            classify(baseRecords, sentUserMessageId = null, preSendLatestRecordId = "idle_1"),
+        )
+
+        // 6) Settled with speakable reply -> ReadyToSpeak
+        assertEquals(
+            PromptTurnSettlement.ReadyToSpeak,
+            classify(
+                baseRecords + listOf(
+                    ParsedSessionRecord.UserRecord("u2", 400L, "Two"),
+                    ParsedSessionRecord.AssistantRecord("a2", 450L, 490L, "stop", true, "Done."),
+                    ParsedSessionRecord.IdleRecord("idle_2", 500L, "succeeded"),
+                ),
+            ),
+        )
+
+        // 7) Settled tool-only turn with no speakable text -> SettledNoSpeech
+        assertEquals(
+            PromptTurnSettlement.SettledNoSpeech,
+            classify(
+                baseRecords + listOf(
+                    ParsedSessionRecord.UserRecord("u2", 400L, "Silent tool"),
+                    ParsedSessionRecord.IdleRecord("idle_2", 500L, "succeeded"),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `isAudibleCommitThresholdReached enforces 1500ms floor and short-clip half threshold`() {
+        // Long or unknown duration clips require full 1_500ms
+        assertFalse(SessionTurnProjection.isAudibleCommitThresholdReached(1_499L, null))
+        assertTrue(SessionTurnProjection.isAudibleCommitThresholdReached(1_500L, null))
+        assertFalse(SessionTurnProjection.isAudibleCommitThresholdReached(600L, 0L))
+        assertFalse(SessionTurnProjection.isAudibleCommitThresholdReached(600L, -1_000L))
+        assertTrue(SessionTurnProjection.isAudibleCommitThresholdReached(1_500L, 0L))
+        assertFalse(SessionTurnProjection.isAudibleCommitThresholdReached(1_499L, 3_000L))
+        assertTrue(SessionTurnProjection.isAudibleCommitThresholdReached(1_500L, 3_000L))
+        assertFalse(SessionTurnProjection.isAudibleCommitThresholdReached(1_499L, 5_000L))
+        assertTrue(SessionTurnProjection.isAudibleCommitThresholdReached(1_500L, 5_000L))
+
+        // Short clips (< 3_000ms) commit at >= 50% duration (with minimum 1ms audible)
+        assertFalse(SessionTurnProjection.isAudibleCommitThresholdReached(599L, 1_200L))
+        assertTrue(SessionTurnProjection.isAudibleCommitThresholdReached(600L, 1_200L))
+        assertFalse(SessionTurnProjection.isAudibleCommitThresholdReached(1_498L, 2_999L))
+        assertTrue(SessionTurnProjection.isAudibleCommitThresholdReached(1_499L, 2_999L))
+        assertFalse(SessionTurnProjection.isAudibleCommitThresholdReached(0L, 1L))
+        assertTrue(SessionTurnProjection.isAudibleCommitThresholdReached(1L, 1L))
+    }
 }

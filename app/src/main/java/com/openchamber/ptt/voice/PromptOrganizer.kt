@@ -30,7 +30,7 @@ data class OrganizeResult(
 )
 
 /**
- * Runs fast post-ASR cleanup and Ramble Smart Merge / Revise via OpenChamber's
+ * Runs fast post-ASR cleanup and Staged Draft Smart Merge / Revise via OpenChamber's
  * `/api/small-model/generate`, propagating HTTP 401 and falling back deterministically on
  * timeouts or server errors so no voice burst is ever dropped.
  */

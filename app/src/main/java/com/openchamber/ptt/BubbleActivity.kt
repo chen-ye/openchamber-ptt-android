@@ -84,7 +84,7 @@ class BubbleActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val appContext = applicationContext
-        val tokenStore = TokenStore(appContext)
+        val tokenStore = TokenStore.getInstance(appContext)
         val httpClient = OpenChamberHttp.createClient(
             tokenForUrlProvider = { url -> tokenStore.getTokenForUrl(url) },
         )
@@ -128,6 +128,9 @@ class BubbleActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (!isChangingConfigurations) {
+            boundService?.stopVoicePreview()
+        }
         if (isServiceBound) {
             runCatching { unbindService(serviceConnection) }
             isServiceBound = false
@@ -217,7 +220,9 @@ private fun BubbleCockpitScreen(
                     )
                     OutlinedButton(
                         onClick = onOpenFullApp,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
                     ) {
                         Text("Open Setup")
                     }
@@ -272,7 +277,7 @@ private fun BubbleCockpitScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                val headsetMicLabel = if (cockpit.pinSco &&
+                val headsetMicLabel = if (cockpit.useBluetoothMic &&
                     cockpit.bluetoothCaptureMode == BluetoothCaptureMode.TELECOM_HFP
                 ) {
                     "Headset mic · Call"
@@ -280,8 +285,9 @@ private fun BubbleCockpitScreen(
                     "Headset mic"
                 }
                 FilterChip(
-                    selected = cockpit.pinSco,
-                    onClick = { cockpit.togglePinSco() },
+                    selected = cockpit.useBluetoothMic,
+                    onClick = { cockpit.toggleUseBluetoothMic() },
+                    modifier = Modifier.heightIn(min = 48.dp),
                     label = { Text(headsetMicLabel) },
                     leadingIcon = {
                         Icon(
@@ -294,6 +300,7 @@ private fun BubbleCockpitScreen(
 
                 AssistChip(
                     onClick = { cockpit.openVoicePicker() },
+                    modifier = Modifier.heightIn(min = 48.dp),
                     label = {
                         Text(
                             text = cockpit.activeVoiceChipLabel,

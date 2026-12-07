@@ -123,8 +123,36 @@ sealed interface ParsedSessionRecord {
     ) : ParsedSessionRecord
 }
 
+sealed interface AutoSpeakWatermark {
+    val armEpoch: Long
+
+    data class Uninitialized(
+        override val armEpoch: Long,
+        val liveCompletionCount: Int = 0,
+        val liveCompletionSeq: Long = 0L,
+        val minFloorMessageId: String? = null,
+        val minFloorCreatedAtMs: Long = 0L,
+        val inCompletedStreak: Boolean = false,
+    ) : AutoSpeakWatermark
+
+    data class Established(
+        override val armEpoch: Long,
+        val anchorMessageId: String,
+        val anchorCreatedAtMs: Long,
+    ) : AutoSpeakWatermark
+}
+
+sealed interface PromptTurnSettlement {
+    data object ReadyToSpeak : PromptTurnSettlement
+    data object SettledNoSpeech : PromptTurnSettlement
+    data object TurnStillRunning : PromptTurnSettlement
+    data object FlushLagRetryNeeded : PromptTurnSettlement
+}
+
 object SessionTurnProjection {
     const val SESSION_START_BASELINE = "__session_start__"
+    const val MIN_AUDIBLE_COMMIT_MS = 1_500L
+    const val SHORT_CLIP_THRESHOLD_MS = 3_000L
 
     fun buildSessionTurns(chronologicalRecords: List<ParsedSessionRecord>): List<SessionTurn> {
         if (chronologicalRecords.isEmpty()) return emptyList()
@@ -554,6 +582,152 @@ object SessionTurnProjection {
             directAnswer = previousState.directAnswer,
             autoSpeakPaused = previousState.autoSpeakPaused,
         )
+    }
+
+    /**
+     * Returns whether [item] occurred strictly after the active auto-speak [watermark].
+     *
+     * When [watermark] is [AutoSpeakWatermark.Established] and its anchor has been evicted off
+     * the truncated newest page (`anchorIdx < 0 && !reachedHistoryStart`), any item present on
+     * that newest page (`itemIdx >= 0`) strictly postdates the anchor regardless of missing or
+     * equal timestamps.
+     */
+    fun isStrictlyAfterAnchor(
+        item: AssistantResponseItem,
+        records: List<ParsedSessionRecord>,
+        reachedHistoryStart: Boolean,
+        watermark: AutoSpeakWatermark?,
+        armed: Boolean,
+    ): Boolean {
+        return when (watermark) {
+            null -> !armed
+            is AutoSpeakWatermark.Uninitialized -> false
+            is AutoSpeakWatermark.Established -> {
+                val anchorId = watermark.anchorMessageId
+                if (anchorId == SESSION_START_BASELINE) {
+                    return true
+                }
+                if (records.isNotEmpty()) {
+                    val anchorIdx = records.indexOfFirst { it.id == anchorId }
+                    val itemIdx = records.indexOfFirst { it.id == item.messageId }
+                    if (anchorIdx >= 0 && itemIdx >= 0) {
+                        return itemIdx > anchorIdx
+                    }
+                    if (anchorIdx < 0 && !reachedHistoryStart && itemIdx >= 0) {
+                        return true
+                    }
+                }
+                watermark.anchorCreatedAtMs > 0L && item.createdAtMs > watermark.anchorCreatedAtMs
+            }
+        }
+    }
+
+    fun nextItemToAutoSpeak(
+        feed: ResponseFeedState,
+        window: TurnsWindow?,
+        watermark: AutoSpeakWatermark?,
+        armed: Boolean,
+    ): AssistantResponseItem? {
+        if (feed.unreadQueue.isEmpty()) return null
+        val records = window?.records.orEmpty()
+        val reachedStart = window?.reachedHistoryStart ?: false
+        return feed.unreadQueue.firstOrNull { item ->
+            isStrictlyAfterAnchor(
+                item = item,
+                records = records,
+                reachedHistoryStart = reachedStart,
+                watermark = watermark,
+                armed = armed,
+            )
+        }
+    }
+
+    fun classifyPromptTurnSettlement(
+        window: TurnsWindow,
+        feed: ResponseFeedState,
+        sentUserMessageId: String?,
+        preSendLatestRecordId: String?,
+        watermark: AutoSpeakWatermark?,
+        armed: Boolean,
+    ): PromptTurnSettlement {
+        val cleanSentUserId = sentUserMessageId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanPreSendId = preSendLatestRecordId?.trim()?.takeIf { it.isNotEmpty() }
+        val records = window.records
+        val latestRecordId = records.lastOrNull()?.id
+
+        val sentUserIdx = cleanSentUserId?.let { id -> records.indexOfFirst { it.id == id } } ?: -1
+        if (cleanSentUserId != null && sentUserIdx < 0) {
+            return PromptTurnSettlement.TurnStillRunning
+        }
+
+        val preSendIdx = cleanPreSendId?.let { id -> records.indexOfFirst { it.id == id } } ?: -1
+        val postSendStartIdx = when {
+            sentUserIdx >= 0 -> sentUserIdx
+            cleanPreSendId != null && preSendIdx >= 0 -> preSendIdx + 1
+            cleanPreSendId != null && cleanPreSendId == latestRecordId -> records.size
+            else -> 0
+        }
+
+        val hasIncompletePostSendAssistant = postSendStartIdx < records.size &&
+            hasIncompleteAssistantFrom(records, postSendStartIdx)
+        if (hasIncompletePostSendAssistant) {
+            return PromptTurnSettlement.FlushLagRetryNeeded
+        }
+
+        if (postSendStartIdx >= records.size) {
+            return PromptTurnSettlement.FlushLagRetryNeeded
+        }
+
+        val lastTurn = window.turns.lastOrNull()
+        val promptTurnSettled = if (sentUserIdx >= 0) {
+            val postUserRecords = records.subList(sentUserIdx, records.size)
+            val postUserAssistants = postUserRecords.filterIsInstance<ParsedSessionRecord.AssistantRecord>()
+            val hasIdleAfterSent = postUserRecords.any { it is ParsedSessionRecord.IdleRecord }
+            val trailingAssistant = postUserAssistants.lastOrNull()
+            (lastTurn?.isIdle == true) ||
+                hasIdleAfterSent ||
+                (trailingAssistant != null && trailingAssistant.finish != "tool-calls")
+        } else {
+            true
+        }
+        if (!promptTurnSettled) {
+            return PromptTurnSettlement.TurnStillRunning
+        }
+
+        val nextSpeakItem = nextItemToAutoSpeak(
+            feed = feed,
+            window = window,
+            watermark = watermark,
+            armed = armed,
+        )
+        if (nextSpeakItem != null) {
+            return PromptTurnSettlement.ReadyToSpeak
+        }
+
+        if (lastTurn != null && !lastTurn.isIdle) {
+            val lastTurnStartIdx = records.indexOfFirst { it.id == lastTurn.turnId }.coerceAtLeast(postSendStartIdx)
+            val lastTurnRecords = records.subList(lastTurnStartIdx, records.size)
+            val hasNonToolCallCompletedAssistant = lastTurnRecords.any { rec ->
+                rec is ParsedSessionRecord.AssistantRecord && rec.finish != "tool-calls"
+            }
+            val lastTurnHasCompletedResponses = lastTurn.responses.any { it.isCompleted }
+            if (!lastTurnHasCompletedResponses && !hasNonToolCallCompletedAssistant) {
+                return PromptTurnSettlement.TurnStillRunning
+            }
+        }
+
+        return PromptTurnSettlement.SettledNoSpeech
+    }
+
+    fun isAudibleCommitThresholdReached(
+        audibleMs: Long,
+        estimatedDurationMs: Long?,
+    ): Boolean {
+        if (audibleMs >= MIN_AUDIBLE_COMMIT_MS) return true
+        return estimatedDurationMs != null &&
+            estimatedDurationMs > 0L &&
+            estimatedDurationMs < SHORT_CLIP_THRESHOLD_MS &&
+            audibleMs >= (estimatedDurationMs / 2L).coerceAtLeast(1L)
     }
 
     private fun handleOpener(

@@ -1,6 +1,7 @@
 package com.openchamber.ptt.audio
 
 import com.openchamber.ptt.tts.WavAudio
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.advanceTimeBy
@@ -8,6 +9,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -206,5 +208,91 @@ class AudioOutputCoordinatorTest {
         coordinator.onCueStarted(durationMs = 300L, useCommunicationUsage = true)
         coordinator.stopAll()
         assertEquals(160, coordinator.awaitCueDrainAndResolvePrerollMs(useCommunicationUsage = false))
+    }
+
+    @Test
+    fun `explicit completionSignal waits past heuristic estimate for cold on-device init and applies post-cue gap`() = runTest {
+        val coordinator = AudioOutputCoordinator(clockElapsedMs = { testScheduler.currentTime })
+        val cueDone = CompletableDeferred<Unit>()
+
+        // Heuristic estimate is 500ms, but cold TextToSpeech init stretches real completion to 1_800ms
+        coordinator.onCueStarted(
+            durationMs = 500L,
+            useCommunicationUsage = false,
+            completionSignal = cueDone,
+        )
+
+        val drain = async {
+            coordinator.awaitCueDrainAndResolvePrerollMs(useCommunicationUsage = false)
+        }
+        runCurrent()
+        assertFalse(drain.isCompleted)
+
+        // Past the 500ms heuristic estimate, drain MUST still wait for explicit completionSignal
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertFalse(drain.isCompleted)
+
+        // Cue finishes at t=1_800ms -> drains after 70ms post-cue gap (t=1_870ms) with warm sink (0ms preroll)
+        advanceTimeBy(300L)
+        runCurrent()
+        coordinator.onCueStopped(useCommunicationUsage = false, completionSignal = cueDone)
+        runCurrent()
+        assertFalse(drain.isCompleted)
+
+        advanceTimeBy(69L)
+        runCurrent()
+        assertFalse(drain.isCompleted)
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertTrue(drain.isCompleted)
+        assertEquals(0, drain.await())
+        assertEquals(1_870L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun `stale completionSignal stop cannot clear a newer cue, hung cue caps at MAX_ON_DEVICE_CUE_WAIT_MS, and SCO cue keeps A2DP cold`() = runTest {
+        val coordinator = AudioOutputCoordinator(clockElapsedMs = { testScheduler.currentTime })
+
+        // 1. Stale token cannot wipe a newer cue's completionSignal
+        val sig1 = CompletableDeferred<Unit>()
+        val sig2 = CompletableDeferred<Unit>()
+        coordinator.onCueStarted(durationMs = 400L, useCommunicationUsage = true, completionSignal = sig1)
+        coordinator.onCueStarted(durationMs = 400L, useCommunicationUsage = true, completionSignal = sig2)
+        coordinator.onCueStopped(useCommunicationUsage = true, completionSignal = sig1)
+
+        val drainSco = async {
+            coordinator.awaitCueDrainAndResolvePrerollMs(useCommunicationUsage = false)
+        }
+        runCurrent()
+        assertFalse(drainSco.isCompleted)
+
+        advanceTimeBy(150L)
+        coordinator.onCueStopped(useCommunicationUsage = true, completionSignal = sig2)
+        advanceTimeBy(AudioOutputCoordinator.DEFAULT_POST_CUE_GAP_MS)
+        runCurrent()
+        assertTrue(drainSco.isCompleted)
+        // SCO cue must not warm A2DP media sink -> 160ms cold preroll preserved
+        assertEquals(160, drainSco.await())
+
+        // 2. Hung on-device cue is bounded by MAX_ON_DEVICE_CUE_WAIT_MS (6_000ms) + 70ms gap
+        val hungSig = CompletableDeferred<Unit>()
+        val startMs = testScheduler.currentTime
+        coordinator.onCueStarted(durationMs = 500L, useCommunicationUsage = false, completionSignal = hungSig)
+        val drainHung = async {
+            coordinator.awaitCueDrainAndResolvePrerollMs(useCommunicationUsage = false)
+        }
+        advanceTimeBy(AudioOutputCoordinator.MAX_ON_DEVICE_CUE_WAIT_MS + AudioOutputCoordinator.DEFAULT_POST_CUE_GAP_MS - 1L)
+        runCurrent()
+        assertFalse(drainHung.isCompleted)
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertTrue(drainHung.isCompleted)
+        assertEquals(
+            startMs + AudioOutputCoordinator.MAX_ON_DEVICE_CUE_WAIT_MS + AudioOutputCoordinator.DEFAULT_POST_CUE_GAP_MS,
+            testScheduler.currentTime,
+        )
     }
 }

@@ -19,7 +19,7 @@ import java.time.format.DateTimeFormatter
  *
  * Pure Kotlin (zero `android.*` imports) so unit tests execute directly on the JVM.
  */
-class AudioDebugBuffer(
+internal class AudioDebugBuffer(
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
     private val elapsedClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -35,12 +35,12 @@ class AudioDebugBuffer(
     private var clearedAtSeq: Long = 0L
 
     private val _entries = MutableStateFlow<List<AudioDebugEntry>>(emptyList())
-    val entries: StateFlow<List<AudioDebugEntry>> = _entries.asStateFlow()
+    internal val entries: StateFlow<List<AudioDebugEntry>> = _entries.asStateFlow()
 
     private val _liveStatus = MutableStateFlow(AudioLiveStatusSnapshot())
-    val liveStatus: StateFlow<AudioLiveStatusSnapshot> = _liveStatus.asStateFlow()
+    internal val liveStatus: StateFlow<AudioLiveStatusSnapshot> = _liveStatus.asStateFlow()
 
-    fun record(
+    internal fun record(
         category: AudioDebugCategory,
         event: String,
         outcome: AudioDebugOutcome = AudioDebugOutcome.STATE_CHANGE,
@@ -94,13 +94,13 @@ class AudioDebugBuffer(
         return entry
     }
 
-    fun updateLiveStatus(
+    internal fun updateLiveStatus(
         transform: (AudioLiveStatusSnapshot) -> AudioLiveStatusSnapshot,
     ) {
         _liveStatus.update(transform)
     }
 
-    fun clear() {
+    internal fun clear() {
         val clearSeq = synchronized(lock) {
             clearedAtSeq = seqCounter
             seqCounter
@@ -114,7 +114,7 @@ class AudioDebugBuffer(
         }
     }
 
-    fun formatJsonl(
+    internal fun formatJsonl(
         entriesSnapshot: List<AudioDebugEntry> = entries.value,
     ): String {
         if (entriesSnapshot.isEmpty()) return ""
@@ -137,7 +137,7 @@ class AudioDebugBuffer(
         }
     }
 
-    fun formatSnapshotReport(
+    internal fun formatSnapshotReport(
         status: AudioLiveStatusSnapshot = liveStatus.value,
         entriesSnapshot: List<AudioDebugEntry> = entries.value,
     ): String {
@@ -181,7 +181,7 @@ class AudioDebugBuffer(
         }.trimEnd()
     }
 
-    companion object {
+    internal companion object {
         const val DEFAULT_MAX_ENTRIES = 300
 
         private val ISO_FORMATTER: DateTimeFormatter = DateTimeFormatter.ISO_INSTANT
@@ -189,6 +189,6 @@ class AudioDebugBuffer(
     }
 }
 
-object AudioDebugRegistry {
+internal object AudioDebugRegistry {
     val shared: AudioDebugBuffer = AudioDebugBuffer()
 }

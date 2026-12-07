@@ -4,10 +4,11 @@ import com.openchamber.ptt.service.VolumeKeyDraftMode
 import com.openchamber.ptt.service.VolumeKeyRecordingMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class RecordingVolumeKeyControllerTest {
+class VolumeKeyActionControllerTest {
     private class FakeMediaSessionVolumeAdapter : MediaSessionVolumeAdapter {
         var attachCalls = 0
         var restoreCalls = 0
@@ -33,33 +34,54 @@ class RecordingVolumeKeyControllerTest {
     }
 
     @Test
-    fun `attaches iff recording and featureEnabled, and ignores direction zero`() {
+    fun `attaches iff recording or draft is enabled while screen off, and ignores direction zero`() {
         val adapter = FakeMediaSessionVolumeAdapter()
-        val stoppedDirections = mutableListOf<Int>()
+        val actions = mutableListOf<Pair<VolumeKeyAction, Int>>()
         val diagnostics = mutableListOf<Triple<String, String, Map<String, String>>>()
-        val controller = RecordingVolumeKeyController(
+        val controller = VolumeKeyActionController(
             adapter = adapter,
-            onVolumeKeyStop = { stoppedDirections += it },
+            onVolumeAction = { action, dir -> actions += action to dir },
         )
         controller.onDiagnosticEvent = { event, outcome, details ->
             diagnostics += Triple(event, outcome, details)
         }
 
-        controller.sync(isRecording = false, featureEnabled = false)
-        controller.sync(isRecording = false, featureEnabled = true)
-        controller.sync(isRecording = true, featureEnabled = false)
+        controller.sync(
+            episode = VolumeKeyEpisode.NONE,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.OFF,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
+        controller.sync(
+            episode = VolumeKeyEpisode.NONE,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.SEND_AND_DISCARD,
+        )
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.OFF,
+            draftMode = VolumeKeyDraftMode.SEND_AND_DISCARD,
+        )
         assertEquals(0, adapter.attachCalls)
         assertEquals(0, adapter.restoreCalls)
         assertFalse(controller.isAttached)
 
-        controller.sync(isRecording = true, featureEnabled = true)
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(1, adapter.attachCalls)
         assertTrue(adapter.isRemoteAttached)
         assertTrue(controller.isAttached)
+        assertEquals(VolumeKeyEpisode.RECORDING, controller.activeEpisode)
 
-        // ACTION_UP (direction == 0) is ignored without detaching or stopping
+        // ACTION_UP (direction == 0) is ignored without detaching or invoking callback
         adapter.dispatchAdjust(0)
-        assertTrue(stoppedDirections.isEmpty())
+        assertTrue(actions.isEmpty())
         assertTrue(adapter.isRemoteAttached)
         assertTrue(controller.isAttached)
         assertEquals(0, adapter.restoreCalls)
@@ -68,87 +90,132 @@ class RecordingVolumeKeyControllerTest {
     }
 
     @Test
-    fun `first volume adjustment restores STREAM_MUSIC immediately before stop callback and debounces repeats`() {
+    fun `first volume adjustment restores STREAM_MUSIC immediately before action callback and debounces repeats`() {
         val adapter = FakeMediaSessionVolumeAdapter()
         val timeline = mutableListOf<String>()
         val diagnostics = mutableListOf<Triple<String, String, Map<String, String>>>()
         adapter.onRestoreHook = { timeline += "restore_stream_music" }
 
-        val controller = RecordingVolumeKeyController(
+        val controller = VolumeKeyActionController(
             adapter = adapter,
-            onVolumeKeyStop = { dir -> timeline += "stop:$dir" },
+            onVolumeAction = { action, dir -> timeline += "${action.name}:$dir" },
         )
         controller.onDiagnosticEvent = { event, outcome, details ->
             diagnostics += Triple(event, outcome, details)
         }
 
-        controller.sync(isRecording = true, featureEnabled = true)
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(1, adapter.attachCalls)
 
-        // Press Volume Down (-1): restores local STREAM_MUSIC BEFORE invoking onVolumeKeyStop
+        // Press Volume Down (-1): restores local STREAM_MUSIC BEFORE invoking onVolumeAction
         adapter.dispatchAdjust(-1)
-        assertEquals(listOf("restore_stream_music", "stop:-1"), timeline)
+        assertEquals(listOf("restore_stream_music", "STOP_QUICK_SEND:-1"), timeline)
         assertFalse(adapter.isRemoteAttached)
         assertFalse(controller.isAttached)
         assertEquals(1, adapter.restoreCalls)
         assertEquals("ACCEPTED", diagnostics.last().second)
         assertEquals("-1", diagnostics.last().third["direction"])
 
-        // Repeat direction -1 (or +1) during same recording is debounced
+        // Repeat direction -1 (or +1) during same episode is debounced
         adapter.dispatchAdjust(-1)
         adapter.dispatchAdjust(1)
-        assertEquals(listOf("restore_stream_music", "stop:-1"), timeline)
+        assertEquals(listOf("restore_stream_music", "STOP_QUICK_SEND:-1"), timeline)
         assertEquals(1, adapter.restoreCalls)
         assertEquals("IGNORED", diagnostics.last().second)
         assertEquals("already_triggered", diagnostics.last().third["reason"])
 
-        // Redundant sync while still in the same recording does not re-attach
-        controller.sync(isRecording = true, featureEnabled = true)
+        // Redundant sync while still in the same episode does not re-attach
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(1, adapter.attachCalls)
         assertFalse(controller.isAttached)
 
-        // Exiting recording cleans up state without redundant restoreLocalStreamMusic
-        controller.sync(isRecording = false, featureEnabled = true)
+        // Exiting episode cleans up state without redundant restoreLocalStreamMusic
+        controller.sync(
+            episode = VolumeKeyEpisode.NONE,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(1, adapter.restoreCalls)
 
-        // Fresh recording resets latch and re-attaches; stale provider from recording #1 is ignored
-        controller.sync(isRecording = true, featureEnabled = true)
+        // Fresh recording resets latch and re-attaches; stale provider from episode #1 is ignored
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(2, adapter.attachCalls)
         assertTrue(controller.isAttached)
 
         adapter.dispatchAdjust(-1, index = 0)
-        assertEquals(listOf("restore_stream_music", "stop:-1"), timeline)
+        assertEquals(listOf("restore_stream_music", "STOP_QUICK_SEND:-1"), timeline)
         assertEquals("IGNORED", diagnostics.last().second)
         assertEquals("not_attached", diagnostics.last().third["reason"])
 
-        // Recording #2 provider triggers cleanly
+        // Episode #2 provider triggers cleanly
         adapter.dispatchAdjust(1, index = 1)
         assertEquals(
-            listOf("restore_stream_music", "stop:-1", "restore_stream_music", "stop:1"),
+            listOf(
+                "restore_stream_music",
+                "STOP_QUICK_SEND:-1",
+                "restore_stream_music",
+                "STOP_QUICK_SEND:1",
+            ),
             timeline,
         )
     }
 
     @Test
-    fun `STREAM_MUSIC is restored on exit from recording, feature toggle off, and release`() {
+    fun `STREAM_MUSIC is restored on episode exit, feature toggle off, and release`() {
         val adapter = FakeMediaSessionVolumeAdapter()
-        val controller = RecordingVolumeKeyController(
+        val controller = VolumeKeyActionController(
             adapter = adapter,
-            onVolumeKeyStop = {},
+            onVolumeAction = { _, _ -> },
         )
 
-        // 1. Exit recording restores STREAM_MUSIC
-        controller.sync(isRecording = true, featureEnabled = true)
+        // 1. Exit episode restores STREAM_MUSIC
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(1, adapter.attachCalls)
-        controller.sync(isRecording = false, featureEnabled = true)
+        controller.sync(
+            episode = VolumeKeyEpisode.NONE,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(1, adapter.restoreCalls)
         assertFalse(adapter.isRemoteAttached)
         assertFalse(controller.isAttached)
 
-        // 2. Toggling feature off mid-recording restores STREAM_MUSIC
-        controller.sync(isRecording = true, featureEnabled = true)
+        // 2. Toggling feature off mid-episode restores STREAM_MUSIC
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(2, adapter.attachCalls)
-        controller.sync(isRecording = true, featureEnabled = false)
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.OFF,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(2, adapter.restoreCalls)
         assertFalse(adapter.isRemoteAttached)
         assertFalse(controller.isAttached)
@@ -162,8 +229,13 @@ class RecordingVolumeKeyControllerTest {
         assertEquals("IGNORED", diagnostics.last().second)
         assertEquals("not_attached", diagnostics.last().third["reason"])
 
-        // Toggling feature back on mid-recording (before trigger) re-attaches
-        controller.sync(isRecording = true, featureEnabled = true)
+        // Toggling feature back on mid-episode (before trigger) re-attaches
+        controller.sync(
+            episode = VolumeKeyEpisode.RECORDING,
+            isScreenOff = true,
+            recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+            draftMode = VolumeKeyDraftMode.OFF,
+        )
         assertEquals(3, adapter.attachCalls)
         assertTrue(controller.isAttached)
 
@@ -172,6 +244,7 @@ class RecordingVolumeKeyControllerTest {
         assertEquals(3, adapter.restoreCalls)
         assertFalse(adapter.isRemoteAttached)
         assertFalse(controller.isAttached)
+        assertEquals(VolumeKeyEpisode.NONE, controller.activeEpisode)
         controller.release()
         assertEquals(3, adapter.restoreCalls)
     }
@@ -180,12 +253,12 @@ class RecordingVolumeKeyControllerTest {
     fun `screen-on never intercepts and screen toggle mid-episode preserves trigger capability`() {
         val adapter = FakeMediaSessionVolumeAdapter()
         val actions = mutableListOf<Pair<VolumeKeyAction, Int>>()
-        val controller = RecordingVolumeKeyController(
+        val controller = VolumeKeyActionController(
             adapter = adapter,
             onVolumeAction = { action, dir -> actions += action to dir },
         )
 
-        // Screen ON -> stays detached for both RECORDING and DRAFT
+        // Screen ON -> stays detached for RECORDING
         controller.sync(
             episode = VolumeKeyEpisode.RECORDING,
             isScreenOff = false,
@@ -233,7 +306,7 @@ class RecordingVolumeKeyControllerTest {
         val adapter = FakeMediaSessionVolumeAdapter()
         val actions = mutableListOf<Pair<VolumeKeyAction, Int>>()
         val diagnostics = mutableListOf<Triple<String, String, Map<String, String>>>()
-        val controller = RecordingVolumeKeyController(
+        val controller = VolumeKeyActionController(
             adapter = adapter,
             onVolumeAction = { action, dir -> actions += action to dir },
         )
@@ -282,5 +355,69 @@ class RecordingVolumeKeyControllerTest {
             actions,
         )
         assertFalse(controller.isAttached)
+    }
+
+    @Test
+    fun `resolveAction maps every recording and draft mode direction accurately`() {
+        assertNull(
+            VolumeKeyActionController.resolveAction(
+                episode = VolumeKeyEpisode.RECORDING,
+                recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+                draftMode = VolumeKeyDraftMode.OFF,
+                direction = 0,
+            ),
+        )
+        assertNull(
+            VolumeKeyActionController.resolveAction(
+                episode = VolumeKeyEpisode.NONE,
+                recordingMode = VolumeKeyRecordingMode.ANY_SEND,
+                draftMode = VolumeKeyDraftMode.SEND_AND_DISCARD,
+                direction = 1,
+            ),
+        )
+        assertEquals(
+            VolumeKeyAction.STOP_STAGE_DRAFT,
+            VolumeKeyActionController.resolveAction(
+                episode = VolumeKeyEpisode.RECORDING,
+                recordingMode = VolumeKeyRecordingMode.ANY_STAGE,
+                draftMode = VolumeKeyDraftMode.OFF,
+                direction = 1,
+            ),
+        )
+        assertEquals(
+            VolumeKeyAction.STOP_QUICK_SEND,
+            VolumeKeyActionController.resolveAction(
+                episode = VolumeKeyEpisode.RECORDING,
+                recordingMode = VolumeKeyRecordingMode.SPLIT_SEND_STAGE,
+                draftMode = VolumeKeyDraftMode.OFF,
+                direction = 1,
+            ),
+        )
+        assertEquals(
+            VolumeKeyAction.STOP_STAGE_DRAFT,
+            VolumeKeyActionController.resolveAction(
+                episode = VolumeKeyEpisode.RECORDING,
+                recordingMode = VolumeKeyRecordingMode.SPLIT_SEND_STAGE,
+                draftMode = VolumeKeyDraftMode.OFF,
+                direction = -1,
+            ),
+        )
+        assertNull(
+            VolumeKeyActionController.resolveAction(
+                episode = VolumeKeyEpisode.DRAFT,
+                recordingMode = VolumeKeyRecordingMode.OFF,
+                draftMode = VolumeKeyDraftMode.SEND_ONLY,
+                direction = -1,
+            ),
+        )
+        assertEquals(
+            VolumeKeyAction.COMMIT_DRAFT,
+            VolumeKeyActionController.resolveAction(
+                episode = VolumeKeyEpisode.DRAFT,
+                recordingMode = VolumeKeyRecordingMode.OFF,
+                draftMode = VolumeKeyDraftMode.SEND_ONLY,
+                direction = 1,
+            ),
+        )
     }
 }

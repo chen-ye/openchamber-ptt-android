@@ -158,7 +158,7 @@ enum class ControlPreset(
 }
 
 data class ControlSchemeConfig(
-    val pinBluetoothSco: Boolean = false,
+    val useBluetoothMic: Boolean = false,
     val bluetoothCaptureMode: BluetoothCaptureMode = BluetoothCaptureMode.DEFAULT,
     val telecomHangupAction: TelecomHangupAction = TelecomHangupAction.DEFAULT,
     val headsetTapMode: HeadsetTapMode = HeadsetTapMode.DEFAULT,
@@ -171,7 +171,7 @@ data class ControlSchemeConfig(
         get() = bluetoothCaptureMode == BluetoothCaptureMode.TELECOM_HFP
 
     val isTelecomActiveWithHeadsetMic: Boolean
-        get() = pinBluetoothSco && isTelecomCallEnabled
+        get() = useBluetoothMic && isTelecomCallEnabled
 
     val resolvedPreset: ControlPreset
         get() = when {

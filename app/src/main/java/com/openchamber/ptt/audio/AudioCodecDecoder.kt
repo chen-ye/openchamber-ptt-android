@@ -90,6 +90,102 @@ object AudioCodecDecoder {
         }
     }
 
+    /**
+     * Converts a parsed [WavAudio] payload (8/16/24/32-bit PCM or 32-bit IEEE float, mono or
+     * stereo) into a little-endian 16-bit PCM [PcmClip] suitable for `MODE_STATIC` playback.
+     */
+    fun wavToPcm16Clip(
+        wav: WavAudio,
+        minDurationMs: Int = 20,
+    ): PcmClip? {
+        if (wav.sampleRate <= 0 || wav.channels !in 1..2 || wav.pcmData.isEmpty()) {
+            return null
+        }
+        val pcm16 = convertWavToPcm16Bytes(wav) ?: return null
+        if (pcm16.isEmpty()) return null
+        val bytesPerSecond = wav.sampleRate.toLong() * wav.channels * 2L
+        val durationMs = if (bytesPerSecond > 0L) {
+            ((pcm16.size.toLong() * 1000L) / bytesPerSecond).toInt().coerceAtLeast(minDurationMs)
+        } else {
+            minDurationMs.coerceAtLeast(1)
+        }
+        return PcmClip(
+            pcmBytes = pcm16,
+            sampleRateHz = wav.sampleRate,
+            channelCount = wav.channels,
+            durationMs = durationMs,
+        )
+    }
+
+    internal fun convertWavToPcm16Bytes(wav: WavAudio): ByteArray? {
+        val src = wav.pcmData
+        if (src.isEmpty() || wav.channels <= 0 || wav.bitsPerSample <= 0 || wav.bitsPerSample % 8 != 0) {
+            return null
+        }
+        val bytesPerSample = wav.bitsPerSample / 8
+        val frameBytes = wav.channels * bytesPerSample
+        val frameCount = src.size / frameBytes
+        if (frameCount <= 0) return null
+        val sampleCount = frameCount * wav.channels
+        val usableBytes = frameCount * frameBytes
+
+        return when (wav.audioFormat) {
+            WavAudio.FORMAT_PCM -> when (wav.bitsPerSample) {
+                8 -> {
+                    val out = ByteArray(sampleCount * 2)
+                    for (i in 0 until sampleCount) {
+                        val sample16 = ((src[i].toInt() and 0xFF) - 128) shl 8
+                        out[i * 2] = (sample16 and 0xFF).toByte()
+                        out[i * 2 + 1] = ((sample16 ushr 8) and 0xFF).toByte()
+                    }
+                    out
+                }
+                16 -> if (usableBytes == src.size) src else src.copyOf(usableBytes)
+                24 -> {
+                    val out = ByteArray(sampleCount * 2)
+                    for (i in 0 until sampleCount) {
+                        val base = i * 3
+                        out[i * 2] = src[base + 1]
+                        out[i * 2 + 1] = src[base + 2]
+                    }
+                    out
+                }
+                32 -> {
+                    val out = ByteArray(sampleCount * 2)
+                    for (i in 0 until sampleCount) {
+                        val base = i * 4
+                        out[i * 2] = src[base + 2]
+                        out[i * 2 + 1] = src[base + 3]
+                    }
+                    out
+                }
+                else -> null
+            }
+            WavAudio.FORMAT_IEEE_FLOAT -> when (wav.bitsPerSample) {
+                32 -> {
+                    val out = ByteArray(sampleCount * 2)
+                    for (i in 0 until sampleCount) {
+                        val base = i * 4
+                        val bits = (src[base].toInt() and 0xFF) or
+                            ((src[base + 1].toInt() and 0xFF) shl 8) or
+                            ((src[base + 2].toInt() and 0xFF) shl 16) or
+                            ((src[base + 3].toInt() and 0xFF) shl 24)
+                        val f = Float.fromBits(bits)
+                        val clamped = if (f.isNaN()) 0f else f.coerceIn(-1f, 1f)
+                        val sample16 = (clamped * Short.MAX_VALUE)
+                            .roundToInt()
+                            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        out[i * 2] = (sample16 and 0xFF).toByte()
+                        out[i * 2 + 1] = ((sample16 ushr 8) and 0xFF).toByte()
+                    }
+                    out
+                }
+                else -> null
+            }
+            else -> null
+        }
+    }
+
     private fun decodeFromExtractor(
         extractor: MediaExtractor,
         shouldStop: () -> Boolean,

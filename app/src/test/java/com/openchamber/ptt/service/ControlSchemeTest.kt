@@ -14,10 +14,10 @@ class ControlSchemeTest {
         assertEquals(ControlPreset.STANDARD, base.resolvedPreset)
 
         val shokz = base
-            .copy(pinBluetoothSco = true, mirrorRecordingNotification = false)
+            .copy(useBluetoothMic = true, mirrorRecordingNotification = false)
             .applyingPreset(ControlPreset.SHOKZ_SINGLE_TAP)
         assertEquals(ControlPreset.SHOKZ_SINGLE_TAP, shokz.resolvedPreset)
-        assertTrue(shokz.pinBluetoothSco)
+        assertTrue(shokz.useBluetoothMic)
         assertFalse(shokz.mirrorRecordingNotification)
         assertEquals(BluetoothCaptureMode.TELECOM_HFP, shokz.bluetoothCaptureMode)
         assertEquals(TelecomHangupAction.QUICK_SEND, shokz.telecomHangupAction)
@@ -31,7 +31,7 @@ class ControlSchemeTest {
 
         val restoredStandard = custom.applyingPreset(ControlPreset.STANDARD)
         assertEquals(ControlPreset.STANDARD, restoredStandard.resolvedPreset)
-        assertTrue(restoredStandard.pinBluetoothSco)
+        assertTrue(restoredStandard.useBluetoothMic)
         assertFalse(restoredStandard.mirrorRecordingNotification)
     }
 
@@ -50,7 +50,7 @@ class ControlSchemeTest {
     @Test
     fun `ControlHintFormatter dynamically adapts hints for Shokz single-tap, volume keys, and Telecom hangup`() {
         val shokz = ControlSchemeConfig(
-            pinBluetoothSco = true,
+            useBluetoothMic = true,
             bluetoothCaptureMode = BluetoothCaptureMode.TELECOM_HFP,
             telecomHangupAction = TelecomHangupAction.SEND_IMMEDIATELY,
             headsetTapMode = HeadsetTapMode.SINGLE_ONLY,

@@ -54,13 +54,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.openchamber.ptt.R
 import com.openchamber.ptt.tts.MlKitTtsVoiceSummary
@@ -97,6 +96,7 @@ internal fun VoicePickerScreen(
     onDownloadMlKitVoice: (String?) -> Unit,
     onSelectOpenAiVoice: (VoiceRole, String?) -> Unit,
     systemVoices: List<SystemTtsVoiceSummary>,
+    localSystemVoiceNames: List<String> = emptyList(),
     isLoadingSystemVoices: Boolean,
     onRefreshSystemVoices: () -> Unit,
     onSelectSystemVoice: (VoiceRole, String?) -> Unit,
@@ -162,16 +162,17 @@ internal fun VoicePickerScreen(
             onDownloadMlKitVoice = onDownloadMlKitVoice,
             onSelectOpenAiVoice = onSelectOpenAiVoice,
             systemVoices = systemVoices,
+            localSystemVoiceNames = localSystemVoiceNames,
             onSelectSystemVoice = onSelectSystemVoice,
             onSetRolePreferredEngine = onSetRolePreferredEngine,
             onPreviewVoice = onPreviewVoice,
-            onOpenTtsSettings = onOpenTtsSettings,
-            expandListToFillHeight = true,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .imePadding()
                 .padding(vertical = 8.dp),
+            onOpenTtsSettings = onOpenTtsSettings,
+            expandListToFillHeight = true,
         )
     }
 }
@@ -196,6 +197,7 @@ internal fun VoicePickerSheet(
     onDownloadMlKitVoice: (String?) -> Unit,
     onSelectOpenAiVoice: (VoiceRole, String?) -> Unit,
     systemVoices: List<SystemTtsVoiceSummary>,
+    localSystemVoiceNames: List<String> = emptyList(),
     isLoadingSystemVoices: Boolean,
     onRefreshSystemVoices: () -> Unit,
     onSelectSystemVoice: (VoiceRole, String?) -> Unit,
@@ -263,17 +265,18 @@ internal fun VoicePickerSheet(
                 onDownloadMlKitVoice = onDownloadMlKitVoice,
                 onSelectOpenAiVoice = onSelectOpenAiVoice,
                 systemVoices = systemVoices,
+                localSystemVoiceNames = localSystemVoiceNames,
                 onSelectSystemVoice = onSelectSystemVoice,
                 onSetRolePreferredEngine = onSetRolePreferredEngine,
                 onPreviewVoice = onPreviewVoice,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
                 onOpenTtsSettings = {
                     onDismiss()
                     onOpenSettings()
                 },
                 expandListToFillHeight = false,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false),
             )
         }
     }
@@ -351,16 +354,15 @@ internal fun VoicePickerContent(
     onDownloadMlKitVoice: (String?) -> Unit,
     onSelectOpenAiVoice: (VoiceRole, String?) -> Unit,
     systemVoices: List<SystemTtsVoiceSummary>,
+    localSystemVoiceNames: List<String>,
     onSelectSystemVoice: (VoiceRole, String?) -> Unit,
     onSetRolePreferredEngine: (VoiceRole, TtsEngine?) -> Unit,
     onPreviewVoice: (VoiceRole, TtsEngine, String?) -> Unit,
+    modifier: Modifier = Modifier,
     onOpenTtsSettings: (() -> Unit)? = null,
     expandListToFillHeight: Boolean = false,
-    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    @Suppress("DEPRECATION")
-    val clipboardManager = LocalClipboardManager.current
 
     var geminiQuery by rememberSaveable { mutableStateOf("") }
     var openAiQuery by rememberSaveable { mutableStateOf("") }
@@ -394,6 +396,9 @@ internal fun VoicePickerContent(
         systemVoices.associate { it.name to it.label }
     }
     val systemVoiceNames = remember(systemVoices) { systemVoices.map { it.name } }
+    val effectiveLocalSystemVoices = remember(localSystemVoiceNames, systemVoiceNames) {
+        localSystemVoiceNames.ifEmpty { systemVoiceNames }
+    }
 
     val activeRoleSummary = remember(
         activeRole,
@@ -402,6 +407,7 @@ internal fun VoicePickerContent(
         geminiVoiceIds,
         mlKitVoiceNames,
         systemVoiceLabels,
+        effectiveLocalSystemVoices,
     ) {
         VoiceRoleResolver.formatRoleSummaryLabel(
             role = activeRole,
@@ -410,6 +416,7 @@ internal fun VoicePickerContent(
             availableGeminiVoices = geminiVoiceIds,
             availableMlKitVoices = mlKitVoiceNames,
             availableSystemVoiceLabels = systemVoiceLabels,
+            availableLocalSystemVoices = effectiveLocalSystemVoices,
         )
     }
 
@@ -419,7 +426,7 @@ internal fun VoicePickerContent(
         activeEngine,
         geminiVoiceIds,
         mlKitVoiceNames,
-        systemVoiceNames,
+        effectiveLocalSystemVoices,
     ) {
         val cleared = when (activeEngine) {
             TtsEngine.GEMINI_BRIDGE -> roleProfiles[activeRole].copy(geminiVoice = null)
@@ -434,7 +441,7 @@ internal fun VoicePickerContent(
             profiles = roleProfiles.withRole(activeRole, cleared),
             availableGeminiVoices = geminiVoiceIds,
             availableMlKitVoices = mlKitVoiceNames,
-            availableSystemVoices = systemVoiceNames,
+            availableSystemVoices = effectiveLocalSystemVoices,
         )
     }
 
@@ -610,112 +617,55 @@ internal fun VoicePickerContent(
                         (geminiQuery.isBlank() ||
                             "auto $autoGeminiLabel".lowercase().contains(geminiQuery.trim().lowercase()))
 
-                    OutlinedTextField(
-                        value = geminiQuery,
-                        onValueChange = { geminiQuery = it },
-                        label = { Text("Search Gemini voices") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    if (!geminiError.isNullOrBlank()) {
-                        Text(
-                            text = geminiError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-
-                    if (!showAutoRow && filteredGemini.isEmpty() && !isLoadingGemini) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = if (geminiVoices.isEmpty()) "No Gemini voices loaded" else "No matching voices",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            if (geminiVoices.isEmpty()) {
-                                TextButton(
-                                    onClick = onRefreshGemini,
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Text("Reload voices")
-                                }
-                            }
-                        }
-                    } else {
-                        LazyColumn(
-                            modifier = listContainerModifier.selectableGroup(),
-                            contentPadding = PaddingValues(bottom = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (showAutoRow) {
-                                item(key = "__auto_gemini__") {
-                                    VoiceOptionRow(
-                                        title = "Auto ($autoGeminiLabel)",
-                                        subtitle = "Stays distinct from Main Agent automatically",
-                                        selected = explicitGemini == null,
-                                        onClick = { onSelectGeminiVoice(activeRole, null) },
-                                        onPreview = {
-                                            onPreviewVoice(activeRole, TtsEngine.GEMINI_BRIDGE, autoGeminiLabel)
-                                        },
-                                    )
-                                }
-                            }
-                            if (filteredGemini.isEmpty() && !isLoadingGemini) {
-                                item(key = "__empty_gemini__") {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 12.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Text(
-                                            text = if (geminiVoices.isEmpty()) "No Gemini voices loaded" else "No matching voices",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                        if (geminiVoices.isEmpty()) {
-                                            TextButton(
-                                                onClick = onRefreshGemini,
-                                                modifier = Modifier.heightIn(min = 48.dp),
-                                            ) {
-                                                Text("Reload voices")
-                                            }
-                                        }
-                                    }
-                                }
+                    SearchableVoiceCatalogList(
+                        items = filteredGemini.map { voice ->
+                            val selected = if (activeRole == VoiceRole.AGENT) {
+                                effectiveAgentGemini.equals(voice.id, ignoreCase = true)
                             } else {
-                                items(filteredGemini, key = { it.id }) { voice ->
-                                    val selected = if (activeRole == VoiceRole.AGENT) {
-                                        effectiveAgentGemini.equals(voice.id, ignoreCase = true)
-                                    } else {
-                                        explicitGemini != null && explicitGemini.equals(voice.id, ignoreCase = true)
-                                    }
-                                    val meta = listOfNotNull(
-                                        voice.style.takeIf { it.isNotBlank() },
-                                        voice.gender.takeIf { it.isNotBlank() },
-                                        voice.accent.takeIf { it.isNotBlank() },
-                                    ).joinToString(" · ")
-                                    VoiceOptionRow(
-                                        title = voice.label,
-                                        subtitle = meta.ifBlank { null },
-                                        selected = selected,
-                                        onClick = { onSelectGeminiVoice(activeRole, voice.id) },
-                                        onPreview = {
-                                            onPreviewVoice(activeRole, TtsEngine.GEMINI_BRIDGE, voice.id)
-                                        },
-                                    )
-                                }
+                                explicitGemini != null && explicitGemini.equals(voice.id, ignoreCase = true)
                             }
-                        }
-                    }
+                            val meta = listOfNotNull(
+                                voice.style.takeIf { it.isNotBlank() },
+                                voice.gender.takeIf { it.isNotBlank() },
+                                voice.accent.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
+                            VoiceCatalogItem(
+                                key = voice.id,
+                                title = voice.label,
+                                subtitle = meta.ifBlank { null },
+                                selected = selected,
+                                onClick = { onSelectGeminiVoice(activeRole, voice.id) },
+                                onPreview = {
+                                    onPreviewVoice(activeRole, TtsEngine.GEMINI_BRIDGE, voice.id)
+                                },
+                            )
+                        },
+                        modifier = listContainerModifier,
+                        searchQuery = geminiQuery,
+                        onSearchQueryChange = { geminiQuery = it },
+                        searchLabel = "Search Gemini voices",
+                        errorText = geminiError,
+                        autoOption = if (showAutoRow) {
+                            VoiceCatalogItem(
+                                key = "__auto_gemini__",
+                                title = "Auto ($autoGeminiLabel)",
+                                subtitle = "Stays distinct from Main Agent automatically",
+                                selected = explicitGemini == null,
+                                onClick = { onSelectGeminiVoice(activeRole, null) },
+                                onPreview = {
+                                    onPreviewVoice(activeRole, TtsEngine.GEMINI_BRIDGE, autoGeminiLabel)
+                                },
+                            )
+                        } else {
+                            null
+                        },
+                        isLoading = isLoadingGemini,
+                        emptyState = VoiceCatalogEmptyState(
+                            message = if (geminiVoices.isEmpty()) "No Gemini voices loaded" else "No matching voices",
+                            actionLabel = if (geminiVoices.isEmpty()) "Reload voices" else null,
+                            onAction = if (geminiVoices.isEmpty()) onRefreshGemini else null,
+                        ),
+                    )
                 }
 
                 TtsEngine.MLKIT_GENAI -> {
@@ -760,7 +710,7 @@ internal fun VoicePickerContent(
                                                 appendLine("Packages: ${MlKitSttClient.buildPackageDiagnostic(context)}")
                                                 append("TTS GenAI: ${mlKitStatus.availability} | ${mlKitStatus.detail ?: "ok"}")
                                             }
-                                            clipboardManager.setText(AnnotatedString(report))
+                                            copyPlainTextToClipboard(context, "ML Kit diagnostics", report)
                                             Toast.makeText(context, "Copied ML Kit diagnostics", Toast.LENGTH_SHORT).show()
                                         },
                                         modifier = Modifier
@@ -778,27 +728,8 @@ internal fun VoicePickerContent(
                         } ?: mlKitVoices.firstOrNull()
                         val effectiveAgentMlKit = explicitMlKit ?: autoResolved.voiceId
 
-                        LazyColumn(
-                            modifier = listContainerModifier.selectableGroup(),
-                            contentPadding = PaddingValues(bottom = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (activeRole != VoiceRole.AGENT) {
-                                item(key = "__auto_mlkit__") {
-                                    VoiceOptionRow(
-                                        title = "Auto ($autoMlKitLabel)",
-                                        subtitle = "Stays distinct from Main Agent automatically",
-                                        selected = explicitMlKit == null,
-                                        onClick = { onSelectMlKitVoice(activeRole, null) },
-                                        onPreview = if (isAutoMlKitReady) {
-                                            { onPreviewVoice(activeRole, TtsEngine.MLKIT_GENAI, autoResolved.voiceId) }
-                                        } else {
-                                            null
-                                        },
-                                    )
-                                }
-                            }
-                            items(mlKitVoices, key = { it.name }) { voice ->
+                        SearchableVoiceCatalogList(
+                            items = mlKitVoices.map { voice ->
                                 val selected = if (activeRole == VoiceRole.AGENT) {
                                     effectiveAgentMlKit != null && effectiveAgentMlKit.equals(voice.name, ignoreCase = true)
                                 } else {
@@ -814,7 +745,8 @@ internal fun VoicePickerContent(
                                     voice.description.takeIf { it.isNotBlank() },
                                     stateLabel,
                                 ).joinToString(" · ")
-                                VoiceOptionRow(
+                                VoiceCatalogItem(
+                                    key = voice.name,
                                     title = voice.name,
                                     subtitle = subtitle,
                                     selected = selected,
@@ -825,8 +757,25 @@ internal fun VoicePickerContent(
                                         null
                                     },
                                 )
-                            }
-                        }
+                            },
+                            modifier = listContainerModifier,
+                            autoOption = if (activeRole != VoiceRole.AGENT) {
+                                VoiceCatalogItem(
+                                    key = "__auto_mlkit__",
+                                    title = "Auto ($autoMlKitLabel)",
+                                    subtitle = "Stays distinct from Main Agent automatically",
+                                    selected = explicitMlKit == null,
+                                    onClick = { onSelectMlKitVoice(activeRole, null) },
+                                    onPreview = if (isAutoMlKitReady) {
+                                        { onPreviewVoice(activeRole, TtsEngine.MLKIT_GENAI, autoResolved.voiceId) }
+                                    } else {
+                                        null
+                                    },
+                                )
+                            } else {
+                                null
+                            },
+                        )
 
                         if (activeChoice?.availability == MlKitAvailability.DOWNLOADABLE) {
                             FilledTonalButton(
@@ -869,38 +818,15 @@ internal fun VoicePickerContent(
                         (openAiQuery.isBlank() ||
                             "auto $autoOpenAiLabel $autoOpenAiId".lowercase().contains(openAiQuery.trim().lowercase()))
 
-                    OutlinedTextField(
-                        value = openAiQuery,
-                        onValueChange = { openAiQuery = it },
-                        label = { Text("Search OpenAI voices") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    LazyColumn(
-                        modifier = listContainerModifier.selectableGroup(),
-                        contentPadding = PaddingValues(bottom = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (showAutoRow) {
-                            item(key = "__auto_openai__") {
-                                VoiceOptionRow(
-                                    title = "Auto ($autoOpenAiLabel)",
-                                    subtitle = "Stays distinct from Main Agent automatically",
-                                    selected = explicitOpenAi == null,
-                                    onClick = { onSelectOpenAiVoice(activeRole, null) },
-                                    onPreview = {
-                                        onPreviewVoice(activeRole, TtsEngine.OPENAI_CLOUD, autoOpenAiId)
-                                    },
-                                )
-                            }
-                        }
-                        items(filteredOpenAi, key = { it.id }) { preset ->
+                    SearchableVoiceCatalogList(
+                        items = filteredOpenAi.map { preset ->
                             val selected = if (activeRole == VoiceRole.AGENT) {
                                 effectiveAgentOpenAi.equals(preset.id, ignoreCase = true)
                             } else {
                                 explicitOpenAi != null && explicitOpenAi.equals(preset.id, ignoreCase = true)
                             }
-                            VoiceOptionRow(
+                            VoiceCatalogItem(
+                                key = preset.id,
                                 title = preset.label,
                                 subtitle = preset.description,
                                 selected = selected,
@@ -909,8 +835,27 @@ internal fun VoicePickerContent(
                                     onPreviewVoice(activeRole, TtsEngine.OPENAI_CLOUD, preset.id)
                                 },
                             )
-                        }
-                    }
+                        },
+                        modifier = listContainerModifier,
+                        searchQuery = openAiQuery,
+                        onSearchQueryChange = { openAiQuery = it },
+                        searchLabel = "Search OpenAI voices",
+                        autoOption = if (showAutoRow) {
+                            VoiceCatalogItem(
+                                key = "__auto_openai__",
+                                title = "Auto ($autoOpenAiLabel)",
+                                subtitle = "Stays distinct from Main Agent automatically",
+                                selected = explicitOpenAi == null,
+                                onClick = { onSelectOpenAiVoice(activeRole, null) },
+                                onPreview = {
+                                    onPreviewVoice(activeRole, TtsEngine.OPENAI_CLOUD, autoOpenAiId)
+                                },
+                            )
+                        } else {
+                            null
+                        },
+                        emptyState = VoiceCatalogEmptyState(message = "No matching voices"),
+                    )
                 }
 
                 TtsEngine.ANDROID_SYSTEM -> {
@@ -921,40 +866,12 @@ internal fun VoicePickerContent(
                     val showAutoRow = systemQuery.isBlank() ||
                         "auto $autoSystemLabel system default".lowercase().contains(systemQuery.trim().lowercase())
 
-                    OutlinedTextField(
-                        value = systemQuery,
-                        onValueChange = { systemQuery = it },
-                        label = { Text("Search system voices") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    LazyColumn(
-                        modifier = listContainerModifier.selectableGroup(),
-                        contentPadding = PaddingValues(bottom = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (showAutoRow) {
-                            item(key = "__auto_system__") {
-                                VoiceOptionRow(
-                                    title = "Auto ($autoSystemLabel)",
-                                    subtitle = if (activeRole == VoiceRole.AGENT) {
-                                        "Follow Android Text-to-Speech preferred voice"
-                                    } else {
-                                        "Stays distinct from Main Agent automatically"
-                                    },
-                                    selected = explicitSystem == null,
-                                    onClick = { onSelectSystemVoice(activeRole, null) },
-                                    onPreview = {
-                                        onPreviewVoice(activeRole, TtsEngine.ANDROID_SYSTEM, autoResolved.voiceId)
-                                    },
-                                )
-                            }
-                        }
-                        items(filteredSystem, key = { it.name }) { voice ->
+                    SearchableVoiceCatalogList(
+                        items = filteredSystem.map { voice ->
                             val selected = explicitSystem == voice.name
                             val modeTag = if (voice.isNetworkRequired) "Network" else "Offline"
-                            VoiceOptionRow(
+                            VoiceCatalogItem(
+                                key = voice.name,
                                 title = voice.label,
                                 subtitle = "${voice.name} · $modeTag",
                                 selected = selected,
@@ -963,8 +880,35 @@ internal fun VoicePickerContent(
                                     onPreviewVoice(activeRole, TtsEngine.ANDROID_SYSTEM, voice.name)
                                 },
                             )
-                        }
-                    }
+                        },
+                        modifier = listContainerModifier,
+                        searchQuery = systemQuery,
+                        onSearchQueryChange = { systemQuery = it },
+                        searchLabel = "Search system voices",
+                        autoOption = if (showAutoRow) {
+                            VoiceCatalogItem(
+                                key = "__auto_system__",
+                                title = "Auto ($autoSystemLabel)",
+                                subtitle = if (activeRole == VoiceRole.AGENT) {
+                                    "Follow Android Text-to-Speech preferred voice"
+                                } else {
+                                    "Stays distinct from Main Agent automatically"
+                                },
+                                selected = explicitSystem == null,
+                                onClick = { onSelectSystemVoice(activeRole, null) },
+                                onPreview = {
+                                    onPreviewVoice(activeRole, TtsEngine.ANDROID_SYSTEM, autoResolved.voiceId)
+                                },
+                            )
+                        } else {
+                            null
+                        },
+                        emptyState = if (systemQuery.isNotBlank()) {
+                            VoiceCatalogEmptyState(message = "No matching voices")
+                        } else {
+                            null
+                        },
+                    )
 
                     OutlinedButton(
                         onClick = {
@@ -1020,6 +964,130 @@ internal fun VoicePickerContent(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+private data class VoiceCatalogItem(
+    val key: String,
+    val title: String,
+    val subtitle: String?,
+    val selected: Boolean,
+    val onClick: () -> Unit,
+    val onPreview: (() -> Unit)?,
+)
+
+private data class VoiceCatalogEmptyState(
+    val message: String,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null,
+)
+
+@Composable
+private fun SearchableVoiceCatalogList(
+    items: List<VoiceCatalogItem>,
+    modifier: Modifier = Modifier,
+    searchQuery: String? = null,
+    onSearchQueryChange: ((String) -> Unit)? = null,
+    searchLabel: String? = null,
+    errorText: String? = null,
+    autoOption: VoiceCatalogItem? = null,
+    isLoading: Boolean = false,
+    emptyState: VoiceCatalogEmptyState? = null,
+) {
+    if (searchQuery != null && onSearchQueryChange != null && searchLabel != null) {
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchQueryChange,
+            label = { Text(searchLabel) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+
+    if (!errorText.isNullOrBlank()) {
+        Text(
+            text = errorText,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+
+    if (autoOption == null && items.isEmpty() && !isLoading) {
+        if (emptyState != null) {
+            VoiceCatalogEmptyNotice(
+                emptyState = emptyState,
+                verticalPadding = 20.dp,
+                spacing = 8.dp,
+            )
+        }
+    } else {
+        LazyColumn(
+            modifier = modifier.selectableGroup(),
+            contentPadding = PaddingValues(bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (autoOption != null) {
+                item(key = autoOption.key) {
+                    VoiceOptionRow(
+                        title = autoOption.title,
+                        subtitle = autoOption.subtitle,
+                        selected = autoOption.selected,
+                        onClick = autoOption.onClick,
+                        onPreview = autoOption.onPreview,
+                    )
+                }
+            }
+            if (items.isEmpty() && !isLoading) {
+                if (emptyState != null) {
+                    item(key = "__empty__") {
+                        VoiceCatalogEmptyNotice(
+                            emptyState = emptyState,
+                            verticalPadding = 12.dp,
+                            spacing = 4.dp,
+                        )
+                    }
+                }
+            } else {
+                items(items, key = { it.key }) { item ->
+                    VoiceOptionRow(
+                        title = item.title,
+                        subtitle = item.subtitle,
+                        selected = item.selected,
+                        onClick = item.onClick,
+                        onPreview = item.onPreview,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceCatalogEmptyNotice(
+    emptyState: VoiceCatalogEmptyState,
+    verticalPadding: Dp,
+    spacing: Dp,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = verticalPadding),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(spacing),
+    ) {
+        Text(
+            text = emptyState.message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (emptyState.actionLabel != null && emptyState.onAction != null) {
+            TextButton(
+                onClick = emptyState.onAction,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text(emptyState.actionLabel)
             }
         }
     }

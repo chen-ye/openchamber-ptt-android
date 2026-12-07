@@ -35,18 +35,38 @@ class VoicePipelineDefaultsTest {
                 systemVoiceLabel = null,
             ),
         )
+        assertEquals(
+            "ML Kit · Auto",
+            VoicePipelineDefaults.resolveActiveVoiceChipLabel(
+                pipeline = mlKitFirst,
+                geminiVoice = "Sulafat",
+                mlKitVoice = null,
+                openAiVoice = "onyx",
+                systemVoiceLabel = null,
+            ),
+        )
 
         val openAiFirst = listOf(
             TtsEngineOption(TtsEngine.GEMINI_BRIDGE, enabled = false),
             TtsEngineOption(TtsEngine.OPENAI_CLOUD, enabled = true),
         )
         assertEquals(
-            "OpenAI · onyx",
+            "OpenAI · Onyx",
             VoicePipelineDefaults.resolveActiveVoiceChipLabel(
                 pipeline = openAiFirst,
                 geminiVoice = "Sulafat",
                 mlKitVoice = null,
                 openAiVoice = "onyx",
+                systemVoiceLabel = null,
+            ),
+        )
+        assertEquals(
+            "OpenAI · Alloy",
+            VoicePipelineDefaults.resolveActiveVoiceChipLabel(
+                pipeline = openAiFirst,
+                geminiVoice = "Sulafat",
+                mlKitVoice = null,
+                openAiVoice = "",
                 systemVoiceLabel = null,
             ),
         )
@@ -76,6 +96,16 @@ class VoicePipelineDefaultsTest {
                 mlKitVoice = null,
                 openAiVoice = "alloy",
                 systemVoiceLabel = null,
+            ),
+        )
+        assertEquals(
+            "System · en-us-local",
+            VoicePipelineDefaults.resolveActiveVoiceChipLabel(
+                pipeline = systemFirst,
+                geminiVoice = "Sulafat",
+                mlKitVoice = null,
+                openAiVoice = "alloy",
+                systemVoiceLabel = "en-us-local",
             ),
         )
 
@@ -231,6 +261,22 @@ class VoicePipelineDefaultsTest {
         )
         assertEquals("Gemini · Kore", VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.AGENT, base, profiles))
         assertEquals("Gemini · Puck (Auto)", VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.OPERATOR, base, profiles))
+        assertEquals(
+            "Gemini · Puck",
+            VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.OPERATOR, base, profiles, includeAutoSuffix = false),
+        )
         assertEquals("OpenAI · Sage", VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.CUE, base, profiles))
+
+        val openAiDefault = RoleVoiceProfileMap(
+            agent = RoleVoiceAssignment(preferredEngine = TtsEngine.OPENAI_CLOUD, openAiVoice = "alloy"),
+            operator = RoleVoiceAssignment(preferredEngine = TtsEngine.MLKIT_GENAI),
+            cue = RoleVoiceAssignment(preferredEngine = TtsEngine.LOCAL_KOKORO, kokoroSpeakerId = 3),
+        )
+        assertEquals("OpenAI · Alloy", VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.AGENT, base, openAiDefault))
+        assertEquals("ML Kit · Auto", VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.OPERATOR, base, openAiDefault))
+        assertEquals("Kokoro · #3", VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.CUE, base, openAiDefault))
+
+        val allDisabled = VoicePipelineDefaults.defaultTtsPipeline.map { it.copy(enabled = false) }
+        assertEquals("TTS disabled", VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.AGENT, allDisabled, RoleVoiceProfileMap()))
     }
 }

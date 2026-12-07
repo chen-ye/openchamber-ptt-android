@@ -47,11 +47,6 @@
             android:theme="@style/Theme.OpenChamberPtt"
             android:windowSoftInputMode="adjustResize" />
 
-        <activity
-            android:name=".AudioDebugActivity"
-            android:exported="false"
-            android:label="Audio &amp; BT Debug" />
-
         <service
             android:name=".service.PttForegroundService"
             android:exported="false"

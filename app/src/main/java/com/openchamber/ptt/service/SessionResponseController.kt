@@ -1,15 +1,19 @@
 package com.openchamber.ptt.service
 
 import android.os.SystemClock
+import com.openchamber.ptt.session.SessionApiException
 import com.openchamber.ptt.storage.PinnedSession
 import com.openchamber.ptt.storage.SessionReplyCursor
 import com.openchamber.ptt.storage.TokenStore
 import com.openchamber.ptt.voice.AssistantResponseItem
+import com.openchamber.ptt.voice.AutoSpeakWatermark
 import com.openchamber.ptt.voice.DirectVoiceAnswer
 import com.openchamber.ptt.voice.EventStreamClient
 import com.openchamber.ptt.voice.ParsedSessionRecord
+import com.openchamber.ptt.voice.PromptTurnSettlement
 import com.openchamber.ptt.voice.ResponseFeedState
 import com.openchamber.ptt.voice.SessionClient
+import com.openchamber.ptt.voice.SessionTurn
 import com.openchamber.ptt.voice.SessionTurnProjection
 import com.openchamber.ptt.voice.SpokenSummaryState
 import com.openchamber.ptt.voice.TurnEvent
@@ -43,32 +47,14 @@ internal data class BoundServerSession(
     val sessionKey: String = TokenStore.sessionKeyFor(serverId, pinnedSession),
 )
 
-internal sealed interface AutoSpeakWatermark {
-    val armEpoch: Long
-
-    data class Uninitialized(
-        override val armEpoch: Long,
-        val liveCompletionCount: Int = 0,
-        val liveCompletionSeq: Long = 0L,
-        val minFloorMessageId: String? = null,
-        val minFloorCreatedAtMs: Long = 0L,
-        val inCompletedStreak: Boolean = false,
-    ) : AutoSpeakWatermark
-
-    data class Established(
-        override val armEpoch: Long,
-        val anchorMessageId: String,
-        val anchorCreatedAtMs: Long,
-    ) : AutoSpeakWatermark
-}
-
-internal sealed interface PromptTurnSettlement {
-    data object ReadyToSpeak : PromptTurnSettlement
-    data object SettledNoSpeech : PromptTurnSettlement
-    data object TurnStillRunning : PromptTurnSettlement
-    data object FlushLagRetryNeeded : PromptTurnSettlement
-}
-
+/**
+ * Coordinates per-session turn synchronization, armed WebSocket event observation,
+ * auto-speak watermark/cursor tracking, and unread response feed state for the
+ * currently bound OpenChamber session.
+ *
+ * Pure turn projection, auto-speak eligibility, settlement classification, and
+ * audible barge-in commit thresholds delegate to [SessionTurnProjection].
+ */
 internal class SessionResponseController(
     private val scope: CoroutineScope,
     private val tokenStore: TokenStore,
@@ -82,6 +68,7 @@ internal class SessionResponseController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val lookupCachedSpokenSummary: ((String) -> String?)? = null,
     private val clockElapsedMs: () -> Long = { defaultElapsedMs() },
+    private val onUnauthorized: ((serverId: String) -> Unit)? = null,
 ) {
     private sealed interface ActiveSpeechProgress {
         val messageId: String
@@ -444,11 +431,13 @@ internal class SessionResponseController(
         return synchronized(stateLock) {
             val session = boundSession ?: return@synchronized PromptTurnSettlement.SettledNoSpeech
             val window = windowCache[session.sessionKey] ?: return@synchronized PromptTurnSettlement.SettledNoSpeech
-            classifyPromptTurnSettlementLocked(
+            SessionTurnProjection.classifyPromptTurnSettlement(
                 window = window,
                 feed = _feedState.value,
                 sentUserMessageId = sentUserMessageId,
                 preSendLatestRecordId = preSendLatestRecordId,
+                watermark = watermark,
+                armed = armed,
             )
         }
     }
@@ -579,7 +568,7 @@ internal class SessionResponseController(
                 lastInterruptedMessageId = speakingId
                 val shouldCommitHeard = progress is ActiveSpeechProgress.Audible &&
                     progress.messageId == speakingId &&
-                    isAudibleCommitThresholdReached(
+                    SessionTurnProjection.isAudibleCommitThresholdReached(
                         audibleMs = (nowElapsedMs - progress.startedAtElapsedMs).coerceAtLeast(0L),
                         estimatedDurationMs = progress.estimatedDurationMs,
                     )
@@ -922,7 +911,7 @@ internal class SessionResponseController(
                     val fetchErr = fetchResult.exceptionOrNull()
                     if (fetchErr != null) {
                         if (fetchErr is CancellationException) throw fetchErr
-                        if (PttForegroundService.isUnauthorizedError(fetchErr)) {
+                        if (fetchErr is SessionApiException && fetchErr.statusCode == 401) {
                             tokenStore.clearAuth(targetSession.serverId)
                         }
                         iterationWaiters.forEach { it.complete(Result.failure(fetchErr)) }
@@ -1103,7 +1092,13 @@ internal class SessionResponseController(
         } else {
             allCompleted.any { item ->
                 item.messageId !in seenCompletedIds &&
-                    isStrictlyAfterAnchorLocked(item, window.records, window.reachedHistoryStart)
+                    SessionTurnProjection.isStrictlyAfterAnchor(
+                        item = item,
+                        records = window.records,
+                        reachedHistoryStart = window.reachedHistoryStart,
+                        watermark = watermark,
+                        armed = armed,
+                    )
             }
         }
 
@@ -1259,43 +1254,12 @@ internal class SessionResponseController(
     private fun nextItemToAutoSpeakLocked(
         feed: ResponseFeedState,
         window: TurnsWindow?,
-    ): AssistantResponseItem? {
-        if (feed.unreadQueue.isEmpty()) return null
-        val records = window?.records.orEmpty()
-        val reachedStart = window?.reachedHistoryStart ?: false
-        return feed.unreadQueue.firstOrNull { item ->
-            isStrictlyAfterAnchorLocked(item, records, reachedStart)
-        }
-    }
-
-    private fun isStrictlyAfterAnchorLocked(
-        item: AssistantResponseItem,
-        records: List<ParsedSessionRecord>,
-        reachedHistoryStart: Boolean,
-    ): Boolean {
-        return when (val w = watermark) {
-            null -> !armed
-            is AutoSpeakWatermark.Uninitialized -> false
-            is AutoSpeakWatermark.Established -> {
-                val anchorId = w.anchorMessageId
-                if (anchorId == SessionTurnProjection.SESSION_START_BASELINE) return true
-                if (records.isNotEmpty()) {
-                    val anchorIdx = records.indexOfFirst { it.id == anchorId }
-                    val itemIdx = records.indexOfFirst { it.id == item.messageId }
-                    if (anchorIdx >= 0 && itemIdx >= 0) {
-                        return itemIdx > anchorIdx
-                    }
-                    if (anchorIdx < 0 && !reachedHistoryStart && w.anchorCreatedAtMs <= 0L) {
-                        return true
-                    }
-                }
-                if (w.anchorCreatedAtMs > 0L) {
-                    return item.createdAtMs > w.anchorCreatedAtMs
-                }
-                false
-            }
-        }
-    }
+    ): AssistantResponseItem? = SessionTurnProjection.nextItemToAutoSpeak(
+        feed = feed,
+        window = window,
+        watermark = watermark,
+        armed = armed,
+    )
 
     private fun createUninitializedWatermarkLocked(session: BoundServerSession): AutoSpeakWatermark.Uninitialized {
         val persistedCursor = tokenStore.getReplyCursor(session.sessionKey)
@@ -1313,86 +1277,6 @@ internal class SessionResponseController(
             minFloorMessageId = minFloorId,
             minFloorCreatedAtMs = minFloorTs,
         )
-    }
-
-    private fun classifyPromptTurnSettlementLocked(
-        window: TurnsWindow,
-        feed: ResponseFeedState,
-        sentUserMessageId: String?,
-        preSendLatestRecordId: String?,
-    ): PromptTurnSettlement {
-        val cleanSentUserId = sentUserMessageId?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanPreSendId = preSendLatestRecordId?.trim()?.takeIf { it.isNotEmpty() }
-        val records = window.records
-        val latestRecordId = records.lastOrNull()?.id
-
-        val sentUserIdx = cleanSentUserId?.let { id -> records.indexOfFirst { it.id == id } } ?: -1
-        if (cleanSentUserId != null && sentUserIdx < 0) {
-            return PromptTurnSettlement.TurnStillRunning
-        }
-
-        val preSendIdx = cleanPreSendId?.let { id -> records.indexOfFirst { it.id == id } } ?: -1
-        val postSendStartIdx = when {
-            sentUserIdx >= 0 -> sentUserIdx
-            cleanPreSendId != null && preSendIdx >= 0 -> preSendIdx + 1
-            cleanPreSendId != null && cleanPreSendId == latestRecordId -> records.size
-            else -> 0
-        }
-
-        val hasIncompletePostSendAssistant = postSendStartIdx < records.size &&
-            SessionTurnProjection.hasIncompleteAssistantFrom(records, postSendStartIdx)
-        if (hasIncompletePostSendAssistant) {
-            return PromptTurnSettlement.FlushLagRetryNeeded
-        }
-
-        if (postSendStartIdx >= records.size) {
-            return PromptTurnSettlement.FlushLagRetryNeeded
-        }
-
-        val lastTurn = window.turns.lastOrNull()
-        val promptTurnSettled = if (sentUserIdx >= 0) {
-            val postUserRecords = records.subList(sentUserIdx, records.size)
-            val postUserAssistants = postUserRecords.filterIsInstance<ParsedSessionRecord.AssistantRecord>()
-            val hasIdleAfterSent = postUserRecords.any { it is ParsedSessionRecord.IdleRecord }
-            val trailingAssistant = postUserAssistants.lastOrNull()
-            (lastTurn?.isIdle == true) ||
-                hasIdleAfterSent ||
-                (trailingAssistant != null && trailingAssistant.finish != "tool-calls")
-        } else {
-            true
-        }
-        if (!promptTurnSettled) {
-            return PromptTurnSettlement.TurnStillRunning
-        }
-
-        val nextSpeakItem = nextItemToAutoSpeakLocked(feed, window)
-        if (nextSpeakItem != null) {
-            return PromptTurnSettlement.ReadyToSpeak
-        }
-
-        if (lastTurn != null && !lastTurn.isIdle) {
-            val lastTurnStartIdx = records.indexOfFirst { it.id == lastTurn.turnId }.coerceAtLeast(postSendStartIdx)
-            val lastTurnRecords = records.subList(lastTurnStartIdx, records.size)
-            val hasNonToolCallCompletedAssistant = lastTurnRecords.any { rec ->
-                rec is ParsedSessionRecord.AssistantRecord && rec.finish != "tool-calls"
-            }
-            val lastTurnHasCompletedResponses = lastTurn.responses.any { it.isCompleted }
-            if (!lastTurnHasCompletedResponses && !hasNonToolCallCompletedAssistant) {
-                return PromptTurnSettlement.TurnStillRunning
-            }
-        }
-
-        return PromptTurnSettlement.SettledNoSpeech
-    }
-
-    private fun isAudibleCommitThresholdReached(
-        audibleMs: Long,
-        estimatedDurationMs: Long?,
-    ): Boolean {
-        if (audibleMs >= MIN_AUDIBLE_COMMIT_MS) return true
-        return estimatedDurationMs != null &&
-            estimatedDurationMs < SHORT_CLIP_THRESHOLD_MS &&
-            audibleMs >= estimatedDurationMs / 2L
     }
 
     private fun prepareArmedStreamLocked(
@@ -1466,6 +1350,13 @@ internal class SessionResponseController(
                     if (token != null && reason != null) {
                         launchSyncLoop(token, reason)
                     }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (t is SessionApiException && t.statusCode == 401) {
+                    tokenStore.clearAuth(session.serverId)
+                    onUnauthorized?.invoke(session.serverId)
                 }
             } finally {
                 readySignal.cancel()
@@ -1550,7 +1441,7 @@ internal class SessionResponseController(
         }
     }
 
-    private fun synthesizeRecordsFromTurns(turns: List<com.openchamber.ptt.voice.SessionTurn>): List<ParsedSessionRecord> {
+    private fun synthesizeRecordsFromTurns(turns: List<SessionTurn>): List<ParsedSessionRecord> {
         val list = ArrayList<ParsedSessionRecord>()
         for (turn in turns) {
             for (resp in turn.responses) {
@@ -1571,8 +1462,8 @@ internal class SessionResponseController(
 
     companion object {
         private const val MAX_CACHED_WINDOWS = 32
-        internal const val MIN_AUDIBLE_COMMIT_MS = 1_500L
-        internal const val SHORT_CLIP_THRESHOLD_MS = 3_000L
+        internal const val MIN_AUDIBLE_COMMIT_MS = SessionTurnProjection.MIN_AUDIBLE_COMMIT_MS
+        internal const val SHORT_CLIP_THRESHOLD_MS = SessionTurnProjection.SHORT_CLIP_THRESHOLD_MS
 
         private fun defaultElapsedMs(): Long = try {
             SystemClock.elapsedRealtime()

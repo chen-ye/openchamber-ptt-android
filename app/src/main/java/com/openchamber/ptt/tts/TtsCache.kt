@@ -30,13 +30,41 @@ data class TtsCacheStats(
         get() = textBytes + audioBytes
 }
 
-class TtsCache(
+/**
+ * Two-tier on-disk TTS cache (`cacheDir/openchamber_tts_cache/v1`) with ref-counted [singleFlight]
+ * deduplication:
+ * - **Prepared text tier (`text/`)**: in-memory LRU (`512` entries) backed by UTF-8 files capped at
+ *   [DEFAULT_MAX_TEXT_BYTES] (`4 MB`) and [MAX_TEXT_ENTRIES] (`2,000` entries), keyed by input mode,
+ *   [SpokenDetailLevel], and spoken-prompt revision.
+ * - **Audio tier (`audio/`)**: `OCAU` v1 binary envelopes (`contentType` + audio payload) written
+ *   atomically via temp files and evicted LRU at [DEFAULT_MAX_AUDIO_BYTES] (`64 MB`).
+ * - **[singleFlight]**: coalesces concurrent callers for the same key onto one `LAZY` [Deferred]
+ *   and reference-counts waiters so partial caller cancellation preserves shared work while
+ *   cancelling all waiters cancels the underlying flight immediately.
+ */
+class TtsCache internal constructor(
     private val rootDir: File,
     private val maxTextBytes: Long = DEFAULT_MAX_TEXT_BYTES,
     private val maxAudioBytes: Long = DEFAULT_MAX_AUDIO_BYTES,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val onBeforeSingleFlightStart: (() -> Unit)? = null,
 ) {
+    constructor(
+        rootDir: File,
+        maxTextBytes: Long = DEFAULT_MAX_TEXT_BYTES,
+        maxAudioBytes: Long = DEFAULT_MAX_AUDIO_BYTES,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        wallClockMs: () -> Long = { System.currentTimeMillis() },
+    ) : this(
+        rootDir = rootDir,
+        maxTextBytes = maxTextBytes,
+        maxAudioBytes = maxAudioBytes,
+        ioDispatcher = ioDispatcher,
+        wallClockMs = wallClockMs,
+        onBeforeSingleFlightStart = null,
+    )
+
     constructor(context: Context) : this(defaultCacheRoot(context))
 
     private val textDir = File(rootDir, TEXT_DIR_NAME)
@@ -215,7 +243,7 @@ class TtsCache(
         val isCreator: Boolean
         synchronized(flightLock) {
             val existing = flights[flightKey]
-            if (existing != null && existing.deferred.isActive) {
+            if (existing != null && !existing.deferred.isCompleted && !existing.deferred.isCancelled) {
                 existing.waiters += 1
                 entry = existing
                 isCreator = false
@@ -240,8 +268,9 @@ class TtsCache(
         var counted = true
         try {
             if (isCreator) {
-                entry.deferred.start()
+                onBeforeSingleFlightStart?.invoke()
             }
+            entry.deferred.start()
             @Suppress("UNCHECKED_CAST")
             val result = entry.deferred.await() as T
             synchronized(flightLock) {

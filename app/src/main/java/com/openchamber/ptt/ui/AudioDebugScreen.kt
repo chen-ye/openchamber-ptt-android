@@ -1,7 +1,6 @@
 package com.openchamber.ptt.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -68,7 +67,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-enum class AudioDebugFilter(val label: String) {
+internal enum class AudioDebugFilter(val label: String) {
     ALL("All"),
     DROPPED_IGNORED("Dropped/Ignored"),
     BUTTONS_AND_KEYS("Buttons & Keys"),
@@ -78,7 +77,7 @@ enum class AudioDebugFilter(val label: String) {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun AudioDebugScreen(
+internal fun AudioDebugScreen(
     buffer: AudioDebugBuffer = AudioDebugRegistry.shared,
     onRefresh: () -> Unit = {},
     onNavigateBack: () -> Unit,
@@ -86,6 +85,8 @@ fun AudioDebugScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    BackHandler(onBack = onNavigateBack)
 
     val liveEntries by buffer.entries.collectAsState()
     val liveStatus by buffer.liveStatus.collectAsState()
@@ -110,8 +111,7 @@ fun AudioDebugScreen(
     }
 
     fun copyToClipboard(label: String, text: String, feedbackMessage: String) {
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
+        copyPlainTextToClipboard(context, label, text)
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(feedbackMessage)
@@ -279,10 +279,13 @@ fun AudioDebugScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 AudioDebugFilter.entries.forEach { filter ->
+                    val selected = selectedFilter == filter
                     FilterChip(
-                        selected = selectedFilter == filter,
+                        selected = selected,
                         onClick = { selectedFilter = filter },
                         label = { Text(filter.label) },
+                        colors = tonalSelectedChipColors(),
+                        border = tonalSelectedChipBorder(selected),
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
@@ -435,6 +438,7 @@ private fun LiveAudioStatusCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AudioDebugEntryRow(entry: AudioDebugEntry) {
     val monoStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
@@ -466,10 +470,11 @@ private fun AudioDebugEntryRow(entry: AudioDebugEntry) {
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = "#${entry.seq} $formattedTime",
@@ -505,7 +510,6 @@ private fun AudioDebugEntryRow(entry: AudioDebugEntry) {
                         color = MaterialTheme.colorScheme.secondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
                     )
                 }
             }

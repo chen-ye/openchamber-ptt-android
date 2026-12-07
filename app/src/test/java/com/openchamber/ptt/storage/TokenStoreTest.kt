@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import com.openchamber.ptt.audio.TelecomHangupAction
 import com.openchamber.ptt.service.BluetoothCaptureMode
 import com.openchamber.ptt.service.ControlPreset
+import com.openchamber.ptt.service.ControlSchemeConfig
 import com.openchamber.ptt.service.HeadsetTapMode
 import com.openchamber.ptt.service.VolumeKeyDraftMode
 import com.openchamber.ptt.service.VolumeKeyRecordingMode
@@ -13,6 +14,7 @@ import com.openchamber.ptt.tts.SttEngine
 import com.openchamber.ptt.tts.TtsEngine
 import com.openchamber.ptt.tts.TtsEngineOption
 import com.openchamber.ptt.tts.TtsInputMode
+import com.openchamber.ptt.tts.VoicePipelineDefaults
 import com.openchamber.ptt.tts.VoiceRole
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
@@ -21,13 +23,20 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class TokenStoreTest {
     @Test
     fun `empty store returns no servers and null active server`() {
         val store = TokenStore(InMemorySharedPreferences())
         assertTrue(store.getServers().isEmpty())
+        assertTrue(store.serversFlow.value.isEmpty())
         assertNull(store.getActiveServer())
+        assertNull(store.activeServerIdFlow.value)
+        assertEquals(ControlSchemeConfig(), store.controlSchemeFlow.value)
         assertNull(store.getServerUrl())
         assertNull(store.getToken())
         assertNull(store.getPinnedSession())
@@ -68,7 +77,9 @@ class TokenStoreTest {
         )
 
         assertEquals(2, store.getServers().size)
+        assertEquals(2, store.serversFlow.value.size)
         assertEquals(home.id, store.getActiveServer()?.id)
+        assertEquals(home.id, store.activeServerIdFlow.value)
         assertEquals("tok_wks", store.getTokenForUrl("http://100.64.0.10:14096/api/session".toHttpUrl()))
         assertEquals("tok_home", store.getTokenForUrl("https://server-b.example.ts.net:14096/api/dictation/ws".toHttpUrl()))
 
@@ -82,12 +93,14 @@ class TokenStoreTest {
         store.updatePinnedSession(wks.id, pinned)
         store.setActiveServer(wks.id)
         assertEquals(wks.id, store.getActiveServer()?.id)
+        assertEquals(wks.id, store.activeServerIdFlow.value)
         assertEquals(pinned, store.getPinnedSession())
 
         // Removing Workstation falls back to Homelab
         store.removeServer(wks.id)
         assertEquals(1, store.getServers().size)
         assertEquals(home.id, store.getActiveServer()?.id)
+        assertEquals(home.id, store.activeServerIdFlow.value)
     }
 
     @Test
@@ -102,7 +115,7 @@ class TokenStoreTest {
         assertEquals("Sulafat", store.getEffectiveTtsVoice(srvA.id))
         assertEquals("Sulafat", store.getEffectiveTtsVoice(srvB.id))
 
-        // Customize Server B only
+        // Customize Server B only via canonical agentRoleOverride
         val customPipeline = listOf(
             TtsEngineOption(TtsEngine.MLKIT_GENAI, enabled = true),
             TtsEngineOption(TtsEngine.ANDROID_SYSTEM, enabled = true),
@@ -112,10 +125,12 @@ class TokenStoreTest {
             srvB.id,
             ServerVoiceOverride(
                 ttsPipeline = customPipeline,
-                geminiVoice = "Puck",
-                openAiVoice = "onyx",
                 sttEngine = SttEngine.MLKIT_GENAI_ADVANCED,
                 sttFallbackToParakeet = false,
+                agentRoleOverride = ServerRoleCloudOverride(
+                    geminiVoice = "Puck",
+                    openAiVoice = "onyx",
+                ),
             ),
         )
 
@@ -220,19 +235,25 @@ class TokenStoreTest {
     }
 
     @Test
-    fun `changes flow broadcasts across separate TokenStore instances`() {
+    fun `state flows update immediately on mutations and persist across cold reload`() {
         val sharedPrefs = InMemorySharedPreferences()
-        val storeA = TokenStore(sharedPrefs)
-        val storeB = TokenStore(sharedPrefs)
+        val store = TokenStore(sharedPrefs)
 
-        val before = storeB.changes.value
-        val srv = storeA.upsertServer("http://127.0.0.1:4096", token = "tok_shared")
-        assertTrue(storeB.changes.value > before)
+        val before = store.changes.value
+        val srv = store.upsertServer("http://127.0.0.1:4096", token = "tok_shared")
+        assertTrue(store.changes.value > before)
+        assertEquals(listOf(srv), store.serversFlow.value)
+        assertEquals(srv.id, store.activeServerIdFlow.value)
 
-        val afterUpsert = storeB.changes.value
-        storeA.saveSpokenDetailLevel(SpokenDetailLevel.ESSENTIALS, customServerId = srv.id)
-        assertTrue(storeB.changes.value > afterUpsert)
-        assertEquals(SpokenDetailLevel.ESSENTIALS, storeB.getEffectiveSpokenDetailLevel(srv.id))
+        val afterUpsert = store.changes.value
+        store.saveSpokenDetailLevel(SpokenDetailLevel.ESSENTIALS, customServerId = srv.id)
+        assertTrue(store.changes.value > afterUpsert)
+        assertEquals(SpokenDetailLevel.ESSENTIALS, store.getEffectiveSpokenDetailLevel(srv.id))
+
+        val reloaded = TokenStore(sharedPrefs)
+        assertEquals(srv.id, reloaded.activeServerIdFlow.value)
+        assertEquals(1, reloaded.serversFlow.value.size)
+        assertEquals(SpokenDetailLevel.ESSENTIALS, reloaded.getEffectiveSpokenDetailLevel(srv.id))
     }
 
     @Test
@@ -278,19 +299,18 @@ class TokenStoreTest {
     }
 
     @Test
-    fun `reply cursors normalize keys and IDs, persist across TokenStore instances, and clear independently`() {
+    fun `reply cursors normalize keys and IDs, persist across reload, and clear independently`() {
         val sharedPrefs = InMemorySharedPreferences()
-        val storeA = TokenStore(sharedPrefs)
-        val storeB = TokenStore(sharedPrefs)
+        val store = TokenStore(sharedPrefs)
         val keyA = TokenStore.sessionKeyFor("srv1", PinnedSession("ses1", "/repo/a", "Repo A"))
         val keyB = TokenStore.sessionKeyFor("srv1", PinnedSession("ses2", "/repo/b", "Repo B"))
 
-        val beforeChange = storeB.changes.value
-        storeA.saveReplyCursor("   ", SessionReplyCursor(lastHeardMessageId = "msg_ignored", updatedAtMs = 10L))
-        assertEquals(beforeChange, storeB.changes.value)
-        assertNull(storeB.getReplyCursor("   "))
+        val beforeChange = store.changes.value
+        store.saveReplyCursor("   ", SessionReplyCursor(lastHeardMessageId = "msg_ignored", updatedAtMs = 10L))
+        assertEquals(beforeChange, store.changes.value)
+        assertNull(store.getReplyCursor("   "))
 
-        storeA.saveReplyCursor(
+        store.saveReplyCursor(
             "  $keyA  ",
             SessionReplyCursor(
                 lastHeardMessageId = "  msg_1  ",
@@ -300,9 +320,9 @@ class TokenStoreTest {
                 updatedAtMs = 1500L,
             ),
         )
-        assertTrue(storeB.changes.value > beforeChange)
+        assertTrue(store.changes.value > beforeChange)
 
-        val restoredA = storeB.getReplyCursor(" $keyA ")
+        val restoredA = TokenStore(sharedPrefs).getReplyCursor(" $keyA ")
         assertNotNull(restoredA)
         assertEquals("msg_1", restoredA?.lastHeardMessageId)
         assertEquals(1000L, restoredA?.lastHeardCreatedAtMs)
@@ -310,7 +330,7 @@ class TokenStoreTest {
         assertEquals(900L, restoredA?.armedBaselineCreatedAtMs)
         assertEquals(1500L, restoredA?.updatedAtMs)
 
-        storeA.saveReplyCursor(
+        store.saveReplyCursor(
             keyB,
             SessionReplyCursor(
                 lastHeardMessageId = "msg_2",
@@ -321,31 +341,31 @@ class TokenStoreTest {
             ),
         )
 
-        val afterSaveB = storeB.changes.value
-        storeA.clearReplyCursor(keyA)
-        assertTrue(storeB.changes.value > afterSaveB)
-        assertNull(storeB.getReplyCursor(keyA))
-        assertEquals("msg_2", storeB.getReplyCursor(keyB)?.lastHeardMessageId)
+        val afterSaveB = store.changes.value
+        store.clearReplyCursor(keyA)
+        assertTrue(store.changes.value > afterSaveB)
+        val reloadedAfterClear = TokenStore(sharedPrefs)
+        assertNull(reloadedAfterClear.getReplyCursor(keyA))
+        assertEquals("msg_2", reloadedAfterClear.getReplyCursor(keyB)?.lastHeardMessageId)
 
         // Clearing an absent key does not emit change
-        val afterClearA = storeB.changes.value
-        storeA.clearReplyCursor(keyA)
-        assertEquals(afterClearA, storeB.changes.value)
+        val afterClearA = store.changes.value
+        store.clearReplyCursor(keyA)
+        assertEquals(afterClearA, store.changes.value)
     }
 
     @Test
     fun `migrateReplyCursor moves cursor across keys and preserves newer destination cursor`() {
         val sharedPrefs = InMemorySharedPreferences()
-        val storeA = TokenStore(sharedPrefs)
-        val storeB = TokenStore(sharedPrefs)
+        val store = TokenStore(sharedPrefs)
         val oldKey = TokenStore.sessionKeyFor("srv1", PinnedSession("child_1", "", "Child"))
         val newKey = TokenStore.sessionKeyFor("srv1", PinnedSession("child_1", "/repo/main", "Child"))
 
-        assertFalse(storeA.migrateReplyCursor(oldKey, newKey))
-        assertFalse(storeA.migrateReplyCursor(oldKey, oldKey))
-        assertFalse(storeA.migrateReplyCursor("  ", newKey))
+        assertFalse(store.migrateReplyCursor(oldKey, newKey))
+        assertFalse(store.migrateReplyCursor(oldKey, oldKey))
+        assertFalse(store.migrateReplyCursor("  ", newKey))
 
-        storeA.saveReplyCursor(
+        store.saveReplyCursor(
             oldKey,
             SessionReplyCursor(
                 lastHeardMessageId = "msg_old",
@@ -355,12 +375,13 @@ class TokenStoreTest {
                 updatedAtMs = 150L,
             ),
         )
-        assertTrue(storeA.migrateReplyCursor(" $oldKey ", " $newKey "))
-        assertNull(storeB.getReplyCursor(oldKey))
-        assertEquals("msg_old", storeB.getReplyCursor(newKey)?.lastHeardMessageId)
+        assertTrue(store.migrateReplyCursor(" $oldKey ", " $newKey "))
+        val reloaded1 = TokenStore(sharedPrefs)
+        assertNull(reloaded1.getReplyCursor(oldKey))
+        assertEquals("msg_old", reloaded1.getReplyCursor(newKey)?.lastHeardMessageId)
 
         // Older source replaces nothing when destination cursor is newer
-        storeA.saveReplyCursor(
+        store.saveReplyCursor(
             newKey,
             SessionReplyCursor(
                 lastHeardMessageId = "msg_newer",
@@ -368,7 +389,7 @@ class TokenStoreTest {
                 updatedAtMs = 350L,
             ),
         )
-        storeA.saveReplyCursor(
+        store.saveReplyCursor(
             oldKey,
             SessionReplyCursor(
                 lastHeardMessageId = "msg_stale",
@@ -376,12 +397,13 @@ class TokenStoreTest {
                 updatedAtMs = 250L,
             ),
         )
-        assertTrue(storeA.migrateReplyCursor(oldKey, newKey))
-        assertNull(storeB.getReplyCursor(oldKey))
-        assertEquals("msg_newer", storeB.getReplyCursor(newKey)?.lastHeardMessageId)
+        assertTrue(store.migrateReplyCursor(oldKey, newKey))
+        val reloaded2 = TokenStore(sharedPrefs)
+        assertNull(reloaded2.getReplyCursor(oldKey))
+        assertEquals("msg_newer", reloaded2.getReplyCursor(newKey)?.lastHeardMessageId)
 
         // Newer source overwrites older destination cursor
-        storeA.saveReplyCursor(
+        store.saveReplyCursor(
             oldKey,
             SessionReplyCursor(
                 lastHeardMessageId = "msg_newest",
@@ -389,19 +411,19 @@ class TokenStoreTest {
                 updatedAtMs = 450L,
             ),
         )
-        assertTrue(storeA.migrateReplyCursor(oldKey, newKey))
-        assertNull(storeB.getReplyCursor(oldKey))
-        assertEquals("msg_newest", storeB.getReplyCursor(newKey)?.lastHeardMessageId)
+        assertTrue(store.migrateReplyCursor(oldKey, newKey))
+        val reloaded3 = TokenStore(sharedPrefs)
+        assertNull(reloaded3.getReplyCursor(oldKey))
+        assertEquals("msg_newest", reloaded3.getReplyCursor(newKey)?.lastHeardMessageId)
     }
 
     @Test
     fun `saveReplyCursor caps stored cursors at 200 by evicting oldest updatedAtMs entries`() {
         val sharedPrefs = InMemorySharedPreferences()
-        val storeA = TokenStore(sharedPrefs)
-        val storeB = TokenStore(sharedPrefs)
+        val store = TokenStore(sharedPrefs)
 
         for (i in 1..205) {
-            storeA.saveReplyCursor(
+            store.saveReplyCursor(
                 "srv1|ses_$i|/repo",
                 SessionReplyCursor(
                     lastHeardMessageId = "msg_$i",
@@ -411,15 +433,16 @@ class TokenStoreTest {
             )
         }
 
+        val reloaded = TokenStore(sharedPrefs)
         for (i in 1..5) {
-            assertNull("Expected oldest entry $i to be evicted", storeB.getReplyCursor("srv1|ses_$i|/repo"))
+            assertNull("Expected oldest entry $i to be evicted", reloaded.getReplyCursor("srv1|ses_$i|/repo"))
         }
         for (i in 6..205) {
-            assertEquals("msg_$i", storeB.getReplyCursor("srv1|ses_$i|/repo")?.lastHeardMessageId)
+            assertEquals("msg_$i", reloaded.getReplyCursor("srv1|ses_$i|/repo")?.lastHeardMessageId)
         }
 
         // Updating an existing entry at capacity keeps all 200 entries
-        storeA.saveReplyCursor(
+        store.saveReplyCursor(
             "srv1|ses_6|/repo",
             SessionReplyCursor(
                 lastHeardMessageId = "msg_6_updated",
@@ -427,76 +450,75 @@ class TokenStoreTest {
                 updatedAtMs = 99999L,
             ),
         )
-        assertEquals("msg_6_updated", storeB.getReplyCursor("srv1|ses_6|/repo")?.lastHeardMessageId)
-        assertEquals("msg_7", storeB.getReplyCursor("srv1|ses_7|/repo")?.lastHeardMessageId)
+        val reloadedAfterUpdate = TokenStore(sharedPrefs)
+        assertEquals("msg_6_updated", reloadedAfterUpdate.getReplyCursor("srv1|ses_6|/repo")?.lastHeardMessageId)
+        assertEquals("msg_7", reloadedAfterUpdate.getReplyCursor("srv1|ses_7|/repo")?.lastHeardMessageId)
     }
 
     @Test
-    fun `device-scoped hardware and wearable settings default, persist across instances, and notify changes`() {
+    fun `device-scoped hardware and wearable settings default, persist across reload, and notify changes`() {
         val sharedPrefs = InMemorySharedPreferences()
-        val storeA = TokenStore(sharedPrefs)
-        val storeB = TokenStore(sharedPrefs)
+        val store = TokenStore(sharedPrefs)
 
-        assertFalse(storeA.getVolumeKeyStopRecording())
-        assertFalse(storeA.getTelecomCallForRecording())
-        assertEquals(TelecomHangupAction.QUICK_SEND, storeA.getTelecomHangupAction())
-        assertTrue(storeA.getMirrorRecordingNotification())
+        assertFalse(store.getUseBluetoothMic())
+        assertEquals(BluetoothCaptureMode.CLASSIC_SCO, store.getBluetoothCaptureMode())
+        assertEquals(TelecomHangupAction.QUICK_SEND, store.getTelecomHangupAction())
+        assertEquals(HeadsetTapMode.MULTI_TAP, store.getHeadsetTapMode())
+        assertTrue(store.getAvrcpTrackControlsEnabled())
+        assertEquals(VolumeKeyRecordingMode.OFF, store.getVolumeKeyRecordingMode())
+        assertEquals(VolumeKeyDraftMode.OFF, store.getVolumeKeyDraftMode())
+        assertTrue(store.getMirrorRecordingNotification())
 
-        val v0 = storeB.changes.value
-        storeA.setVolumeKeyStopRecording(true)
-        assertTrue(storeB.changes.value > v0)
-        assertTrue(storeB.getVolumeKeyStopRecording())
+        val v0 = store.changes.value
+        store.setVolumeKeyRecordingMode(VolumeKeyRecordingMode.ANY_SEND)
+        assertTrue(store.changes.value > v0)
+        assertEquals(VolumeKeyRecordingMode.ANY_SEND, store.getVolumeKeyRecordingMode())
+        assertEquals(VolumeKeyRecordingMode.ANY_SEND, store.controlSchemeFlow.value.volumeKeyRecordingMode)
 
-        val v1 = storeB.changes.value
-        storeA.setTelecomCallForRecording(true)
-        assertTrue(storeB.changes.value > v1)
-        assertTrue(storeB.getTelecomCallForRecording())
+        val v1 = store.changes.value
+        store.setBluetoothCaptureMode(BluetoothCaptureMode.TELECOM_HFP)
+        assertTrue(store.changes.value > v1)
+        assertEquals(BluetoothCaptureMode.TELECOM_HFP, store.getBluetoothCaptureMode())
 
-        val v1b = storeB.changes.value
-        storeA.setTelecomHangupAction(TelecomHangupAction.STAGE_DRAFT)
-        assertTrue(storeB.changes.value > v1b)
-        assertEquals(TelecomHangupAction.STAGE_DRAFT, storeB.getTelecomHangupAction())
-        storeA.setTelecomHangupAction(TelecomHangupAction.SEND_IMMEDIATELY)
-        assertEquals(TelecomHangupAction.SEND_IMMEDIATELY, storeB.getTelecomHangupAction())
+        val v1b = store.changes.value
+        store.setTelecomHangupAction(TelecomHangupAction.STAGE_DRAFT)
+        assertTrue(store.changes.value > v1b)
+        assertEquals(TelecomHangupAction.STAGE_DRAFT, store.getTelecomHangupAction())
+        store.setTelecomHangupAction(TelecomHangupAction.SEND_IMMEDIATELY)
+        assertEquals(TelecomHangupAction.SEND_IMMEDIATELY, store.getTelecomHangupAction())
         assertEquals(TelecomHangupAction.QUICK_SEND, TelecomHangupAction.fromStorageValue("unknown_value"))
 
-        val v2 = storeB.changes.value
-        storeA.setMirrorRecordingNotification(false)
-        assertTrue(storeB.changes.value > v2)
-        assertFalse(storeB.getMirrorRecordingNotification())
+        val v2 = store.changes.value
+        store.setMirrorRecordingNotification(false)
+        assertTrue(store.changes.value > v2)
+        assertFalse(store.getMirrorRecordingNotification())
 
-        // Unified control scheme preferences & preset
-        assertFalse(storeA.getPinBluetoothSco())
-        assertEquals(HeadsetTapMode.MULTI_TAP, storeA.getHeadsetTapMode())
-        assertTrue(storeA.getAvrcpTrackControlsEnabled())
-        assertEquals(VolumeKeyRecordingMode.ANY_SEND, storeA.getVolumeKeyRecordingMode())
-        assertEquals(VolumeKeyDraftMode.OFF, storeA.getVolumeKeyDraftMode())
+        store.setUseBluetoothMic(true)
+        assertTrue(store.getUseBluetoothMic())
+        assertTrue(store.controlSchemeFlow.value.useBluetoothMic)
 
-        storeA.setPinBluetoothSco(true)
-        assertTrue(storeB.getPinBluetoothSco())
-
-        storeA.applyControlPreset(ControlPreset.SHOKZ_SINGLE_TAP)
-        val cfg = storeB.getControlSchemeConfig()
+        store.applyControlPreset(ControlPreset.SHOKZ_SINGLE_TAP)
+        val cfg = store.getControlSchemeConfig()
+        assertEquals(cfg, store.controlSchemeFlow.value)
         assertEquals(ControlPreset.SHOKZ_SINGLE_TAP, cfg.resolvedPreset)
-        assertTrue(cfg.pinBluetoothSco)
+        assertTrue(cfg.useBluetoothMic)
+        assertFalse(cfg.mirrorRecordingNotification)
         assertEquals(BluetoothCaptureMode.TELECOM_HFP, cfg.bluetoothCaptureMode)
         assertEquals(TelecomHangupAction.QUICK_SEND, cfg.telecomHangupAction)
         assertEquals(HeadsetTapMode.SINGLE_ONLY, cfg.headsetTapMode)
         assertFalse(cfg.avrcpTrackControlsEnabled)
         assertEquals(VolumeKeyRecordingMode.SPLIT_SEND_STAGE, cfg.volumeKeyRecordingMode)
         assertEquals(VolumeKeyDraftMode.SEND_AND_DISCARD, cfg.volumeKeyDraftMode)
-        assertTrue(storeB.getVolumeKeyStopRecording())
-        assertTrue(storeB.getTelecomCallForRecording())
 
-        // Legacy migration: existing boolean prefs without new enum keys map accurately
-        val legacyPrefs = InMemorySharedPreferences()
-        legacyPrefs.edit()
-            .putBoolean("volume_key_stop_recording", true)
-            .putBoolean("telecom_call_for_recording", true)
-            .apply()
-        val migratedStore = TokenStore(legacyPrefs)
-        assertEquals(VolumeKeyRecordingMode.ANY_SEND, migratedStore.getVolumeKeyRecordingMode())
-        assertEquals(BluetoothCaptureMode.TELECOM_HFP, migratedStore.getBluetoothCaptureMode())
+        // Ensure no legacy boolean shim keys are written
+        assertFalse(sharedPrefs.contains("pin_bluetooth_sco"))
+        assertFalse(sharedPrefs.contains("volume_key_stop_recording"))
+        assertFalse(sharedPrefs.contains("telecom_call_for_recording"))
+
+        // Verify persistence across cold reload
+        val reloaded = TokenStore(sharedPrefs)
+        assertEquals(cfg, reloaded.getControlSchemeConfig())
+        assertEquals(cfg, reloaded.controlSchemeFlow.value)
     }
 
     @Test
@@ -560,8 +582,6 @@ class TokenStoreTest {
         store.setServerVoiceOverride(
             srvB.id,
             ServerVoiceOverride(
-                geminiVoice = "Sulafat",
-                openAiVoice = "onyx",
                 agentRoleOverride = ServerRoleCloudOverride(
                     preferredEngine = TtsEngine.GEMINI_BRIDGE,
                     geminiVoice = "Sulafat",
@@ -637,6 +657,64 @@ class TokenStoreTest {
     }
 
     @Test
+    fun `clearing per-server AGENT override resets to Kore and alloy instead of inheriting global agent`() {
+        val prefs = InMemorySharedPreferences()
+        val store = TokenStore(prefs)
+        val srvA = store.upsertServer("http://srv-a:14096", label = "Server A", token = "tok_a")
+        val srvB = store.upsertServer("http://srv-b:14096", label = "Server B", token = "tok_b", makeActive = false)
+
+        // Configure distinct non-default global AGENT voices
+        store.saveRoleGeminiVoice(VoiceRole.AGENT, "Sulafat")
+        store.saveRoleOpenAiVoice(VoiceRole.AGENT, "onyx")
+        store.saveRolePreferredEngine(VoiceRole.AGENT, TtsEngine.GEMINI_BRIDGE)
+        store.saveRoleKokoroSpeakerId(VoiceRole.AGENT, 3)
+
+        // Enable Server B override with custom AGENT cloud voices
+        store.setServerVoiceOverride(
+            srvB.id,
+            ServerVoiceOverride(
+                agentRoleOverride = ServerRoleCloudOverride(
+                    preferredEngine = TtsEngine.OPENAI_CLOUD,
+                    geminiVoice = "Zephyr",
+                    openAiVoice = "nova",
+                    kokoroSpeakerId = 7,
+                ),
+            ),
+        )
+
+        // Clearing Server B AGENT Gemini & OpenAI voices resets to Kore / alloy (not global Sulafat / onyx)
+        store.saveRoleGeminiVoice(VoiceRole.AGENT, null, customServerId = srvB.id)
+        store.saveRoleOpenAiVoice(VoiceRole.AGENT, null, customServerId = srvB.id)
+
+        val effB = store.getEffectiveRoleVoiceProfiles(srvB.id)
+        assertEquals(TokenStore.DEFAULT_TTS_VOICE, effB.agent.geminiVoice)
+        assertEquals(VoicePipelineDefaults.DEFAULT_OPENAI_VOICE, effB.agent.openAiVoice)
+        assertEquals(TokenStore.DEFAULT_TTS_VOICE, store.getEffectiveTtsVoice(srvB.id))
+        assertEquals(VoicePipelineDefaults.DEFAULT_OPENAI_VOICE, store.getEffectiveOpenAiTtsVoice(srvB.id))
+        assertEquals(TtsEngine.OPENAI_CLOUD, effB.agent.preferredEngine)
+        assertEquals(7, effB.agent.kokoroSpeakerId)
+
+        // Server A continues inheriting global Sulafat / onyx
+        val effA = store.getEffectiveRoleVoiceProfiles(srvA.id)
+        assertEquals("Sulafat", effA.agent.geminiVoice)
+        assertEquals("onyx", effA.agent.openAiVoice)
+        assertEquals("Sulafat", store.getEffectiveTtsVoice(srvA.id))
+        assertEquals("onyx", store.getEffectiveOpenAiTtsVoice(srvA.id))
+
+        // Cold reload preserves the cleared per-server AGENT reset
+        val reloaded = TokenStore(prefs)
+        assertEquals(TokenStore.DEFAULT_TTS_VOICE, reloaded.getEffectiveRoleVoiceProfiles(srvB.id).agent.geminiVoice)
+        assertEquals(VoicePipelineDefaults.DEFAULT_OPENAI_VOICE, reloaded.getEffectiveRoleVoiceProfiles(srvB.id).agent.openAiVoice)
+        assertEquals(TokenStore.DEFAULT_TTS_VOICE, reloaded.getEffectiveTtsVoice(srvB.id))
+        assertEquals(VoicePipelineDefaults.DEFAULT_OPENAI_VOICE, reloaded.getEffectiveOpenAiTtsVoice(srvB.id))
+
+        // Disabling Server B override restores global inheritance
+        store.setServerVoiceOverride(srvB.id, null)
+        assertEquals("Sulafat", store.getEffectiveRoleVoiceProfiles(srvB.id).agent.geminiVoice)
+        assertEquals("onyx", store.getEffectiveRoleVoiceProfiles(srvB.id).agent.openAiVoice)
+    }
+
+    @Test
     fun `audioCueMode defaults to HYBRID and resolves global vs ServerVoiceOverride`() {
         val store = TokenStore(InMemorySharedPreferences())
         val srvA = store.upsertServer("http://srv-a:14096", label = "A", token = "tok_a")
@@ -655,20 +733,208 @@ class TokenStoreTest {
         assertEquals(AudioCueMode.TONES, store.getEffectiveAudioCueMode(srvB.id))
     }
 
+    @Test
+    fun `reads serve from in-memory snapshot without re-reading SharedPreferences after init`() {
+        val prefs = InMemorySharedPreferences()
+        val store = TokenStore(prefs)
+        val srv = store.upsertServer("https://host.example.com/app", label = "Host", token = "tok_1")
+        val session = PinnedSession("ses_1", "/repo", "Main")
+        store.updatePinnedSession(srv.id, session)
+        val sessionKey = TokenStore.sessionKeyFor(srv.id, session)
+        store.saveStagedDraft(StagedDraft(sessionKey = sessionKey, rawBursts = listOf("hello"), organizedText = "Hello"))
+        store.saveReplyCursor(sessionKey, SessionReplyCursor(lastHeardMessageId = "m1", updatedAtMs = 10L))
+        store.setUseBluetoothMic(true)
+        store.getOrCreateInstallId()
+
+        prefs.resetReadCount()
+
+        repeat(10) {
+            assertEquals(1, store.getServers().size)
+            assertEquals(srv.id, store.getActiveServer()?.id)
+            assertEquals(srv.id, store.getServer(srv.id)?.id)
+            assertEquals("tok_1", store.getTokenForUrl("https://host.example.com/app/api/session".toHttpUrl()))
+            assertEquals("/repo", store.getDirectoryForUrl("https://host.example.com/app/api/session".toHttpUrl()))
+            assertTrue(store.getControlSchemeConfig().useBluetoothMic)
+            assertEquals(TokenStore.DEFAULT_TTS_VOICE, store.getEffectiveTtsVoice(srv.id))
+            assertEquals(VoicePipelineDefaults.DEFAULT_OPENAI_VOICE, store.getEffectiveOpenAiTtsVoice(srv.id))
+            assertEquals(TokenStore.DEFAULT_TTS_VOICE, store.getEffectiveRoleVoiceProfiles(srv.id).agent.geminiVoice)
+            assertEquals(TtsInputMode.SUMMARIZED, store.getEffectiveTtsInputMode(srv.id))
+            assertEquals(SpokenDetailLevel.BALANCED, store.getEffectiveSpokenDetailLevel(srv.id))
+            assertEquals(SttEngine.OPENCHAMBER_PARAKEET, store.getEffectiveSttEngine(srv.id))
+            assertEquals(AudioCueMode.HYBRID, store.getEffectiveAudioCueMode(srv.id))
+            assertEquals("Hello", store.getStagedDraft(sessionKey)?.organizedText)
+            assertEquals("m1", store.getReplyCursor(sessionKey)?.lastHeardMessageId)
+            assertTrue(store.getOrCreateInstallId().isNotBlank())
+        }
+
+        assertEquals("Expected zero SharedPreferences reads after init", 0, prefs.readCount)
+    }
+
+    @Test
+    fun `concurrent multi-threaded mutations preserve every server, auth, pinned session, voice override, and reply cursor update`() {
+        val prefs = InMemorySharedPreferences()
+        val store = TokenStore(prefs)
+        val count = 20
+
+        val authServers = (0 until count).map { i ->
+            store.upsertServer("http://auth-$i.example:14096", label = "Auth $i", token = "tok_auth_$i", makeActive = false)
+        }
+        val pinServers = (0 until count).map { i ->
+            store.upsertServer("http://pin-$i.example:14096", label = "Pin $i", token = "tok_pin_$i", makeActive = false)
+        }
+        val voiceServers = (0 until count).map { i ->
+            store.upsertServer("http://voice-$i.example:14096", label = "Voice $i", token = "tok_voice_$i", makeActive = false)
+        }
+        val migratePairs = (0 until count).map { i ->
+            val oldKey = "srv|mig_$i|"
+            val newKey = "srv|mig_$i|/repo/$i"
+            store.saveReplyCursor(
+                oldKey,
+                SessionReplyCursor(lastHeardMessageId = "mig_msg_$i", updatedAtMs = (i + 1).toLong()),
+            )
+            oldKey to newKey
+        }
+
+        val startGate = CountDownLatch(1)
+        val errors = ConcurrentLinkedQueue<Throwable>()
+
+        fun worker(name: String, block: () -> Unit): Thread = Thread({
+            try {
+                startGate.await(5, TimeUnit.SECONDS)
+                block()
+            } catch (t: Throwable) {
+                errors.add(t)
+            }
+        }, name)
+
+        val threads = listOf(
+            worker("upsert") {
+                for (i in 0 until count) {
+                    store.upsertServer(
+                        serverUrl = "http://new-$i.example:14096",
+                        label = "New $i",
+                        token = "tok_new_$i",
+                        makeActive = false,
+                    )
+                }
+            },
+            worker("clearAuth") {
+                for (srv in authServers) {
+                    store.clearAuth(srv.id)
+                }
+            },
+            worker("updatePinned") {
+                pinServers.forEachIndexed { i, srv ->
+                    store.updatePinnedSession(srv.id, PinnedSession("ses_$i", "/dir/$i", "Title $i"))
+                }
+            },
+            worker("voiceOverride") {
+                voiceServers.forEachIndexed { i, srv ->
+                    store.setServerVoiceOverride(
+                        srv.id,
+                        ServerVoiceOverride(
+                            spokenDetailLevel = SpokenDetailLevel.DETAILED,
+                            agentRoleOverride = ServerRoleCloudOverride(
+                                geminiVoice = "Voice_$i",
+                                openAiVoice = "nova",
+                            ),
+                        ),
+                    )
+                }
+            },
+            worker("saveCursor") {
+                for (i in 0 until count) {
+                    store.saveReplyCursor(
+                        "srv|saved_$i|/repo",
+                        SessionReplyCursor(lastHeardMessageId = "saved_msg_$i", updatedAtMs = 1_000L + i),
+                    )
+                }
+            },
+            worker("migrateCursor") {
+                for ((oldKey, newKey) in migratePairs) {
+                    assertTrue(store.migrateReplyCursor(oldKey, newKey))
+                }
+            },
+        )
+
+        threads.forEach { it.start() }
+        startGate.countDown()
+        threads.forEach { thread ->
+            thread.join(10_000L)
+            assertFalse("Worker ${thread.name} timed out", thread.isAlive)
+        }
+
+        assertTrue("Unexpected worker errors: $errors", errors.isEmpty())
+
+        val reloaded = TokenStore(prefs)
+        val expectedServerCount = count * 4
+        assertEquals(expectedServerCount, store.getServers().size)
+        assertEquals(store.getServers(), store.serversFlow.value)
+        assertEquals(store.getActiveServer()?.id, store.activeServerIdFlow.value)
+        assertEquals(expectedServerCount, reloaded.getServers().size)
+        assertTrue(store.changes.value > 0L)
+
+        for (i in 0 until count) {
+            assertEquals("tok_new_$i", reloaded.getTokenForUrl("http://new-$i.example:14096/api/session".toHttpUrl()))
+        }
+        for (srv in authServers) {
+            assertNull("Expected clearAuth preserved for ${srv.id}", reloaded.getServer(srv.id)?.token)
+        }
+        pinServers.forEachIndexed { i, srv ->
+            assertEquals(PinnedSession("ses_$i", "/dir/$i", "Title $i"), reloaded.getServer(srv.id)?.lastPinnedSession)
+        }
+        voiceServers.forEachIndexed { i, srv ->
+            assertEquals(SpokenDetailLevel.DETAILED, reloaded.getEffectiveSpokenDetailLevel(srv.id))
+            assertEquals("Voice_$i", reloaded.getEffectiveTtsVoice(srv.id))
+            assertEquals("nova", reloaded.getEffectiveOpenAiTtsVoice(srv.id))
+        }
+        for (i in 0 until count) {
+            assertEquals("saved_msg_$i", reloaded.getReplyCursor("srv|saved_$i|/repo")?.lastHeardMessageId)
+        }
+        migratePairs.forEachIndexed { i, (oldKey, newKey) ->
+            assertNull(reloaded.getReplyCursor(oldKey))
+            assertEquals("mig_msg_$i", reloaded.getReplyCursor(newKey)?.lastHeardMessageId)
+        }
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val map = LinkedHashMap<String, Any?>()
+        private val reads = AtomicInteger(0)
 
-        override fun getAll(): MutableMap<String, *> = LinkedHashMap(map)
-        override fun getString(key: String?, defValue: String?): String? =
+        val readCount: Int
+            get() = reads.get()
+
+        fun resetReadCount() {
+            reads.set(0)
+        }
+
+        override fun getAll(): MutableMap<String, *> = synchronized(map) { LinkedHashMap(map) }
+        override fun getString(key: String?, defValue: String?): String? = synchronized(map) {
+            reads.incrementAndGet()
             (map[key] as? String) ?: defValue
+        }
         @Suppress("UNCHECKED_CAST")
-        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = synchronized(map) {
+            reads.incrementAndGet()
             (map[key] as? MutableSet<String>) ?: defValues
-        override fun getInt(key: String?, defValue: Int): Int = (map[key] as? Int) ?: defValue
-        override fun getLong(key: String?, defValue: Long): Long = (map[key] as? Long) ?: defValue
-        override fun getFloat(key: String?, defValue: Float): Float = (map[key] as? Float) ?: defValue
-        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (map[key] as? Boolean) ?: defValue
-        override fun contains(key: String?): Boolean = map.containsKey(key)
+        }
+        override fun getInt(key: String?, defValue: Int): Int = synchronized(map) {
+            reads.incrementAndGet()
+            (map[key] as? Int) ?: defValue
+        }
+        override fun getLong(key: String?, defValue: Long): Long = synchronized(map) {
+            reads.incrementAndGet()
+            (map[key] as? Long) ?: defValue
+        }
+        override fun getFloat(key: String?, defValue: Float): Float = synchronized(map) {
+            reads.incrementAndGet()
+            (map[key] as? Float) ?: defValue
+        }
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = synchronized(map) {
+            reads.incrementAndGet()
+            (map[key] as? Boolean) ?: defValue
+        }
+        override fun contains(key: String?): Boolean = synchronized(map) { map.containsKey(key) }
         override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
         override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
 
@@ -703,12 +969,14 @@ class TokenStoreTest {
                 return true
             }
             override fun apply() {
-                if (clearAll) map.clear()
-                for ((k, v) in pending) {
-                    if (v === REMOVE_SENTINEL || v == null) {
-                        map.remove(k)
-                    } else {
-                        map[k] = v
+                synchronized(map) {
+                    if (clearAll) map.clear()
+                    for ((k, v) in pending) {
+                        if (v === REMOVE_SENTINEL || v == null) {
+                            map.remove(k)
+                        } else {
+                            map[k] = v
+                        }
                     }
                 }
             }

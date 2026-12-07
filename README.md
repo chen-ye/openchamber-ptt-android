@@ -26,7 +26,7 @@ adb connect <device-ip>:<port>
 adb install -r path/to/openchamber-ptt.apk
 ```
 
-*(CI debug artifacts use an ephemeral runner keystore, so switching between a local debug build, a CI debug artifact, and a signed release APK requires uninstalling the earlier package first.)*
+*(CI debug artifacts and plain local debug builds use separate debug keystores, so switching between them and a signed release APK requires uninstalling the earlier package first. For local source builds signed with the release key via 1Password CLI so updates apply in place alongside GitHub Releases, use `./scripts/install-debug.sh` below.)*
 
 ---
 
@@ -84,7 +84,7 @@ Distinct sound cues (`studio` earcons, `CC0-1.0`) let you tell apart arming, rec
 
 ## Voice, speech & server extensions
 
-Tap the voice chip (for example `Gemini · Kore`) for quick voice selection, or open **Settings** to customize the full pipeline globally or per server:
+Tap the voice chip (for example `Gemini · Kore`) to open the quick **Voices** sheet, or open **Settings** (`Controls`, `Voice`, `Servers`, `System`) to customize the full pipeline globally or per server:
 
 - **Reply Readback & Routing (`Settings` → `Voice`):**
   - **Spoken:** Rewrites technical markdown, code, and file paths into natural spoken prose at **Essentials**, **Balanced**, or **Detailed** depth, with a collapsible **Spoken summary** readout under the reply.
@@ -133,6 +133,35 @@ ANDROID_HOME=$HOME/Android/Sdk \
 
 Output APK: `app/build/outputs/apk/debug/app-debug.apk`.
 
+### Release signing & `./scripts/install-debug.sh`
+
+`app/build.gradle.kts` activates the `release` signing config—and applies it to `debug` builds when supplied so local installs upgrade in place over GitHub Release builds—via either Gradle properties or environment variables:
+
+| Purpose | Gradle Property | Environment Variable |
+|---|---|---|
+| Keystore path | `-PkeystorePath=...` | `OPENCHAMBER_KEYSTORE_PATH` |
+| Keystore password | `-PkeystorePassword=...` | `OPENCHAMBER_KEYSTORE_PASSWORD` |
+| Key alias | `-PkeyAlias=...` | `OPENCHAMBER_KEY_ALIAS` |
+| Key password | `-PkeyPassword=...` | `OPENCHAMBER_KEY_PASSWORD` |
+| Version code override | `-PversionCode=...` | `OPENCHAMBER_VERSION_CODE` |
+| Version name override | `-PversionName=...` | `OPENCHAMBER_VERSION_NAME` |
+
+Use `./scripts/install-debug.sh` for 1Password-backed local builds and installs:
+
+```bash
+# Build and install onto a connected device/emulator (runs installDebug by default)
+./scripts/install-debug.sh
+
+# Pass any Gradle tasks (for example, test/lint or assembleRelease)
+./scripts/install-debug.sh assembleRelease
+./scripts/install-debug.sh testDebugUnitTest lintDebug assembleDebug
+```
+
+How `./scripts/install-debug.sh` behaves:
+- **With 1Password CLI (`op` + `signing.env.op`):** When `op` is installed and signed in (`OP_ACCOUNT` defaults to `my.1password.com`), it reads `op://Android Signing/openchamber-ptt Android Keystore/Keystore/openchamber-ptt-release.jks` into a private temporary file (`umask 077`, `chmod 600`) cleaned up on exit and runs `./gradlew` under `op run --env-file=signing.env.op`.
+- **Without 1Password CLI (`op` missing or signed out):** Prints a warning to `stderr` and falls back to standard `./gradlew` builds (using any `OPENCHAMBER_KEYSTORE_*` environment variables or `-P` flags supplied, or default debug / unsigned release signing).
+- **Version code safety:** Computes `OPENCHAMBER_VERSION_CODE` and `<tag>-dev.<commits>+<sha>-local` from git history, and checks `adb shell dumpsys package com.openchamber.ptt` so local installs never fail due to a lower `versionCode` than an already-installed build.
+
 For offline Android emulator UI QA (hierarchical sessions, unread/failed indicators, search, and multi-server chips), run the local mock OpenChamber server and connect the emulator to `http://10.0.2.2:18401` (and `http://10.0.2.2:18402`) with any non-empty password:
 
 ```bash
@@ -150,4 +179,4 @@ bun scripts/capture-pixel10-pro-screenshot.mjs
 - [CI workflow](.github/workflows/ci.yml) runs unit tests, `lintDebug`, and `assembleDebug` on every pull request and push to `main`.
 - [Release workflow](.github/workflows/release.yml) builds and verifies a signed release APK on every `push` to `main` (updating the rolling `prerelease` tag and `openchamber-ptt-prerelease.apk`) and on `v*` tag pushes or manual `workflow_dispatch` runs (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`).
 
-Contributors and coding agents should also read [engineering invariants](AGENTS.md), [domain glossary](GLOSSARY.md), and [design system tokens](DESIGN.md) before modifying lifecycle, audio, protocol, or UI code.
+Contributors should also read the [domain glossary](GLOSSARY.md) and [design system tokens](DESIGN.md) before modifying lifecycle, audio, protocol, or UI code.

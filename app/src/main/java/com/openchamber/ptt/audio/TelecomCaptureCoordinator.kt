@@ -164,8 +164,7 @@ private class AndroidTelecomCallPlatform(
         ) == PackageManager.PERMISSION_GRANTED
 
     override fun isTelecomSupported(): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            appContext.getSystemService(TelecomManager::class.java) != null
+        appContext.getSystemService(TelecomManager::class.java) != null
 
     override fun isCellularCallActive(): Boolean {
         val mode = audioManager?.let { runCatching { it.mode }.getOrNull() }
@@ -365,6 +364,24 @@ private class AndroidTelecomCallPlatform(
     }
 }
 
+/**
+ * Coordinates a temporary per-utterance self-managed Telecom audio call (`androidx.core:core-telecom`)
+ * so Bluetooth HFP headsets route microphone capture cleanly and map headset call hangup events to
+ * recording stop actions without conflicting with cellular calls.
+ *
+ * Each capture attempt is tracked by a [CallTicket] progressing through an explicit [CallPhase]
+ * state machine (`STARTING -> WAITING_ENDPOINT -> LIVE -> STOPPING -> DISCONNECTED`) guarded by
+ * [stateLock]:
+ * - `WAITING_ENDPOINT -> LIVE` and `startupDeferred.complete(Ready)` happen atomically inside the
+ *   same `synchronized(stateLock)` block (before diagnostic emission), so no platform callback can
+ *   observe `LIVE` with an incomplete startup result.
+ * - [onRemoteHangupStop] and [onCellularOrSystemInterruption] are invoked only when the call had
+ *   already entered `LIVE`; pre-ready `onSetInactive` and `BUSY`/`CANCELED`/cellular `onDisconnect`
+ *   events complete `startupDeferred` with [TelecomCallStartResult.FailedCellularOrBusy] without
+ *   firing live-call interruption callbacks.
+ * - Overlapping [startCaptureCall] requests supersede any prior ticket and serialize behind prior
+ *   call teardown under [startMutex].
+ */
 class TelecomCaptureCoordinator internal constructor(
     private val scope: CoroutineScope,
     private val platform: TelecomCallPlatform,
@@ -386,14 +403,19 @@ class TelecomCaptureCoordinator internal constructor(
         onCellularOrSystemInterruption = onCellularOrSystemInterruption,
     )
 
+    private enum class CallPhase {
+        STARTING,
+        WAITING_ENDPOINT,
+        LIVE,
+        STOPPING,
+        DISCONNECTED,
+    }
+
     private class CallTicket(
         val generation: Long,
         val startupDeferred: CompletableDeferred<TelecomCallStartResult> = CompletableDeferred(),
         val endpointReadyDeferred: CompletableDeferred<TelecomEndpoint?> = CompletableDeferred(),
-        var stopRequested: Boolean = false,
-        var appInitiatedDisconnect: Boolean = false,
-        var disconnectNotified: Boolean = false,
-        var readyReturned: Boolean = false,
+        var phase: CallPhase = CallPhase.STARTING,
         var setActiveSucceeded: Boolean = false,
         var sessionHandle: TelecomCallSessionHandle? = null,
         var latestEndpoint: TelecomEndpoint? = null,
@@ -520,6 +542,7 @@ class TelecomCaptureCoordinator internal constructor(
                 } finally {
                     val collectorsToCancel: List<Job>
                     synchronized(stateLock) {
+                        ticket.phase = CallPhase.DISCONNECTED
                         if (currentTicket === ticket) {
                             activeCallFlag.set(false)
                             currentTicket = null
@@ -586,7 +609,7 @@ class TelecomCaptureCoordinator internal constructor(
         val collectorsToCancel: List<Job>
         val ignoreReason: String?
         val hadHandle: Boolean
-        val stopRequestedAlready: Boolean
+        val alreadyStopping: Boolean
 
         synchronized(stateLock) {
             val ticket = currentTicket
@@ -596,23 +619,27 @@ class TelecomCaptureCoordinator internal constructor(
                 handleToDisconnect = null
                 collectorsToCancel = emptyList()
                 hadHandle = false
-                stopRequestedAlready = false
+                alreadyStopping = false
             } else if (generation != null && ticket.generation != generation) {
                 ignoreReason = "stale_generation"
                 ticketToStop = null
                 handleToDisconnect = null
                 collectorsToCancel = emptyList()
                 hadHandle = false
-                stopRequestedAlready = false
+                alreadyStopping = false
             } else {
                 ignoreReason = null
                 ticketToStop = ticket
-                stopRequestedAlready = ticket.stopRequested
-                ticket.stopRequested = true
-                ticket.appInitiatedDisconnect = true
+                alreadyStopping = ticket.phase == CallPhase.STOPPING || ticket.phase == CallPhase.DISCONNECTED
+                if (!alreadyStopping) {
+                    ticket.phase = CallPhase.STOPPING
+                }
                 activeCallFlag.set(false)
-                handleToDisconnect = ticket.sessionHandle
-                hadHandle = handleToDisconnect != null
+                ticket.startupDeferred.complete(
+                    TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
+                )
+                handleToDisconnect = if (!alreadyStopping) ticket.sessionHandle else null
+                hadHandle = ticket.sessionHandle != null
                 collectorsToCancel = ticket.collectorJobs.toList()
                 ticket.collectorJobs.clear()
             }
@@ -632,19 +659,17 @@ class TelecomCaptureCoordinator internal constructor(
             return
         }
 
+        val stoppedTicket = ticketToStop ?: return
         collectorsToCancel.forEach { it.cancel() }
-        ticketToStop?.endpointReadyDeferred?.complete(null)
-        ticketToStop?.startupDeferred?.complete(
-            TelecomCallStartResult.CancelledBeforeReady(ticketToStop.generation),
-        )
+        stoppedTicket.endpointReadyDeferred.complete(null)
 
         emitDiagnostic(
             event = "endCaptureCall",
             outcome = "STATE_CHANGE",
             details = mapOf(
-                "generation" to ticketToStop!!.generation.toString(),
+                "generation" to stoppedTicket.generation.toString(),
                 "hadHandle" to hadHandle.toString(),
-                "stopRequestedAlready" to stopRequestedAlready.toString(),
+                "alreadyStopping" to alreadyStopping.toString(),
             ),
         )
 
@@ -673,10 +698,15 @@ class TelecomCaptureCoordinator internal constructor(
                 collectorsToCancel = emptyList()
             } else {
                 ticketToStop = ticket
-                ticket.stopRequested = true
-                ticket.appInitiatedDisconnect = true
+                val alreadyStopping = ticket.phase == CallPhase.STOPPING || ticket.phase == CallPhase.DISCONNECTED
+                if (!alreadyStopping) {
+                    ticket.phase = CallPhase.STOPPING
+                }
                 activeCallFlag.set(false)
-                handleToDisconnect = ticket.sessionHandle
+                ticket.startupDeferred.complete(
+                    TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
+                )
+                handleToDisconnect = if (!alreadyStopping) ticket.sessionHandle else null
                 collectorsToCancel = ticket.collectorJobs.toList()
                 ticket.collectorJobs.clear()
             }
@@ -684,9 +714,6 @@ class TelecomCaptureCoordinator internal constructor(
         if (ticketToStop != null) {
             collectorsToCancel.forEach { it.cancel() }
             ticketToStop.endpointReadyDeferred.complete(null)
-            ticketToStop.startupDeferred.complete(
-                TelecomCallStartResult.CancelledBeforeReady(ticketToStop.generation),
-            )
             if (handleToDisconnect != null) {
                 scope.launch(ioDispatcher) {
                     withContext(NonCancellable) {
@@ -708,13 +735,11 @@ class TelecomCaptureCoordinator internal constructor(
                 onSetInactive = { handlePlatformSetInactive(ticket) },
                 onCallScopeReady = { handle -> handleCallScopeReady(ticket, handle) },
             )
-            val alreadyCompleted = synchronized(stateLock) {
+            synchronized(stateLock) {
                 if (currentTicket === ticket) {
                     activeCallFlag.set(false)
                 }
-                ticket.startupDeferred.isCompleted
-            }
-            if (!alreadyCompleted) {
+                ticket.phase = CallPhase.DISCONNECTED
                 ticket.startupDeferred.complete(
                     TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
                 )
@@ -724,35 +749,38 @@ class TelecomCaptureCoordinator internal constructor(
                 if (currentTicket === ticket) {
                     activeCallFlag.set(false)
                 }
+                ticket.phase = CallPhase.DISCONNECTED
+                ticket.startupDeferred.complete(
+                    TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
+                )
             }
-            ticket.startupDeferred.complete(
-                TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
-            )
             throw ce
         } catch (t: Throwable) {
-            val stopWasRequested = synchronized(stateLock) {
+            val alreadyStopping: Boolean
+            synchronized(stateLock) {
                 if (currentTicket === ticket) {
                     activeCallFlag.set(false)
                 }
-                ticket.stopRequested
+                alreadyStopping = ticket.phase == CallPhase.STOPPING || ticket.phase == CallPhase.DISCONNECTED
+                ticket.phase = CallPhase.DISCONNECTED
+                val result = when {
+                    alreadyStopping -> TelecomCallStartResult.CancelledBeforeReady(ticket.generation)
+                    t is CallException -> TelecomCallStartResult.FailedCellularOrBusy(
+                        errorCode = t.code,
+                        reason = "call_exception_${t.code}",
+                    )
+                    t is SecurityException -> TelecomCallStartResult.FailedUnavailable(
+                        reason = t.message ?: "SecurityException",
+                    )
+                    else -> TelecomCallStartResult.FailedUnavailable(
+                        reason = t.message ?: t::class.java.simpleName,
+                    )
+                }
+                ticket.startupDeferred.complete(result)
             }
-            val result = when {
-                stopWasRequested -> TelecomCallStartResult.CancelledBeforeReady(ticket.generation)
-                t is CallException -> TelecomCallStartResult.FailedCellularOrBusy(
-                    errorCode = t.code,
-                    reason = "call_exception_${t.code}",
-                )
-                t is SecurityException -> TelecomCallStartResult.FailedUnavailable(
-                    reason = t.message ?: "SecurityException",
-                )
-                else -> TelecomCallStartResult.FailedUnavailable(
-                    reason = t.message ?: t::class.java.simpleName,
-                )
-            }
-            ticket.startupDeferred.complete(result)
             emitDiagnostic(
                 event = "addCall",
-                outcome = if (stopWasRequested) "IGNORED" else "ERROR",
+                outcome = if (alreadyStopping) "IGNORED" else "ERROR",
                 details = mapOf(
                     "generation" to ticket.generation.toString(),
                     "error" to (t.message ?: t::class.java.simpleName),
@@ -766,19 +794,26 @@ class TelecomCaptureCoordinator internal constructor(
         handle: TelecomCallSessionHandle,
     ) {
         val abortImmediately: Boolean
+        val shouldDisconnect: Boolean
         synchronized(stateLock) {
             ticket.sessionHandle = handle
-            abortImmediately = ticket.stopRequested || currentTicket !== ticket
+            abortImmediately = ticket.phase != CallPhase.STARTING || currentTicket !== ticket
             if (!abortImmediately) {
                 activeCallFlag.set(true)
+                shouldDisconnect = false
+            } else {
+                shouldDisconnect = ticket.phase != CallPhase.DISCONNECTED
+                if (ticket.phase != CallPhase.STOPPING && ticket.phase != CallPhase.DISCONNECTED) {
+                    ticket.phase = CallPhase.STOPPING
+                }
+                ticket.startupDeferred.complete(
+                    TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
+                )
             }
         }
 
         if (abortImmediately) {
             ticket.endpointReadyDeferred.complete(null)
-            ticket.startupDeferred.complete(
-                TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
-            )
             emitDiagnostic(
                 event = "callScopeReady",
                 outcome = "IGNORED",
@@ -787,9 +822,11 @@ class TelecomCaptureCoordinator internal constructor(
                     "reason" to "stop_requested_before_scope",
                 ),
             )
-            handle.scope.launch(ioDispatcher) {
-                withContext(NonCancellable) {
-                    runCatching { handle.disconnect(TelecomDisconnectCode.LOCAL) }
+            if (shouldDisconnect) {
+                handle.scope.launch(ioDispatcher) {
+                    withContext(NonCancellable) {
+                        runCatching { handle.disconnect(TelecomDisconnectCode.LOCAL) }
+                    }
                 }
             }
             return
@@ -809,7 +846,7 @@ class TelecomCaptureCoordinator internal constructor(
                     ticket.latestEndpoint = endpoint
                     btToComplete = if (endpoint.type == TelecomEndpointType.BLUETOOTH &&
                         ticket.setActiveSucceeded &&
-                        !ticket.stopRequested
+                        ticket.phase == CallPhase.WAITING_ENDPOINT
                     ) {
                         endpoint
                     } else {
@@ -836,7 +873,7 @@ class TelecomCaptureCoordinator internal constructor(
                     ticket.latestBtEndpoint = bt
                     if (bt != null &&
                         ticket.setActiveSucceeded &&
-                        !ticket.stopRequested &&
+                        (ticket.phase == CallPhase.WAITING_ENDPOINT || ticket.phase == CallPhase.LIVE) &&
                         ticket.latestEndpoint?.type != TelecomEndpointType.BLUETOOTH &&
                         ticket.lastRequestedBtEndpointId != bt.id
                     ) {
@@ -850,9 +887,19 @@ class TelecomCaptureCoordinator internal constructor(
             }
         }
 
-        synchronized(stateLock) {
-            ticket.collectorJobs += currentEpJob
-            ticket.collectorJobs += availableEpJob
+        val stoppedBeforeActivate = synchronized(stateLock) {
+            if (ticket.phase != CallPhase.STARTING || currentTicket !== ticket) {
+                true
+            } else {
+                ticket.collectorJobs += currentEpJob
+                ticket.collectorJobs += availableEpJob
+                false
+            }
+        }
+        if (stoppedBeforeActivate) {
+            currentEpJob.cancel()
+            availableEpJob.cancel()
+            return
         }
 
         handle.scope.launch(ioDispatcher) {
@@ -867,23 +914,26 @@ class TelecomCaptureCoordinator internal constructor(
         val activeRes = handle.setActive()
         if (activeRes is TelecomControlOutcome.Error) {
             val collectorsToCancel: List<Job>
+            val shouldDisconnect: Boolean
             synchronized(stateLock) {
                 if (currentTicket === ticket) {
                     activeCallFlag.set(false)
                 }
-                ticket.stopRequested = true
-                ticket.appInitiatedDisconnect = true
+                shouldDisconnect = ticket.phase != CallPhase.STOPPING && ticket.phase != CallPhase.DISCONNECTED
+                if (shouldDisconnect) {
+                    ticket.phase = CallPhase.STOPPING
+                }
+                ticket.startupDeferred.complete(
+                    TelecomCallStartResult.FailedCellularOrBusy(
+                        errorCode = activeRes.errorCode,
+                        reason = "setActive_error_${activeRes.errorCode}",
+                    ),
+                )
                 collectorsToCancel = ticket.collectorJobs.toList()
                 ticket.collectorJobs.clear()
             }
             collectorsToCancel.forEach { it.cancel() }
             ticket.endpointReadyDeferred.complete(null)
-            ticket.startupDeferred.complete(
-                TelecomCallStartResult.FailedCellularOrBusy(
-                    errorCode = activeRes.errorCode,
-                    reason = "setActive_error_${activeRes.errorCode}",
-                ),
-            )
             emitDiagnostic(
                 event = "setActive",
                 outcome = "ERROR",
@@ -892,8 +942,10 @@ class TelecomCaptureCoordinator internal constructor(
                     "errorCode" to activeRes.errorCode.toString(),
                 ),
             )
-            withContext(NonCancellable) {
-                runCatching { handle.disconnect(TelecomDisconnectCode.LOCAL) }
+            if (shouldDisconnect) {
+                withContext(NonCancellable) {
+                    runCatching { handle.disconnect(TelecomDisconnectCode.LOCAL) }
+                }
             }
             return
         }
@@ -907,10 +959,12 @@ class TelecomCaptureCoordinator internal constructor(
         var btToRequest: TelecomEndpoint? = null
         var alreadyBt: TelecomEndpoint? = null
         val abortedAfterSetActive: Boolean
+        var shouldDisconnectAfterSetActive = false
         synchronized(stateLock) {
-            abortedAfterSetActive = ticket.stopRequested || currentTicket !== ticket
+            abortedAfterSetActive = ticket.phase != CallPhase.STARTING || currentTicket !== ticket
             if (!abortedAfterSetActive) {
                 ticket.setActiveSucceeded = true
+                ticket.phase = CallPhase.WAITING_ENDPOINT
                 val currentEp = ticket.latestEndpoint
                 if (currentEp?.type == TelecomEndpointType.BLUETOOTH) {
                     alreadyBt = currentEp
@@ -921,21 +975,26 @@ class TelecomCaptureCoordinator internal constructor(
                         btToRequest = availBt
                     }
                 }
+            } else {
+                if (currentTicket === ticket) {
+                    activeCallFlag.set(false)
+                }
+                if (ticket.phase != CallPhase.STOPPING && ticket.phase != CallPhase.DISCONNECTED) {
+                    ticket.phase = CallPhase.STOPPING
+                    shouldDisconnectAfterSetActive = true
+                }
+                ticket.startupDeferred.complete(
+                    TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
+                )
             }
         }
 
         if (abortedAfterSetActive) {
-            synchronized(stateLock) {
-                if (currentTicket === ticket) {
-                    activeCallFlag.set(false)
-                }
-            }
             ticket.endpointReadyDeferred.complete(null)
-            ticket.startupDeferred.complete(
-                TelecomCallStartResult.CancelledBeforeReady(ticket.generation),
-            )
-            withContext(NonCancellable) {
-                runCatching { handle.disconnect(TelecomDisconnectCode.LOCAL) }
+            if (shouldDisconnectAfterSetActive) {
+                withContext(NonCancellable) {
+                    runCatching { handle.disconnect(TelecomDisconnectCode.LOCAL) }
+                }
             }
             return
         }
@@ -953,24 +1012,28 @@ class TelecomCaptureCoordinator internal constructor(
         val finalResult: TelecomCallStartResult
         var shouldDisconnect = false
         synchronized(stateLock) {
-            if (ticket.stopRequested || currentTicket !== ticket) {
+            if (ticket.phase != CallPhase.WAITING_ENDPOINT || currentTicket !== ticket) {
                 if (currentTicket === ticket) {
                     activeCallFlag.set(false)
                 }
+                if (ticket.phase != CallPhase.STOPPING && ticket.phase != CallPhase.DISCONNECTED) {
+                    ticket.phase = CallPhase.STOPPING
+                    shouldDisconnect = true
+                }
                 finalResult = TelecomCallStartResult.CancelledBeforeReady(ticket.generation)
-                shouldDisconnect = !ticket.appInitiatedDisconnect && !ticket.disconnectNotified
-                ticket.appInitiatedDisconnect = true
+                ticket.startupDeferred.complete(finalResult)
             } else {
                 val effectiveType = btEndpoint?.type
                     ?: ticket.latestEndpoint?.type
                     ?: TelecomEndpointType.UNKNOWN
                 val btActive = effectiveType == TelecomEndpointType.BLUETOOTH
-                ticket.readyReturned = true
+                ticket.phase = CallPhase.LIVE
                 finalResult = TelecomCallStartResult.Ready(
                     generation = ticket.generation,
                     bluetoothEndpointActive = btActive,
                     endpointType = effectiveType,
                 )
+                ticket.startupDeferred.complete(finalResult)
             }
         }
 
@@ -994,8 +1057,6 @@ class TelecomCaptureCoordinator internal constructor(
                 },
             )
         }
-
-        ticket.startupDeferred.complete(finalResult)
     }
 
     private suspend fun requestBtEndpointSwitch(
@@ -1025,27 +1086,41 @@ class TelecomCaptureCoordinator internal constructor(
     private fun handlePlatformSetInactive(ticket: CallTicket) {
         val handleToDisconnect: TelecomCallSessionHandle?
         val ignoreReason: String?
+        val wasLive: Boolean
         val collectorsToCancel: List<Job>
         synchronized(stateLock) {
             if (currentTicket === ticket) {
                 activeCallFlag.set(false)
             }
-            if (ticket.appInitiatedDisconnect) {
-                ignoreReason = "app_initiated"
-                handleToDisconnect = null
-                collectorsToCancel = emptyList()
-            } else if (ticket.disconnectNotified) {
-                ignoreReason = "already_notified"
-                handleToDisconnect = null
-                collectorsToCancel = emptyList()
-            } else {
-                ignoreReason = null
-                ticket.disconnectNotified = true
-                ticket.stopRequested = true
-                ticket.appInitiatedDisconnect = true
-                handleToDisconnect = ticket.sessionHandle
-                collectorsToCancel = ticket.collectorJobs.toList()
-                ticket.collectorJobs.clear()
+            when (ticket.phase) {
+                CallPhase.STOPPING -> {
+                    ignoreReason = "already_stopping"
+                    wasLive = false
+                    handleToDisconnect = null
+                    collectorsToCancel = emptyList()
+                }
+                CallPhase.DISCONNECTED -> {
+                    ignoreReason = "already_disconnected"
+                    wasLive = false
+                    handleToDisconnect = null
+                    collectorsToCancel = emptyList()
+                }
+                CallPhase.STARTING,
+                CallPhase.WAITING_ENDPOINT,
+                CallPhase.LIVE,
+                -> {
+                    ignoreReason = null
+                    wasLive = ticket.phase == CallPhase.LIVE
+                    ticket.phase = CallPhase.STOPPING
+                    handleToDisconnect = ticket.sessionHandle
+                    collectorsToCancel = ticket.collectorJobs.toList()
+                    ticket.collectorJobs.clear()
+                    if (!wasLive) {
+                        ticket.startupDeferred.complete(
+                            TelecomCallStartResult.FailedCellularOrBusy(reason = "telecom_on_set_inactive"),
+                        )
+                    }
+                }
             }
         }
         if (ignoreReason != null) {
@@ -1062,13 +1137,13 @@ class TelecomCaptureCoordinator internal constructor(
 
         collectorsToCancel.forEach { it.cancel() }
         ticket.endpointReadyDeferred.complete(null)
-        ticket.startupDeferred.complete(
-            TelecomCallStartResult.FailedCellularOrBusy(reason = "telecom_on_set_inactive"),
-        )
         emitDiagnostic(
             event = "onSetInactive",
             outcome = "ACCEPTED",
-            details = mapOf("generation" to ticket.generation.toString()),
+            details = mapOf(
+                "generation" to ticket.generation.toString(),
+                "wasLive" to wasLive.toString(),
+            ),
         )
         if (handleToDisconnect != null) {
             scope.launch(ioDispatcher) {
@@ -1077,7 +1152,9 @@ class TelecomCaptureCoordinator internal constructor(
                 }
             }
         }
-        onCellularOrSystemInterruption(ticket.generation)
+        if (wasLive) {
+            onCellularOrSystemInterruption(ticket.generation)
+        }
     }
 
     private fun handlePlatformDisconnect(
@@ -1085,34 +1162,57 @@ class TelecomCaptureCoordinator internal constructor(
         cause: TelecomDisconnectCode,
     ) {
         val cellularActive = platform.isCellularCallActive()
+        val isInterruption = cellularActive ||
+            cause == TelecomDisconnectCode.BUSY ||
+            cause == TelecomDisconnectCode.CANCELED
         val ignoreReason: String?
-        val wasReady: Boolean
-        val isInterruption: Boolean
+        val wasLive: Boolean
         val collectorsToCancel: List<Job>
         synchronized(stateLock) {
             if (currentTicket === ticket) {
                 activeCallFlag.set(false)
             }
-            if (ticket.appInitiatedDisconnect) {
-                ignoreReason = "app_initiated"
-                wasReady = false
-                isInterruption = false
-                collectorsToCancel = emptyList()
-            } else if (ticket.disconnectNotified) {
-                ignoreReason = "already_notified"
-                wasReady = false
-                isInterruption = false
-                collectorsToCancel = emptyList()
-            } else {
-                ignoreReason = null
-                ticket.disconnectNotified = true
-                ticket.stopRequested = true
-                wasReady = ticket.readyReturned
-                isInterruption = cellularActive ||
-                    cause == TelecomDisconnectCode.BUSY ||
-                    cause == TelecomDisconnectCode.CANCELED
-                collectorsToCancel = ticket.collectorJobs.toList()
-                ticket.collectorJobs.clear()
+            when (ticket.phase) {
+                CallPhase.STOPPING -> {
+                    ticket.phase = CallPhase.DISCONNECTED
+                    ignoreReason = "already_stopping"
+                    wasLive = false
+                    collectorsToCancel = emptyList()
+                }
+                CallPhase.DISCONNECTED -> {
+                    ignoreReason = "already_disconnected"
+                    wasLive = false
+                    collectorsToCancel = emptyList()
+                }
+                CallPhase.STARTING,
+                CallPhase.WAITING_ENDPOINT,
+                CallPhase.LIVE,
+                -> {
+                    ignoreReason = null
+                    wasLive = ticket.phase == CallPhase.LIVE
+                    ticket.phase = CallPhase.DISCONNECTED
+                    collectorsToCancel = ticket.collectorJobs.toList()
+                    ticket.collectorJobs.clear()
+                    if (!wasLive) {
+                        val failedUnavailableBeforeReady = !isInterruption &&
+                            (cause == TelecomDisconnectCode.REJECTED || cause == TelecomDisconnectCode.ERROR)
+                        val remotePreReadyHangup = !isInterruption &&
+                            (cause == TelecomDisconnectCode.LOCAL || cause == TelecomDisconnectCode.REMOTE)
+                        val startupResult = when {
+                            isInterruption -> TelecomCallStartResult.FailedCellularOrBusy(
+                                reason = "disconnected_${cause.name.lowercase()}",
+                            )
+                            failedUnavailableBeforeReady -> TelecomCallStartResult.FailedUnavailable(
+                                reason = "disconnected_${cause.name.lowercase()}",
+                            )
+                            else -> TelecomCallStartResult.CancelledBeforeReady(
+                                generation = ticket.generation,
+                                byRemoteHangup = remotePreReadyHangup,
+                            )
+                        }
+                        ticket.startupDeferred.complete(startupResult)
+                    }
+                }
             }
         }
         if (ignoreReason != null) {
@@ -1128,42 +1228,23 @@ class TelecomCaptureCoordinator internal constructor(
             return
         }
 
-        val failedUnavailableBeforeReady = !isInterruption &&
-            !wasReady &&
-            (cause == TelecomDisconnectCode.REJECTED || cause == TelecomDisconnectCode.ERROR)
-        val remotePreReadyHangup = !isInterruption &&
-            !wasReady &&
-            (cause == TelecomDisconnectCode.LOCAL || cause == TelecomDisconnectCode.REMOTE)
-
         collectorsToCancel.forEach { it.cancel() }
         ticket.endpointReadyDeferred.complete(null)
-        if (!ticket.startupDeferred.isCompleted) {
-            val startupResult = when {
-                isInterruption -> TelecomCallStartResult.FailedCellularOrBusy(
-                    reason = "disconnected_${cause.name.lowercase()}",
-                )
-                failedUnavailableBeforeReady -> TelecomCallStartResult.FailedUnavailable(
-                    reason = "disconnected_${cause.name.lowercase()}",
-                )
-                else -> TelecomCallStartResult.CancelledBeforeReady(
-                    generation = ticket.generation,
-                    byRemoteHangup = remotePreReadyHangup,
-                )
-            }
-            ticket.startupDeferred.complete(startupResult)
-        }
 
-        val remoteHangup = !isInterruption &&
-            wasReady &&
+        val remotePreReadyHangup = !isInterruption &&
+            !wasLive &&
             (cause == TelecomDisconnectCode.LOCAL || cause == TelecomDisconnectCode.REMOTE)
-        val interruptionSignal = isInterruption || (wasReady && !remoteHangup)
+        val remoteHangup = wasLive &&
+            !isInterruption &&
+            (cause == TelecomDisconnectCode.LOCAL || cause == TelecomDisconnectCode.REMOTE)
+        val interruptionSignal = wasLive && (isInterruption || !remoteHangup)
         emitDiagnostic(
             event = "onDisconnect",
             outcome = "ACCEPTED",
             details = mapOf(
                 "generation" to ticket.generation.toString(),
                 "cause" to cause.name,
-                "wasReady" to wasReady.toString(),
+                "wasLive" to wasLive.toString(),
                 "cellularActive" to cellularActive.toString(),
                 "isInterruption" to interruptionSignal.toString(),
                 "remoteHangup" to remoteHangup.toString(),

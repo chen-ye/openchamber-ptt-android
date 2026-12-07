@@ -599,6 +599,184 @@ class TelecomCaptureCoordinatorTest {
         assertFalse(coordinator.isCallActive)
     }
 
+    @Test
+    fun `pre-ready onSetInactive returns FailedCellularOrBusy without firing onCellularOrSystemInterruption`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val platform = FakeTelecomCallPlatform(
+            initialEndpoint = EARPIECE_ENDPOINT,
+            initialAvailableEndpoints = listOf(EARPIECE_ENDPOINT),
+        )
+        val remoteStops = mutableListOf<Long>()
+        val cellularInterruptions = mutableListOf<Long>()
+        val coordinator = TelecomCaptureCoordinator(
+            scope = backgroundScope,
+            platform = platform,
+            btEndpointTimeoutMs = 1_200L,
+            ioDispatcher = dispatcher,
+            onRemoteHangupStop = { remoteStops += it },
+            onCellularOrSystemInterruption = { cellularInterruptions += it },
+        )
+
+        // 1. onSetInactive during WAITING_ENDPOINT (before btEndpointTimeoutMs elapses)
+        val dWaiting = async { coordinator.startCaptureCall() }
+        advanceTimeBy(100L)
+        runCurrent()
+        assertFalse(dWaiting.isCompleted)
+
+        platform.sessions[0].triggerSetInactive()
+        runCurrent()
+        assertTrue(dWaiting.isCompleted)
+        assertEquals(
+            TelecomCallStartResult.FailedCellularOrBusy(reason = "telecom_on_set_inactive"),
+            dWaiting.await(),
+        )
+        assertTrue(cellularInterruptions.isEmpty())
+        assertTrue(remoteStops.isEmpty())
+        assertEquals(1, platform.sessions[0].disconnectCalls)
+        assertFalse(coordinator.isCallActive)
+
+        // Subsequent platform onDisconnect(LOCAL) after STOPPING is ignored
+        platform.sessions[0].triggerRemoteDisconnect(TelecomDisconnectCode.LOCAL)
+        runCurrent()
+        assertTrue(cellularInterruptions.isEmpty())
+        assertTrue(remoteStops.isEmpty())
+
+        // 2. onSetInactive during STARTING (before CallControlScope opens)
+        platform.callSetupDelayMs = 200L
+        val dStarting = async { coordinator.startCaptureCall() }
+        advanceTimeBy(50L)
+        runCurrent()
+        assertFalse(dStarting.isCompleted)
+
+        platform.sessions[1].triggerSetInactive()
+        runCurrent()
+        assertTrue(dStarting.isCompleted)
+        assertEquals(
+            TelecomCallStartResult.FailedCellularOrBusy(reason = "telecom_on_set_inactive"),
+            dStarting.await(),
+        )
+        assertTrue(cellularInterruptions.isEmpty())
+        assertTrue(remoteStops.isEmpty())
+
+        // Once CallControlScope opens at 200ms, it disconnects without calling setActive()
+        advanceTimeBy(200L)
+        runCurrent()
+        assertEquals(0, platform.sessions[1].setActiveCalls)
+        assertEquals(1, platform.sessions[1].disconnectCalls)
+        assertFalse(coordinator.isCallActive)
+    }
+
+    @Test
+    fun `pre-ready BUSY CANCELED and cellular onDisconnect return FailedCellularOrBusy without interruption callback`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val platform = FakeTelecomCallPlatform(
+            initialEndpoint = EARPIECE_ENDPOINT,
+            initialAvailableEndpoints = listOf(EARPIECE_ENDPOINT),
+        )
+        val remoteStops = mutableListOf<Long>()
+        val cellularInterruptions = mutableListOf<Long>()
+        val coordinator = TelecomCaptureCoordinator(
+            scope = backgroundScope,
+            platform = platform,
+            btEndpointTimeoutMs = 1_200L,
+            ioDispatcher = dispatcher,
+            onRemoteHangupStop = { remoteStops += it },
+            onCellularOrSystemInterruption = { cellularInterruptions += it },
+        )
+
+        // 1. Pre-ready BUSY
+        val dBusy = async { coordinator.startCaptureCall() }
+        advanceTimeBy(100L)
+        runCurrent()
+        assertFalse(dBusy.isCompleted)
+        platform.sessions[0].triggerRemoteDisconnect(TelecomDisconnectCode.BUSY)
+        runCurrent()
+        assertEquals(
+            TelecomCallStartResult.FailedCellularOrBusy(reason = "disconnected_busy"),
+            dBusy.await(),
+        )
+        assertTrue(cellularInterruptions.isEmpty())
+        assertTrue(remoteStops.isEmpty())
+        assertFalse(coordinator.isCallActive)
+
+        // 2. Pre-ready CANCELED
+        val dCanceled = async { coordinator.startCaptureCall() }
+        advanceTimeBy(100L)
+        runCurrent()
+        assertFalse(dCanceled.isCompleted)
+        platform.sessions[1].triggerRemoteDisconnect(TelecomDisconnectCode.CANCELED)
+        runCurrent()
+        assertEquals(
+            TelecomCallStartResult.FailedCellularOrBusy(reason = "disconnected_canceled"),
+            dCanceled.await(),
+        )
+        assertTrue(cellularInterruptions.isEmpty())
+        assertTrue(remoteStops.isEmpty())
+        assertFalse(coordinator.isCallActive)
+
+        // 3. Pre-ready LOCAL while cellular call became active mid-setup
+        val dCellular = async { coordinator.startCaptureCall() }
+        advanceTimeBy(100L)
+        runCurrent()
+        assertFalse(dCellular.isCompleted)
+        platform.cellularCallActive = true
+        platform.sessions[2].triggerRemoteDisconnect(TelecomDisconnectCode.LOCAL)
+        runCurrent()
+        assertEquals(
+            TelecomCallStartResult.FailedCellularOrBusy(reason = "disconnected_local"),
+            dCellular.await(),
+        )
+        assertTrue(cellularInterruptions.isEmpty())
+        assertTrue(remoteStops.isEmpty())
+        assertFalse(coordinator.isCallActive)
+    }
+
+    @Test
+    fun `WAITING_ENDPOINT to LIVE completes startupDeferred atomically before btEndpointWait diagnostic`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val platform = FakeTelecomCallPlatform(
+            initialEndpoint = BT_ENDPOINT,
+            initialAvailableEndpoints = listOf(BT_ENDPOINT),
+        )
+        val remoteStops = mutableListOf<Long>()
+        val cellularInterruptions = mutableListOf<Long>()
+        val coordinator = TelecomCaptureCoordinator(
+            scope = backgroundScope,
+            platform = platform,
+            btEndpointTimeoutMs = 1_200L,
+            ioDispatcher = dispatcher,
+            onRemoteHangupStop = { remoteStops += it },
+            onCellularOrSystemInterruption = { cellularInterruptions += it },
+        )
+
+        var sawBtEndpointWait = false
+        coordinator.onDiagnosticEvent = { event, _, _ ->
+            if (event == "btEndpointWait") {
+                sawBtEndpointWait = true
+                // startupDeferred is already completed inside synchronized(stateLock) before diagnostic fires;
+                // a disconnect arriving right here sees LIVE and leaves Ready intact.
+                kotlinx.coroutines.runBlocking {
+                    platform.sessions.single().triggerRemoteDisconnect(TelecomDisconnectCode.REMOTE)
+                }
+            }
+        }
+
+        val startDeferred = async { coordinator.startCaptureCall() }
+        runCurrent()
+        val result = startDeferred.await()
+        assertTrue(sawBtEndpointWait)
+        assertEquals(
+            TelecomCallStartResult.Ready(
+                generation = 1L,
+                bluetoothEndpointActive = true,
+                endpointType = TelecomEndpointType.BLUETOOTH,
+            ),
+            result,
+        )
+        assertEquals(listOf(1L), remoteStops)
+        assertTrue(cellularInterruptions.isEmpty())
+    }
+
     companion object {
         private val EARPIECE_ENDPOINT = TelecomEndpoint(
             id = "ep-earpiece",

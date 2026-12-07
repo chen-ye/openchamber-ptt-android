@@ -18,6 +18,7 @@ import com.openchamber.ptt.tts.VoiceRoleResolver
 import com.openchamber.ptt.tts.WavAudio
 import com.openchamber.ptt.tts.WavParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -390,8 +391,10 @@ class CuePlayer internal constructor(
     private val lock = Any()
     private val decodedClipCache = ConcurrentHashMap<String, PcmClip>()
     private var onDeviceCueJob: Job? = null
-    private var activeOnDeviceSpeaker: SystemTtsSpeaker? = null
+    private var onDeviceCueCompletion: CompletableDeferred<Unit>? = null
     private var activeOnDeviceUseComm: Boolean = false
+    private var cloudCueJob: Job? = null
+    private var cloudCueSeq: Long = 0L
 
     fun play(cue: CueEvent) {
         val mode = cueModeProvider()
@@ -399,6 +402,7 @@ class CuePlayer internal constructor(
         val modeSpeaksCue = mode == AudioCueMode.VOCAL || (mode == AudioCueMode.HYBRID && cue.spokenInHybrid)
 
         if (phrase == null || !modeSpeaksCue) {
+            cancelPendingCloudCue()
             cancelOnDeviceCue()
             if (mode != AudioCueMode.TONES || cue.playInTonesMode) {
                 cue.fallbackEarcon?.let(earconPlayer::play)
@@ -414,12 +418,14 @@ class CuePlayer internal constructor(
             availableSystemVoices = availableSystemVoicesProvider(),
         )
         if (resolved == null) {
+            cancelPendingCloudCue()
             cancelOnDeviceCue()
             cue.fallbackEarcon?.let(earconPlayer::play)
             return
         }
 
         if (resolved.engine == TtsEngine.MLKIT_GENAI || resolved.engine == TtsEngine.ANDROID_SYSTEM) {
+            cancelPendingCloudCue()
             val speaker = if (resolved.engine == TtsEngine.MLKIT_GENAI) mlKitTtsSpeaker else systemTtsSpeaker
             if (speaker != null && !isTtsAudibleProvider()) {
                 launchOnDeviceCue(cue = cue, phrase = phrase, speaker = speaker, resolved = resolved)
@@ -433,6 +439,7 @@ class CuePlayer internal constructor(
         cancelOnDeviceCue()
         val rawUrl = serverUrlProvider()?.trim()?.takeIf { it.isNotEmpty() }
         if (rawUrl == null) {
+            cancelPendingCloudCue()
             cue.fallbackEarcon?.let(earconPlayer::play)
             return
         }
@@ -447,47 +454,106 @@ class CuePlayer internal constructor(
             speed = TtsClient.DEFAULT_TTS_SPEED,
             kokoroSpeakerId = resolved.kokoroSpeakerId,
         )
+        val sessionKey = sessionKeyProvider()
 
-        val cachedAudio = ttsCache.getAudio(cacheKey)
-        if (cachedAudio != null) {
-            val clip = resolveDecodedClip(cacheKey, cachedAudio)
-            if (clip != null) {
-                earconPlayer.playCustomClip(clip, keepTag = cue.cueName)
-                voiceUxLogger?.log(
-                    category = VoiceUxLogger.CAT_CUE,
-                    event = "vocal_played",
-                    sessionKey = sessionKeyProvider(),
-                    metrics = mapOf(
-                        "cue" to cue.cueName,
-                        "engine" to resolved.engine.name,
-                        "voice" to displayCueVoiceId(resolved),
-                    ),
-                )
-                return
-            }
-        } else {
-            warmer.ensureWarmedAsync()
+        // Fast path: RAM-cached PCM16 clip plays immediately with zero disk I/O or codec work.
+        val cachedClip = decodedClipCache[cacheKey]
+        if (cachedClip != null) {
+            cancelPendingCloudCue()
+            earconPlayer.playCustomClip(cachedClip, keepTag = cue.cueName)
             voiceUxLogger?.log(
                 category = VoiceUxLogger.CAT_CUE,
-                event = "vocal_miss_fallback",
-                sessionKey = sessionKeyProvider(),
+                event = "vocal_played",
+                sessionKey = sessionKey,
                 metrics = mapOf(
                     "cue" to cue.cueName,
                     "engine" to resolved.engine.name,
                     "voice" to displayCueVoiceId(resolved),
                 ),
             )
+            return
         }
 
-        cue.fallbackEarcon?.let(earconPlayer::play)
+        // Slow path: offload disk lookup and MediaCodec/WAV decoding to ioDispatcher.
+        var mySeq = 0L
+        var jobRef: Job? = null
+        val job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            val seq = mySeq
+            try {
+                val cachedAudio = ttsCache.getAudio(cacheKey)
+                if (!isCloudCueSeqActive(seq)) return@launch
+                if (cachedAudio != null) {
+                    val (clip, decodeError) = resolveDecodedClipDetailed(cacheKey, cachedAudio)
+                    if (!isCloudCueSeqActive(seq)) return@launch
+                    if (clip != null) {
+                        earconPlayer.playCustomClip(clip, keepTag = cue.cueName)
+                        voiceUxLogger?.log(
+                            category = VoiceUxLogger.CAT_CUE,
+                            event = "vocal_played",
+                            sessionKey = sessionKey,
+                            metrics = mapOf(
+                                "cue" to cue.cueName,
+                                "engine" to resolved.engine.name,
+                                "voice" to displayCueVoiceId(resolved),
+                            ),
+                        )
+                        return@launch
+                    }
+                    voiceUxLogger?.log(
+                        category = VoiceUxLogger.CAT_CUE,
+                        event = "vocal_decode_failed",
+                        sessionKey = sessionKey,
+                        metrics = mapOf(
+                            "cue" to cue.cueName,
+                            "engine" to resolved.engine.name,
+                            "voice" to displayCueVoiceId(resolved),
+                            "contentType" to cachedAudio.contentType,
+                            "error" to (decodeError ?: "unsupported_format"),
+                        ),
+                    )
+                } else {
+                    warmer.ensureWarmedAsync()
+                    voiceUxLogger?.log(
+                        category = VoiceUxLogger.CAT_CUE,
+                        event = "vocal_miss_fallback",
+                        sessionKey = sessionKey,
+                        metrics = mapOf(
+                            "cue" to cue.cueName,
+                            "engine" to resolved.engine.name,
+                            "voice" to displayCueVoiceId(resolved),
+                        ),
+                    )
+                }
+                if (isCloudCueSeqActive(seq)) {
+                    cue.fallbackEarcon?.let(earconPlayer::play)
+                }
+            } finally {
+                synchronized(lock) {
+                    if (cloudCueJob === jobRef) {
+                        cloudCueJob = null
+                    }
+                }
+            }
+        }
+        jobRef = job
+        val prevCloudJob = synchronized(lock) {
+            val prev = cloudCueJob
+            mySeq = ++cloudCueSeq
+            cloudCueJob = job
+            prev
+        }
+        prevCloudJob?.cancel()
+        job.start()
     }
 
     fun stop() {
+        cancelPendingCloudCue()
         cancelOnDeviceCue()
         earconPlayer.stop()
     }
 
     fun stopUnlessRecStart() {
+        cancelPendingCloudCue()
         cancelOnDeviceCue()
         earconPlayer.stopUnless(Earcon.REC_START)
     }
@@ -497,6 +563,7 @@ class CuePlayer internal constructor(
     }
 
     fun release() {
+        cancelPendingCloudCue()
         cancelOnDeviceCue()
         warmer.cancel()
         decodedClipCache.clear()
@@ -508,46 +575,59 @@ class CuePlayer internal constructor(
         speaker: SystemTtsSpeaker,
         resolved: ResolvedEngineVoice,
     ) {
-        val prevJob: Job?
-        val prevSpeaker: SystemTtsSpeaker?
-        val prevUseComm: Boolean
-        synchronized(lock) {
-            prevJob = onDeviceCueJob
-            prevSpeaker = activeOnDeviceSpeaker
-            prevUseComm = activeOnDeviceUseComm
-            onDeviceCueJob = null
-            activeOnDeviceSpeaker = null
-            activeOnDeviceUseComm = false
-        }
-        if (prevJob != null) {
-            val wasActive = prevJob.isActive
-            prevJob.cancel()
-            if (wasActive) {
-                runCatching { prevSpeaker?.stop() }
-            }
-            audioOutputCoordinator?.onCueStopped(prevUseComm)
-        }
+        cancelOnDeviceCue()
         earconPlayer.stop()
 
         val useComm = useCommunicationUsage()
         val estimatedMs = (phrase.length * 65L).coerceAtLeast(400L)
+        val sessionKey = sessionKeyProvider()
+        val doneSignal = CompletableDeferred<Unit>()
         var jobRef: Job? = null
         val job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
             var fellBackToEarcon = false
             try {
+                var effectiveVoiceId = resolved.voiceId
+                if (effectiveVoiceId == null) {
+                    val warmedVoices = try {
+                        speaker.warmAvailableVoices()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    if (warmedVoices.isNotEmpty()) {
+                        val reResolved = VoiceRoleResolver.resolveVoiceForEngine(
+                            engine = resolved.engine,
+                            role = VoiceRole.CUE,
+                            profiles = roleProfilesProvider(),
+                            availableGeminiVoices = availableGeminiVoicesProvider(),
+                            availableMlKitVoices = if (resolved.engine == TtsEngine.MLKIT_GENAI) {
+                                warmedVoices
+                            } else {
+                                availableMlKitVoicesProvider()
+                            },
+                            availableSystemVoices = if (resolved.engine == TtsEngine.ANDROID_SYSTEM) {
+                                warmedVoices
+                            } else {
+                                availableSystemVoicesProvider()
+                            },
+                        )
+                        effectiveVoiceId = reResolved.voiceId
+                    }
+                }
                 speaker.speak(
                     text = phrase,
-                    preferredVoiceName = resolved.voiceId,
+                    preferredVoiceName = effectiveVoiceId,
                     useCommunicationUsage = useComm,
                 )
                 voiceUxLogger?.log(
                     category = VoiceUxLogger.CAT_CUE,
                     event = "vocal_on_device",
-                    sessionKey = sessionKeyProvider(),
+                    sessionKey = sessionKey,
                     metrics = mapOf(
                         "cue" to cue.cueName,
                         "engine" to resolved.engine.name,
-                        "voice" to resolved.voiceId,
+                        "voice" to effectiveVoiceId,
                     ),
                 )
             } catch (ce: CancellationException) {
@@ -557,7 +637,7 @@ class CuePlayer internal constructor(
                 val shouldStopBeforeFallback = synchronized(lock) {
                     if (onDeviceCueJob === jobRef) {
                         onDeviceCueJob = null
-                        activeOnDeviceSpeaker = null
+                        onDeviceCueCompletion = null
                         activeOnDeviceUseComm = false
                         true
                     } else {
@@ -565,14 +645,17 @@ class CuePlayer internal constructor(
                     }
                 }
                 if (shouldStopBeforeFallback) {
-                    audioOutputCoordinator?.onCueStopped(useComm)
+                    audioOutputCoordinator?.onCueStopped(useComm, completionSignal = doneSignal)
+                    doneSignal.complete(Unit)
+                    cue.fallbackEarcon?.let(earconPlayer::play)
+                } else {
+                    doneSignal.complete(Unit)
                 }
-                cue.fallbackEarcon?.let(earconPlayer::play)
             } finally {
                 val shouldNotifyStop = synchronized(lock) {
                     if (onDeviceCueJob === jobRef) {
                         onDeviceCueJob = null
-                        activeOnDeviceSpeaker = null
+                        onDeviceCueCompletion = null
                         activeOnDeviceUseComm = false
                         true
                     } else {
@@ -580,72 +663,83 @@ class CuePlayer internal constructor(
                     }
                 }
                 if (shouldNotifyStop && !fellBackToEarcon) {
-                    audioOutputCoordinator?.onCueStopped(useComm)
+                    audioOutputCoordinator?.onCueStopped(useComm, completionSignal = doneSignal)
                 }
+                doneSignal.complete(Unit)
             }
         }
         jobRef = job
         synchronized(lock) {
             onDeviceCueJob = job
-            activeOnDeviceSpeaker = speaker
+            onDeviceCueCompletion = doneSignal
             activeOnDeviceUseComm = useComm
         }
-        audioOutputCoordinator?.onCueStarted(estimatedMs, useCommunicationUsage = useComm)
+        audioOutputCoordinator?.onCueStarted(
+            durationMs = estimatedMs,
+            useCommunicationUsage = useComm,
+            completionSignal = doneSignal,
+        )
         job.start()
     }
 
-    private fun cancelOnDeviceCue() {
+    internal fun cancelOnDeviceCue() {
         val job: Job?
-        val speaker: SystemTtsSpeaker?
+        val completion: CompletableDeferred<Unit>?
         val useComm: Boolean
         synchronized(lock) {
             job = onDeviceCueJob
-            speaker = activeOnDeviceSpeaker
+            completion = onDeviceCueCompletion
             useComm = activeOnDeviceUseComm
             onDeviceCueJob = null
-            activeOnDeviceSpeaker = null
+            onDeviceCueCompletion = null
             activeOnDeviceUseComm = false
         }
         if (job != null) {
-            val wasActive = job.isActive
             job.cancel()
-            if (wasActive) {
-                runCatching { speaker?.stop() }
-            }
-            audioOutputCoordinator?.onCueStopped(useComm)
+            audioOutputCoordinator?.onCueStopped(useComm, completionSignal = completion)
+            completion?.complete(Unit)
         }
     }
 
-    private fun resolveDecodedClip(cacheKey: String, audio: TtsAudio): PcmClip? {
-        decodedClipCache[cacheKey]?.let { return it }
-        val clip = runCatching {
+    private fun cancelPendingCloudCue() {
+        val prevJob = synchronized(lock) {
+            cloudCueSeq += 1L
+            val prev = cloudCueJob
+            cloudCueJob = null
+            prev
+        }
+        prevJob?.cancel()
+    }
+
+    private fun isCloudCueSeqActive(expectedSeq: Long): Boolean =
+        synchronized(lock) { cloudCueSeq == expectedSeq }
+
+    private fun resolveDecodedClipDetailed(cacheKey: String, audio: TtsAudio): Pair<PcmClip?, String?> {
+        decodedClipCache[cacheKey]?.let { return it to null }
+        var decodeError: String? = null
+        val clip = try {
             val wav = if (TtsPlayer.isRiffWav(audio.bytes)) {
                 WavParser.parse(audio.bytes)
             } else {
                 encodedAudioDecoder(audio.bytes, audio.contentType)
             }
-            if (wav.audioFormat != WavAudio.FORMAT_PCM || wav.bitsPerSample != 16 || wav.pcmData.isEmpty()) {
-                return null
+            val converted = AudioCodecDecoder.wavToPcm16Clip(wav, minDurationMs = 20)
+            if (converted == null) {
+                decodeError = "unsupported_wav_format(fmt=${wav.audioFormat},bits=${wav.bitsPerSample},ch=${wav.channels},rate=${wav.sampleRate})"
             }
-            val bytesPerSec = wav.sampleRate * wav.channels * 2
-            val durationMs = if (bytesPerSec > 0) {
-                ((wav.pcmData.size * 1000L) / bytesPerSec).toInt().coerceAtLeast(20)
-            } else {
-                100
-            }
-            PcmClip(
-                pcmBytes = wav.pcmData,
-                sampleRateHz = wav.sampleRate,
-                channelCount = wav.channels.coerceIn(1, 2),
-                durationMs = durationMs,
-            )
-        }.getOrNull() ?: return null
+            converted
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            decodeError = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+            null
+        } ?: return null to decodeError
 
         if (decodedClipCache.size >= MAX_DECODED_CLIP_CACHE_ENTRIES) {
             decodedClipCache.clear()
         }
         decodedClipCache.putIfAbsent(cacheKey, clip)
-        return clip
+        return clip to null
     }
 
     companion object {

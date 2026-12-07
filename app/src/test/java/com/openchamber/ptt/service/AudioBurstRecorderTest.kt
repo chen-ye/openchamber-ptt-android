@@ -14,6 +14,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
@@ -64,9 +65,10 @@ class AudioBurstRecorderTest {
     private class FakePcmCaptureSource(
         private val chunks: List<ByteArray>,
         private val blockUntilStoppedAfterChunks: Boolean = false,
-        private val chunkDelayMs: Long = 5L,
     ) : PcmCaptureSource {
         private var index = 0
+        private val stopLatch = CountDownLatch(1)
+        val allChunksCaptured = CompletableDeferred<Unit>()
         val stopped = AtomicBoolean(false)
         val releaseCount = AtomicInteger(0)
 
@@ -78,13 +80,11 @@ class AudioBurstRecorderTest {
                 val src = chunks[index++]
                 val count = minOf(src.size, sizeInBytes)
                 System.arraycopy(src, 0, buffer, 0, count)
-                if (chunkDelayMs > 0L) Thread.sleep(chunkDelayMs)
                 return count
             }
+            allChunksCaptured.complete(Unit)
             if (blockUntilStoppedAfterChunks) {
-                while (!stopped.get()) {
-                    Thread.sleep(10L)
-                }
+                stopLatch.await()
                 return -1
             }
             return -1
@@ -92,10 +92,12 @@ class AudioBurstRecorderTest {
 
         override fun stopIfRecording() {
             stopped.set(true)
+            stopLatch.countDown()
         }
 
         override fun release() {
             stopped.set(true)
+            stopLatch.countDown()
             releaseCount.incrementAndGet()
         }
     }
@@ -164,7 +166,8 @@ class AudioBurstRecorderTest {
         enqueueDictationWs(finalTranscript = "run the unit tests", partialText = "run the")
         val logFile = File(tempDir, "ux.jsonl")
         val logger = VoiceUxLogger(logFile = logFile)
-        val partials = mutableListOf<String>()
+        val partials = CopyOnWriteArrayList<String>()
+        val partialReceived = CompletableDeferred<Unit>()
         var currentState = PttState.RECORDING
         val source = FakePcmCaptureSource(
             chunks = listOf(byteArrayOf(1, 2, 3, 4), byteArrayOf(5, 6, 7, 8)),
@@ -183,12 +186,15 @@ class AudioBurstRecorderTest {
                 sessionKeyProvider = { "srv|ses_1|/dir" },
                 lastTtsStopElapsedMsProvider = { 0L },
                 hasRecordAudioPermission = { true },
-                pinBluetoothScoProvider = { false },
+                useBluetoothMicProvider = { false },
                 sttEngineProvider = { SttEngine.OPENCHAMBER_PARAKEET },
                 sttFallbackToParakeetProvider = { true },
                 onPlayWarningCue = {},
                 onMaxCapAutoStage = {},
-                onPartialTranscript = { partials += it },
+                onPartialTranscript = {
+                    partials += it
+                    partialReceived.complete(Unit)
+                },
                 onStatusUpdate = {},
                 clockElapsedMs = { System.currentTimeMillis() },
                 captureSourceFactory = { source },
@@ -201,18 +207,28 @@ class AudioBurstRecorderTest {
                 serverId = "srv",
                 serverUrl = server.url("/").toString().trimEnd('/'),
                 pinnedSession = PinnedSession("ses_1", "/dir", "Demo"),
-                onStoppedEarly = {},
+                onStoppedEarly = {
+                    val err = AssertionError("Unexpected early stop")
+                    source.allChunksCaptured.completeExceptionally(err)
+                    partialReceived.completeExceptionally(err)
+                    doneLatch.countDown()
+                },
                 onOutcome = { _, _, _, outcome ->
                     capturedOutcome = outcome
                     doneLatch.countDown()
                 },
                 onFailure = { _, err ->
                     capturedError = err
+                    source.allChunksCaptured.completeExceptionally(err)
+                    partialReceived.completeExceptionally(err)
                     doneLatch.countDown()
                 },
             )
 
-            Thread.sleep(60L)
+            withTimeout(5_000L) {
+                source.allChunksCaptured.await()
+                partialReceived.await()
+            }
             currentState = PttState.TRANSCRIBING_SEND
             recorder.requestStop()
 
@@ -260,7 +276,7 @@ class AudioBurstRecorderTest {
                 sessionKeyProvider = { "srv|ses_1|/dir" },
                 lastTtsStopElapsedMsProvider = { 0L },
                 hasRecordAudioPermission = { true },
-                pinBluetoothScoProvider = { false },
+                useBluetoothMicProvider = { false },
                 sttEngineProvider = { SttEngine.MLKIT_GENAI_ADVANCED },
                 sttFallbackToParakeetProvider = { true },
                 onPlayWarningCue = {},
@@ -271,7 +287,9 @@ class AudioBurstRecorderTest {
                 captureSourceFactory = { source1 },
                 mlKitTranscribe = { _, _, _ ->
                     // Simulate ML Kit failing early while user finishes burst, then stopping capture.
-                    Thread.sleep(30L)
+                    withTimeout(5_000L) {
+                        source1.allChunksCaptured.await()
+                    }
                     fallbackController.requestStop()
                     throw IllegalStateException("ML Kit offline")
                 },
@@ -303,7 +321,7 @@ class AudioBurstRecorderTest {
                 sessionKeyProvider = { "srv|ses_1|/dir" },
                 lastTtsStopElapsedMsProvider = { 0L },
                 hasRecordAudioPermission = { true },
-                pinBluetoothScoProvider = { false },
+                useBluetoothMicProvider = { false },
                 sttEngineProvider = { SttEngine.MLKIT_GENAI_BASIC },
                 sttFallbackToParakeetProvider = { true },
                 onPlayWarningCue = {},
@@ -350,7 +368,7 @@ class AudioBurstRecorderTest {
                     sessionKeyProvider = { "srv|ses_1|/dir" },
                     lastTtsStopElapsedMsProvider = { 1_000L },
                     hasRecordAudioPermission = { true },
-                    pinBluetoothScoProvider = { false },
+                    useBluetoothMicProvider = { false },
                     sttEngineProvider = { SttEngine.OPENCHAMBER_PARAKEET },
                     sttFallbackToParakeetProvider = { false },
                     onPlayWarningCue = {},
@@ -393,7 +411,7 @@ class AudioBurstRecorderTest {
                     sessionKeyProvider = { "srv|ses_1|/dir" },
                     lastTtsStopElapsedMsProvider = { 0L },
                     hasRecordAudioPermission = { true },
-                    pinBluetoothScoProvider = { false },
+                    useBluetoothMicProvider = { false },
                     sttEngineProvider = { SttEngine.MLKIT_GENAI_ADVANCED },
                     sttFallbackToParakeetProvider = { false },
                     onPlayWarningCue = { warningCueCount++ },
@@ -458,7 +476,7 @@ class AudioBurstRecorderTest {
                     sessionKeyProvider = { "srv|ses_1|/dir" },
                     lastTtsStopElapsedMsProvider = { 0L },
                     hasRecordAudioPermission = { true },
-                    pinBluetoothScoProvider = { true },
+                    useBluetoothMicProvider = { true },
                     sttEngineProvider = { SttEngine.MLKIT_GENAI_ADVANCED },
                     sttFallbackToParakeetProvider = { false },
                     onPlayWarningCue = {},
@@ -529,7 +547,7 @@ class AudioBurstRecorderTest {
                     sessionKeyProvider = { "srv|ses_1|/dir" },
                     lastTtsStopElapsedMsProvider = { 0L },
                     hasRecordAudioPermission = { true },
-                    pinBluetoothScoProvider = { true },
+                    useBluetoothMicProvider = { true },
                     sttEngineProvider = { SttEngine.OPENCHAMBER_PARAKEET },
                     sttFallbackToParakeetProvider = { false },
                     onPlayWarningCue = {},

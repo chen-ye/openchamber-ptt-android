@@ -398,11 +398,27 @@ class PttStateMachineTest {
         val sm = PttStateMachine()
         val fromDisarmed = sm.dispatch(PttEvent.PlayLastReply)
         assertEquals(PttState.SPEAKING_TTS, fromDisarmed.current)
-        assertEquals(PttState.DISARMED, sm.dispatch(PttEvent.TtsFinished).current)
+        assertTrue(fromDisarmed.isStandalonePlayback)
+        assertTrue(sm.isStandalonePlayback)
+
+        val finishedStandalone = sm.dispatch(PttEvent.TtsFinished)
+        assertEquals(PttState.DISARMED, finishedStandalone.current)
+        assertFalse(finishedStandalone.isStandalonePlayback)
+        assertFalse(sm.isStandalonePlayback)
+        assertEquals(
+            listOf(
+                PttEffect.ReleasePlaybackFocus,
+                PttEffect.ReleaseWakeAndWifiLocks,
+                PttEffect.StopStandaloneForeground,
+            ),
+            finishedStandalone.effects,
+        )
 
         sm.dispatch(PttEvent.Arm())
         val viaDoubleTap = sm.dispatch(PttEvent.DoubleTap)
         assertEquals(PttState.SPEAKING_TTS, viaDoubleTap.current)
+        assertFalse(viaDoubleTap.isStandalonePlayback)
+        assertFalse(sm.isStandalonePlayback)
         assertEquals(
             listOf(
                 PttEffect.AcquirePlaybackFocus,
@@ -411,7 +427,9 @@ class PttStateMachineTest {
             ),
             viaDoubleTap.effects,
         )
-        assertEquals(PttState.ARMED_IDLE, sm.dispatch(PttEvent.SingleTap).current)
+        val stoppedArmed = sm.dispatch(PttEvent.SingleTap)
+        assertEquals(PttState.ARMED_IDLE, stoppedArmed.current)
+        assertFalse(stoppedArmed.effects.contains(PttEffect.StopStandaloneForeground))
     }
 
     @Test
@@ -542,11 +560,16 @@ class PttStateMachineTest {
     @Test
     fun `standalone PlayLastReply error returns to DISARMED instead of stranding in ERROR`() {
         val sm = PttStateMachine()
-        assertEquals(PttState.SPEAKING_TTS, sm.dispatch(PttEvent.PlayLastReply).current)
+        val entered = sm.dispatch(PttEvent.PlayLastReply)
+        assertEquals(PttState.SPEAKING_TTS, entered.current)
+        assertTrue(entered.isStandalonePlayback)
+        assertTrue(sm.isStandalonePlayback)
 
         val err = sm.dispatch(PttEvent.Error("TTS failed"))
         assertTrue(err.changed)
         assertEquals(PttState.DISARMED, err.current)
+        assertFalse(err.isStandalonePlayback)
+        assertFalse(sm.isStandalonePlayback)
         assertEquals("TTS failed", sm.lastError.value)
         assertEquals(
             listOf(
@@ -554,17 +577,21 @@ class PttStateMachineTest {
                 PttEffect.ReleasePlaybackFocus,
                 PttEffect.ReleaseWakeAndWifiLocks,
                 PttEffect.PlayCue(CueEvent.ERROR),
+                PttEffect.StopStandaloneForeground,
             ),
             err.effects,
         )
 
-        // Armed SPEAKING_TTS error still transitions to ERROR for recovery
+        // Armed SPEAKING_TTS error still transitions to ERROR for recovery without StopStandaloneForeground
         sm.dispatch(PttEvent.Arm())
-        sm.dispatch(PttEvent.PlayLastReply)
+        val armedPlay = sm.dispatch(PttEvent.PlayLastReply)
+        assertFalse(armedPlay.isStandalonePlayback)
         val armedErr = sm.dispatch(PttEvent.Error("Unauthorized", isAuthExpired = true))
         assertEquals(PttState.ERROR, armedErr.current)
+        assertFalse(armedErr.isStandalonePlayback)
         assertTrue(armedErr.effects.contains(PttEffect.ReleasePlaybackFocus))
         assertTrue(armedErr.effects.contains(PttEffect.PlayCue(CueEvent.AUTH_EXPIRED)))
+        assertFalse(armedErr.effects.contains(PttEffect.StopStandaloneForeground))
     }
 
     @Test
@@ -718,25 +745,32 @@ class PttStateMachineTest {
             interruptedArmed.effects,
         )
 
-        // Standalone PlayLastReply from DISARMED -> returns to DISARMED and resets speechReturnToDisarmed
+        // Standalone PlayLastReply from DISARMED -> returns to DISARMED, emits StopStandaloneForeground, and resets standalonePlaybackActive
         val standaloneSm = PttStateMachine()
-        standaloneSm.dispatch(PttEvent.PlayLastReply)
-        assertEquals(PttState.SPEAKING_TTS, standaloneSm.currentState)
+        val standalonePlay = standaloneSm.dispatch(PttEvent.PlayLastReply)
+        assertEquals(PttState.SPEAKING_TTS, standalonePlay.current)
+        assertTrue(standalonePlay.isStandalonePlayback)
+        assertTrue(standaloneSm.isStandalonePlayback)
         val interruptedStandalone = standaloneSm.dispatch(PttEvent.PlaybackInterruptedByTransport)
         assertTrue(interruptedStandalone.changed)
         assertEquals(PttState.DISARMED, interruptedStandalone.current)
+        assertFalse(interruptedStandalone.isStandalonePlayback)
+        assertFalse(standaloneSm.isStandalonePlayback)
         assertEquals(
             listOf(
                 PttEffect.StopTts,
                 PttEffect.ReleasePlaybackFocus,
                 PttEffect.ReleaseWakeAndWifiLocks,
+                PttEffect.StopStandaloneForeground,
             ),
             interruptedStandalone.effects,
         )
         // Subsequent armed DoubleTap + TtsFinished should return to ARMED_IDLE, not DISARMED
         standaloneSm.dispatch(PttEvent.Arm())
         standaloneSm.dispatch(PttEvent.DoubleTap)
-        assertEquals(PttState.ARMED_IDLE, standaloneSm.dispatch(PttEvent.TtsFinished).current)
+        val armedFinished = standaloneSm.dispatch(PttEvent.TtsFinished)
+        assertEquals(PttState.ARMED_IDLE, armedFinished.current)
+        assertFalse(armedFinished.effects.contains(PttEffect.StopStandaloneForeground))
 
         // STAGED_DRAFT_SPEAKING -> STAGED_DRAFT
         val draftSm = PttStateMachine()
@@ -840,5 +874,129 @@ class PttStateMachineTest {
             ),
             appendStop.effects,
         )
+    }
+
+    @Test
+    fun `standalone playback stays true across rejected Arm and emits StopStandaloneForeground on every exit`() {
+        val exitEvents = listOf(
+            PttEvent.SingleTap,
+            PttEvent.TtsFinished,
+            PttEvent.PlaybackInterruptedByTransport,
+            PttEvent.Error("TTS error"),
+            PttEvent.Error("Unauthorized", isAuthExpired = true),
+            PttEvent.Disarm,
+        )
+
+        for (exitEvent in exitEvents) {
+            val sm = PttStateMachine()
+            assertFalse(sm.isStandalonePlayback)
+
+            val enter = sm.dispatch(PttEvent.PlayLastReply)
+            assertEquals(PttState.SPEAKING_TTS, enter.current)
+            assertTrue("Expected isStandalonePlayback on entry for $exitEvent", enter.isStandalonePlayback)
+            assertTrue(sm.isStandalonePlayback)
+
+            // Rejected Arm() and Arm(hasPersistedDraft = true) during standalone playback must NOT clear flag or hasDraft
+            val rejectedArm = sm.dispatch(PttEvent.Arm(hasPersistedDraft = true))
+            assertFalse(rejectedArm.changed)
+            assertEquals(PttState.SPEAKING_TTS, rejectedArm.current)
+            assertTrue(rejectedArm.effects.isEmpty())
+            assertTrue("Rejected Arm must preserve isStandalonePlayback", rejectedArm.isStandalonePlayback)
+            assertTrue(sm.isStandalonePlayback)
+            assertFalse("Rejected Arm must not mutate hasDraft", sm.hasDraft)
+
+            // PermissionAsked during standalone playback is ignored just like in DISARMED
+            val ignoredPerm = sm.dispatch(PttEvent.PermissionAsked("bash"))
+            assertFalse(ignoredPerm.changed)
+            assertEquals(PttState.SPEAKING_TTS, ignoredPerm.current)
+            assertTrue(ignoredPerm.effects.isEmpty())
+            assertTrue(ignoredPerm.isStandalonePlayback)
+            assertTrue(sm.isStandalonePlayback)
+
+            val exit = sm.dispatch(exitEvent)
+            assertEquals("Expected DISARMED on $exitEvent", PttState.DISARMED, exit.current)
+            assertFalse("Expected isStandalonePlayback=false after $exitEvent", exit.isStandalonePlayback)
+            assertFalse(sm.isStandalonePlayback)
+            assertTrue(
+                "Expected StopStandaloneForeground on $exitEvent from standalone playback",
+                exit.effects.contains(PttEffect.StopStandaloneForeground),
+            )
+        }
+
+        // Armed SPEAKING_TTS exits never set isStandalonePlayback or emit StopStandaloneForeground
+        for (exitEvent in exitEvents) {
+            val armedSm = PttStateMachine()
+            armedSm.dispatch(PttEvent.Arm())
+            val enter = armedSm.dispatch(PttEvent.PlayLastReply)
+            assertEquals(PttState.SPEAKING_TTS, enter.current)
+            assertFalse(enter.isStandalonePlayback)
+            assertFalse(armedSm.isStandalonePlayback)
+
+            val exit = armedSm.dispatch(exitEvent)
+            assertFalse(exit.isStandalonePlayback)
+            assertFalse(armedSm.isStandalonePlayback)
+            assertFalse(
+                "Did not expect StopStandaloneForeground on armed $exitEvent",
+                exit.effects.contains(PttEffect.StopStandaloneForeground),
+            )
+        }
+    }
+
+    @Test
+    fun `Error preserves hasDraft without emitting ClearDraft across draft-bearing states`() {
+        // 1. Error from STAGED_DRAFT preserves hasDraft
+        val stagedSm = PttStateMachine()
+        stagedSm.dispatch(PttEvent.Arm(hasPersistedDraft = true))
+        assertTrue(stagedSm.hasDraft)
+        val stagedErr = stagedSm.dispatch(PttEvent.Error("network lost"))
+        assertEquals(PttState.ERROR, stagedErr.current)
+        assertTrue(stagedSm.hasDraft)
+        assertFalse(stagedErr.effects.contains(PttEffect.ClearDraft))
+
+        // Re-arming with persisted draft restores STAGED_DRAFT cleanly
+        val reArmedDraft = stagedSm.dispatch(PttEvent.Arm(hasPersistedDraft = true))
+        assertEquals(PttState.STAGED_DRAFT, reArmedDraft.current)
+        assertTrue(stagedSm.hasDraft)
+
+        // 2. Error while RECORDING an append burst preserves hasDraft
+        stagedSm.dispatch(PttEvent.SingleTap)
+        assertEquals(PttState.RECORDING, stagedSm.currentState)
+        val recErr = stagedSm.dispatch(PttEvent.Error("AudioRecord failed"))
+        assertEquals(PttState.ERROR, recErr.current)
+        assertTrue(stagedSm.hasDraft)
+        assertFalse(recErr.effects.contains(PttEffect.ClearDraft))
+
+        // 3. Error during STAGED_DRAFT_SPEAKING preserves hasDraft
+        val previewSm = PttStateMachine()
+        previewSm.dispatch(PttEvent.Arm())
+        previewSm.dispatch(PttEvent.SingleTap)
+        previewSm.dispatch(PttEvent.DoubleTap)
+        previewSm.dispatch(PttEvent.TranscriptReady("organize this"))
+        previewSm.dispatch(PttEvent.DraftPreviewReady)
+        assertEquals(PttState.STAGED_DRAFT_SPEAKING, previewSm.currentState)
+        assertTrue(previewSm.hasDraft)
+        val previewErr = previewSm.dispatch(PttEvent.Error("TTS synthesis failed"))
+        assertEquals(PttState.ERROR, previewErr.current)
+        assertTrue(previewSm.hasDraft)
+        assertFalse(previewErr.effects.contains(PttEffect.ClearDraft))
+
+        // 4. Error during armed SPEAKING_TTS with persisted draft preserves hasDraft
+        val speakingSm = PttStateMachine()
+        speakingSm.dispatch(PttEvent.Arm(hasPersistedDraft = true))
+        speakingSm.dispatch(PttEvent.PlayLastReply)
+        assertEquals(PttState.SPEAKING_TTS, speakingSm.currentState)
+        assertTrue(speakingSm.hasDraft)
+        val speakingErr = speakingSm.dispatch(PttEvent.Error("TTS interrupted"))
+        assertEquals(PttState.ERROR, speakingErr.current)
+        assertTrue(speakingSm.hasDraft)
+        assertFalse(speakingErr.effects.contains(PttEffect.ClearDraft))
+
+        // 5. Rejected Arm(hasPersistedDraft = true) while already ARMED_IDLE does not corrupt hasDraft
+        val armedSm = PttStateMachine()
+        armedSm.dispatch(PttEvent.Arm(hasPersistedDraft = false))
+        assertFalse(armedSm.hasDraft)
+        val rejected = armedSm.dispatch(PttEvent.Arm(hasPersistedDraft = true))
+        assertFalse(rejected.changed)
+        assertFalse(armedSm.hasDraft)
     }
 }

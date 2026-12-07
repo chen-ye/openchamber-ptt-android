@@ -37,9 +37,9 @@ class RecordingNotificationActionReceiver : BroadcastReceiver() {
         private const val REASON_NOT_RECORDING_OR_INACTIVE = "not_recording_or_service_inactive"
 
         @Volatile
-        var onStopRecordingRequested: (() -> Boolean)? = null
+        internal var onStopRecordingRequested: (() -> Boolean)? = null
 
         @Volatile
-        var onDiagnosticEvent: ((event: String, outcome: String, details: Map<String, String>) -> Unit)? = null
+        internal var onDiagnosticEvent: ((event: String, outcome: String, details: Map<String, String>) -> Unit)? = null
     }
 }

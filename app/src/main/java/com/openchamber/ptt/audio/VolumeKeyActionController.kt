@@ -41,7 +41,28 @@ enum class VolumeKeyAction {
     DISCARD_DRAFT,
 }
 
-class RecordingVolumeKeyController internal constructor(
+/**
+ * Intercepts hardware volume keys strictly while the screen is off during an active
+ * [VolumeKeyEpisode.RECORDING] or [VolumeKeyEpisode.DRAFT] episode and maps Volume Up / Down to
+ * [VolumeKeyAction] commands.
+ *
+ * On Android 12–15, the system delivers screen-off volume key events to a [MediaSessionCompat]
+ * only while the session holds `PlaybackStateCompat.STATE_PLAYING` and has a remote
+ * [VolumeProviderCompat] (`VOLUME_CONTROL_RELATIVE`) attached via `setPlaybackToRemote(...)`.
+ * Callers must therefore publish `STATE_PLAYING` on the `MediaSessionCompat` *before* calling
+ * [sync].
+ *
+ * Screen-off-only & restore contract:
+ * - Never attaches when `isScreenOff == false`, when [VolumeKeyEpisode.NONE] is active, or when
+ *   the active episode's mode is disabled.
+ * - Immediately restores `setPlaybackToLocal(AudioManager.STREAM_MUSIC)` before invoking
+ *   [onVolumeAction] on the first mapped press, and restores whenever the screen wakes, the
+ *   episode exits, the feature is toggled off, or [release] is called.
+ * - Ignores `direction == 0` (`ACTION_UP`) and unmapped directions (such as Volume Down under
+ *   [VolumeKeyDraftMode.SEND_ONLY]) without detaching, debounces repeats within an episode, and
+ *   discards stale `attachEpoch` callbacks.
+ */
+class VolumeKeyActionController internal constructor(
     private val adapter: MediaSessionVolumeAdapter,
     private val onVolumeAction: (action: VolumeKeyAction, direction: Int) -> Unit,
 ) {
@@ -51,15 +72,6 @@ class RecordingVolumeKeyController internal constructor(
     ) : this(
         adapter = AndroidMediaSessionVolumeAdapter(mediaSession),
         onVolumeAction = onVolumeAction,
-    )
-
-    internal constructor(
-        adapter: MediaSessionVolumeAdapter,
-        onVolumeKeyStop: (direction: Int) -> Unit,
-        legacyCallbackMarker: Unit = Unit,
-    ) : this(
-        adapter = adapter,
-        onVolumeAction = { _, direction -> onVolumeKeyStop(direction) },
     )
 
     private val stateLock = Any()
@@ -82,19 +94,6 @@ class RecordingVolumeKeyController internal constructor(
 
     val activeEpisode: VolumeKeyEpisode
         get() = synchronized(stateLock) { currentEpisode }
-
-    fun sync(
-        isRecording: Boolean,
-        featureEnabled: Boolean,
-        isScreenOff: Boolean = true,
-    ) {
-        sync(
-            episode = if (isRecording) VolumeKeyEpisode.RECORDING else VolumeKeyEpisode.NONE,
-            isScreenOff = isScreenOff,
-            recordingMode = if (featureEnabled) VolumeKeyRecordingMode.ANY_SEND else VolumeKeyRecordingMode.OFF,
-            draftMode = VolumeKeyDraftMode.OFF,
-        )
-    }
 
     fun sync(
         episode: VolumeKeyEpisode,
@@ -202,7 +201,7 @@ class RecordingVolumeKeyController internal constructor(
         val ignoreReason: String?
         val restoreOpSeq: Long?
         var resolvedAction: VolumeKeyAction? = null
-        var episodeSnapshot = VolumeKeyEpisode.NONE
+        val episodeSnapshot: VolumeKeyEpisode
         synchronized(stateLock) {
             episodeSnapshot = currentEpisode
             when {
@@ -253,8 +252,9 @@ class RecordingVolumeKeyController internal constructor(
             return
         }
 
-        applyAdapterAction(opSeq = restoreOpSeq!!, shouldAttach = false, attachEpoch = attachEpoch)
-        val action = resolvedAction!!
+        val opSeq = restoreOpSeq ?: return
+        val action = resolvedAction ?: return
+        applyAdapterAction(opSeq = opSeq, shouldAttach = false, attachEpoch = attachEpoch)
         onDiagnosticEvent?.invoke(
             "onAdjustVolume",
             "ACCEPTED",

@@ -1,6 +1,6 @@
 package com.openchamber.ptt.diagnostics
 
-enum class AudioDebugCategory(val label: String) {
+internal enum class AudioDebugCategory(val label: String) {
     PTT_STATE("State"),
     MEDIA_BUTTON("MediaBtn"),
     VOLUME_KEY("VolumeKey"),
@@ -14,7 +14,7 @@ enum class AudioDebugCategory(val label: String) {
     FOREGROUND_KEY("FgKey"),
 }
 
-enum class AudioDebugOutcome(val label: String) {
+internal enum class AudioDebugOutcome(val label: String) {
     ACCEPTED("Accepted"),
     IGNORED("Ignored"),
     DROPPED("Dropped"),
@@ -22,7 +22,7 @@ enum class AudioDebugOutcome(val label: String) {
     ERROR("Error"),
 }
 
-data class AudioDebugEntry(
+internal data class AudioDebugEntry(
     val seq: Long,
     val wallClockMs: Long,
     val elapsedMs: Long,
@@ -33,7 +33,7 @@ data class AudioDebugEntry(
     val details: Map<String, String> = emptyMap(),
 )
 
-data class AudioLiveStatusSnapshot(
+internal data class AudioLiveStatusSnapshot(
     val pttState: String = "DISARMED",
     val captureTransport: String = "SYSTEM_DEFAULT",
     val audioMode: String = "MODE_NORMAL",

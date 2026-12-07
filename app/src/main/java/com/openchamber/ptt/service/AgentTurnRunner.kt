@@ -6,17 +6,15 @@ import com.openchamber.ptt.logging.VoiceUxLogger
 import com.openchamber.ptt.storage.PinnedSession
 import com.openchamber.ptt.storage.StagedDraft
 import com.openchamber.ptt.storage.TokenStore
-import com.openchamber.ptt.tts.TtsInputMode
 import com.openchamber.ptt.tts.TtsPlaybackResult
-import com.openchamber.ptt.tts.VoiceRole
 import com.openchamber.ptt.voice.AssistantResponseItem
 import com.openchamber.ptt.voice.DirectVoiceAnswer
 import com.openchamber.ptt.voice.EventStreamClient
 import com.openchamber.ptt.voice.ParsedSessionRecord
 import com.openchamber.ptt.voice.PromptOrganizer
+import com.openchamber.ptt.voice.PromptTurnSettlement
 import com.openchamber.ptt.voice.SessionClient
 import com.openchamber.ptt.voice.TurnEvent
-import com.openchamber.ptt.voice.TurnTriggerKind
 import com.openchamber.ptt.voice.VoiceControlDecision
 import com.openchamber.ptt.voice.VoiceControlPlane
 import com.openchamber.ptt.voice.VoiceReplyContext
@@ -29,27 +27,12 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ChannelResult
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
-
-internal data class TtsSpeakRequest(
-    val serverUrl: String,
-    val text: String,
-    val role: VoiceRole = VoiceRole.AGENT,
-    val sessionLabel: String? = null,
-    val inputModeOverride: TtsInputMode? = null,
-    val kind: String = AgentTurnRunner.TTS_KIND_REPLY,
-    val notifySpokenSummary: Boolean = true,
-    val isManualRead: Boolean = false,
-    val messageId: String? = null,
-    val onAudibleStart: ((messageId: String?, estimatedDurationMs: Long?) -> Unit)? = null,
-)
 
 internal class AgentTurnRunner(
     private val scope: CoroutineScope,
@@ -117,12 +100,41 @@ internal class AgentTurnRunner(
     private val eventStreamReadyTimeoutMs: Long = EVENT_STREAM_READY_TIMEOUT_MS,
     private val onPlayCue: (CueEvent) -> Unit = {},
     private val stillWorkingCueDelayMs: Long = DEFAULT_STILL_WORKING_DELAY_MS,
+    private val speakPreview: (suspend (VoicePreviewRequest) -> Unit)? = null,
+    private val isPlaybackFocusGranted: () -> Boolean = { true },
 ) {
     private val turnLock = Any()
     private var activeTurnJob: Job? = null
     private var organizeJob: Job? = null
     private var activeOrganizeToken: Any? = null
-    private val speechCoordinator = SpeechCoordinator()
+    private val speechCoordinator = SpeechCoordinator(
+        scope = scope,
+        tokenStore = tokenStore,
+        sessionClient = sessionClient,
+        voiceUxLogger = voiceUxLogger,
+        speakTts = speakTts,
+        speakPreview = speakPreview,
+        stopTts = stopTts,
+        withStandalonePlaybackFocus = withStandalonePlaybackFocus,
+        currentState = currentState,
+        currentLastReply = currentLastReply,
+        updateLastReply = updateLastReply,
+        updateLastSpokenSummary = updateLastSpokenSummary,
+        updateStatusText = updateStatusText,
+        syncActiveBubble = syncActiveBubble,
+        onTtsFinished = onTtsFinished,
+        onError = onError,
+        onSyncForManualReadAloud = onSyncForManualReadAloud,
+        standaloneFallbackMode = (onSyncForManualReadAloud == null && syncForPromptTurnCompletion == null),
+        hasCachedResponses = hasCachedResponses,
+        nextAutoSpeakItem = nextAutoSpeakItem,
+        nextUnreadItem = nextUnreadItem,
+        itemsForManualReadAloud = itemsForManualReadAloud,
+        markItemHeard = markItemHeard,
+        setSpeakingMessage = setSpeakingMessage,
+        onSpeechAudibleStart = onSpeechAudibleStart,
+        ioDispatcher = ioDispatcher,
+    )
 
     val isPlaybackActive: Boolean
         get() = speechCoordinator.isPlaybackActive
@@ -226,7 +238,7 @@ internal class AgentTurnRunner(
                             updateStatusText(decision.confirmationSpeech)
                             syncActiveBubble(decision.confirmationSpeech)
                             onAgentCompleted(true)
-                            if (currentState() == PttState.SPEAKING_TTS) {
+                            if (currentState() == PttState.SPEAKING_TTS && isPlaybackFocusGranted()) {
                                 speechCoordinator.enqueueOperatorSpeechAndAwait(
                                     serverId = serverId,
                                     serverUrl = serverUrl,
@@ -255,7 +267,7 @@ internal class AgentTurnRunner(
                             updateStatusText(decision.spokenAnswer)
                             syncActiveBubble(decision.spokenAnswer)
                             onAgentCompleted(true)
-                            if (currentState() == PttState.SPEAKING_TTS) {
+                            if (currentState() == PttState.SPEAKING_TTS && isPlaybackFocusGranted()) {
                                 speechCoordinator.enqueueOperatorSpeechAndAwait(
                                     serverId = serverId,
                                     serverUrl = serverUrl,
@@ -304,6 +316,7 @@ internal class AgentTurnRunner(
         text: String,
         speechKind: String = TTS_KIND_CONTROL,
     ) {
+        if (!isPlaybackFocusGranted()) return
         speechCoordinator.enqueueOperatorSpeech(
             serverId = serverId,
             serverUrl = serverUrl,
@@ -403,219 +416,273 @@ internal class AgentTurnRunner(
                         }
                     }
 
-                    for (turnEvent in turnEvents) {
-                        when (turnEvent) {
-                            is TurnEvent.PermissionAsked -> {
-                                stillWorkingJob?.cancel()
-                                stillWorkingJob = null
-                                permissionDelayJob?.cancel()
-                                permissionDelayJob = launch(ioDispatcher) {
-                                    delay(permissionAlertDelayMs)
-                                    onPermissionAsked(turnEvent.tool)
-                                    onPostPermissionAlertNotification(turnEvent.tool)
-                                    speechCoordinator.enqueuePermissionAlert(
-                                        serverId = serverId,
-                                        serverUrl = serverUrl,
-                                        toolName = turnEvent.tool,
-                                    )
-                                }
+                    suspend fun settleReadyToSpeak(): Boolean {
+                        stillWorkingJob?.cancel()
+                        stillWorkingJob = null
+                        permissionDelayJob?.cancel()
+                        permissionDelayJob = null
+                        speechCoordinator.cancelPermissionAlert()
+                        onCancelPermissionAlertNotification()
+                        voiceUxLogger.log(
+                            category = VoiceUxLogger.CAT_TURN,
+                            event = "completed",
+                            sessionKey = sessionKey,
+                            metrics = mapOf(
+                                "turnMs" to (clockElapsedMs() - turnStartedMs),
+                                "hasReply" to true,
+                                "fromDraft" to fromStagedDraft,
+                            ),
+                        )
+                        onAgentCompleted(true)
+                        setActivePromptTurn(false)
+                        if (currentState() == PttState.SPEAKING_TTS && isPlaybackFocusGranted()) {
+                            speechCoordinator.enqueueDrainAutoRepliesAndAwait(
+                                serverId = serverId,
+                                serverUrl = serverUrl,
+                                pinnedSession = pinnedSession,
+                            )
+                        }
+                        return true
+                    }
+
+                    fun settleNoSpeech(settlement: PromptTurnSettlement): Boolean {
+                        stillWorkingJob?.cancel()
+                        stillWorkingJob = null
+                        permissionDelayJob?.cancel()
+                        permissionDelayJob = null
+                        speechCoordinator.cancelPermissionAlert()
+                        onCancelPermissionAlertNotification()
+                        voiceUxLogger.log(
+                            category = VoiceUxLogger.CAT_TURN,
+                            event = "completed",
+                            sessionKey = sessionKey,
+                            metrics = mapOf(
+                                "turnMs" to (clockElapsedMs() - turnStartedMs),
+                                "hasReply" to false,
+                                "fromDraft" to fromStagedDraft,
+                                "settlement" to settlement.toString(),
+                            ),
+                        )
+                        onAgentCompleted(false)
+                        setActivePromptTurn(false)
+                        return true
+                    }
+
+                    var pendingEvent: TurnEvent? = null
+
+                    suspend fun handleTurnEvent(turnEvent: TurnEvent): Boolean = when (turnEvent) {
+                        is TurnEvent.PermissionAsked -> {
+                            stillWorkingJob?.cancel()
+                            stillWorkingJob = null
+                            permissionDelayJob?.cancel()
+                            permissionDelayJob = this@coroutineScope.launch(ioDispatcher) {
+                                delay(permissionAlertDelayMs)
+                                onPermissionAsked(turnEvent.tool)
+                                onPostPermissionAlertNotification(turnEvent.tool)
+                                speechCoordinator.enqueuePermissionAlert(
+                                    serverId = serverId,
+                                    serverUrl = serverUrl,
+                                    toolName = turnEvent.tool,
+                                )
                             }
+                            false
+                        }
 
-                            TurnEvent.PermissionResolved -> {
-                                permissionDelayJob?.cancel()
-                                permissionDelayJob = null
-                                speechCoordinator.cancelPermissionAlert()
-                                onCancelPermissionAlertNotification()
-                                if (currentState() == PttState.PERMISSION_BLOCKED) {
-                                    onPermissionResolved()
-                                }
+                        TurnEvent.PermissionResolved -> {
+                            permissionDelayJob?.cancel()
+                            permissionDelayJob = null
+                            speechCoordinator.cancelPermissionAlert()
+                            onCancelPermissionAlertNotification()
+                            if (currentState() == PttState.PERMISSION_BLOCKED) {
+                                onPermissionResolved()
                             }
+                            false
+                        }
 
-                            is TurnEvent.SyntheticArrived -> Unit
+                        is TurnEvent.SyntheticArrived -> false
 
-                            TurnEvent.Completed -> {
-                                if (syncForPromptTurnCompletion != null) {
-                                    var settlement = syncForPromptTurnCompletion.invoke(
+                        TurnEvent.Completed -> {
+                            if (syncForPromptTurnCompletion != null) {
+                                var settlement = syncForPromptTurnCompletion.invoke(
+                                    sentUserMessageId,
+                                    preSendLatestRecordId,
+                                )
+                                if (settlement == PromptTurnSettlement.FlushLagRetryNeeded) {
+                                    delay(FLUSH_LAG_RETRY_1_MS)
+                                    settlement = syncForPromptTurnCompletion.invoke(
                                         sentUserMessageId,
                                         preSendLatestRecordId,
                                     )
                                     if (settlement == PromptTurnSettlement.FlushLagRetryNeeded) {
-                                        delay(FLUSH_LAG_RETRY_1_MS)
+                                        delay(FLUSH_LAG_RETRY_2_MS)
                                         settlement = syncForPromptTurnCompletion.invoke(
                                             sentUserMessageId,
                                             preSendLatestRecordId,
                                         )
-                                        if (settlement == PromptTurnSettlement.FlushLagRetryNeeded) {
-                                            delay(FLUSH_LAG_RETRY_2_MS)
-                                            settlement = syncForPromptTurnCompletion.invoke(
+                                    }
+                                }
+
+                                when (settlement) {
+                                    PromptTurnSettlement.TurnStillRunning -> {
+                                        val nextEventResult: ChannelResult<TurnEvent>? =
+                                            withTimeoutOrNull(FLUSH_LAG_RETRY_1_MS) {
+                                                var matched: ChannelResult<TurnEvent>? = null
+                                                while (matched == null) {
+                                                    val res = turnEvents.receiveCatching()
+                                                    if (res.isClosed || res.getOrNull() !is TurnEvent.SyntheticArrived) {
+                                                        matched = res
+                                                    }
+                                                }
+                                                matched
+                                            }
+                                        if (nextEventResult == null) {
+                                            val rechecked = syncForPromptTurnCompletion.invoke(
                                                 sentUserMessageId,
                                                 preSendLatestRecordId,
                                             )
-                                        }
-                                    }
-
-                                    when (settlement) {
-                                        PromptTurnSettlement.TurnStillRunning -> continue
-
-                                        PromptTurnSettlement.ReadyToSpeak -> {
-                                            stillWorkingJob?.cancel()
-                                            stillWorkingJob = null
-                                            permissionDelayJob?.cancel()
-                                            permissionDelayJob = null
-                                            speechCoordinator.cancelPermissionAlert()
-                                            onCancelPermissionAlertNotification()
-                                            voiceUxLogger.log(
-                                                category = VoiceUxLogger.CAT_TURN,
-                                                event = "completed",
-                                                sessionKey = sessionKey,
-                                                metrics = mapOf(
-                                                    "turnMs" to (clockElapsedMs() - turnStartedMs),
-                                                    "hasReply" to true,
-                                                    "fromDraft" to fromStagedDraft,
-                                                ),
-                                            )
-                                            onAgentCompleted(true)
-                                            setActivePromptTurn(false)
-                                            if (currentState() == PttState.SPEAKING_TTS) {
-                                                speechCoordinator.enqueueDrainAutoRepliesAndAwait(
-                                                    serverId = serverId,
-                                                    serverUrl = serverUrl,
-                                                    pinnedSession = pinnedSession,
-                                                )
+                                            when (rechecked) {
+                                                PromptTurnSettlement.ReadyToSpeak -> settleReadyToSpeak()
+                                                PromptTurnSettlement.SettledNoSpeech -> settleNoSpeech(rechecked)
+                                                PromptTurnSettlement.TurnStillRunning,
+                                                PromptTurnSettlement.FlushLagRetryNeeded,
+                                                -> false
                                             }
-                                            break
-                                        }
-
-                                        PromptTurnSettlement.SettledNoSpeech,
-                                        PromptTurnSettlement.FlushLagRetryNeeded,
-                                        -> {
-                                            stillWorkingJob?.cancel()
-                                            stillWorkingJob = null
-                                            permissionDelayJob?.cancel()
-                                            permissionDelayJob = null
-                                            speechCoordinator.cancelPermissionAlert()
-                                            onCancelPermissionAlertNotification()
-                                            voiceUxLogger.log(
-                                                category = VoiceUxLogger.CAT_TURN,
-                                                event = "completed",
-                                                sessionKey = sessionKey,
-                                                metrics = mapOf(
-                                                    "turnMs" to (clockElapsedMs() - turnStartedMs),
-                                                    "hasReply" to false,
-                                                    "fromDraft" to fromStagedDraft,
-                                                    "settlement" to settlement.toString(),
-                                                ),
-                                            )
-                                            onAgentCompleted(false)
-                                            setActivePromptTurn(false)
-                                            break
+                                        } else if (nextEventResult.isClosed) {
+                                            true
+                                        } else {
+                                            val nextEvent = nextEventResult.getOrNull()
+                                            if (nextEvent != null) {
+                                                pendingEvent = nextEvent
+                                                false
+                                            } else {
+                                                true
+                                            }
                                         }
                                     }
-                                } else {
-                                    stillWorkingJob?.cancel()
-                                    stillWorkingJob = null
-                                    permissionDelayJob?.cancel()
-                                    permissionDelayJob = null
-                                    speechCoordinator.cancelPermissionAlert()
-                                    onCancelPermissionAlertNotification()
 
-                                    val afterWindow = sessionClient.fetchTurnsWindow(
-                                        serverUrl = serverUrl,
-                                        sessionId = pinnedSession.sessionId,
-                                        directory = pinnedSession.directory,
-                                        stopAtMessageIds = baselineAssistantId?.let(::setOf).orEmpty(),
-                                        maxPages = SessionClient.DEFAULT_MAX_PAGES,
-                                        pageLimit = SessionClient.DEFAULT_PAGE_LIMIT,
-                                    )
-                                    val afterIdx = baselineAssistantId?.let { id ->
-                                        afterWindow.records.indexOfFirst { it.id == id }
-                                    } ?: -1
-                                    val newerIds = if (afterIdx >= 0) {
-                                        afterWindow.records.subList(afterIdx + 1, afterWindow.records.size)
-                                            .asSequence()
-                                            .map { it.id }
-                                            .toHashSet()
-                                    } else {
-                                        null
-                                    }
-                                    val itemsToSpeak = afterWindow.turns
-                                        .asSequence()
-                                        .flatMap { it.responses.asSequence() }
-                                        .filter { it.isCompleted && it.assistantText.isNotBlank() }
-                                        .filter { newerIds == null || it.messageId in newerIds }
-                                        .toList()
+                                    PromptTurnSettlement.ReadyToSpeak -> settleReadyToSpeak()
 
-                                    voiceUxLogger.log(
-                                        category = VoiceUxLogger.CAT_TURN,
-                                        event = "completed",
-                                        sessionKey = sessionKey,
-                                        metrics = mapOf(
-                                            "turnMs" to (clockElapsedMs() - turnStartedMs),
-                                            "hasReply" to itemsToSpeak.isNotEmpty(),
-                                            "fromDraft" to fromStagedDraft,
-                                        ),
-                                    )
-
-                                    if (itemsToSpeak.isNotEmpty()) {
-                                        updateLastSpokenSummary(null)
-                                        updateLastReply(itemsToSpeak.last().assistantText)
-                                        syncActiveBubble(null)
-                                        onAgentCompleted(true)
-                                        setActivePromptTurn(false)
-                                        if (currentState() == PttState.SPEAKING_TTS) {
-                                            speechCoordinator.enqueueExplicitItemsAndAwait(
-                                                serverId = serverId,
-                                                serverUrl = serverUrl,
-                                                pinnedSession = pinnedSession,
-                                                items = itemsToSpeak,
-                                            )
-                                        }
-                                    } else {
-                                        onAgentCompleted(false)
-                                        setActivePromptTurn(false)
-                                    }
-                                    break
+                                    PromptTurnSettlement.SettledNoSpeech,
+                                    PromptTurnSettlement.FlushLagRetryNeeded,
+                                    -> settleNoSpeech(settlement)
                                 }
-                            }
-
-                            is TurnEvent.Failed -> {
+                            } else {
                                 stillWorkingJob?.cancel()
                                 stillWorkingJob = null
                                 permissionDelayJob?.cancel()
                                 permissionDelayJob = null
                                 speechCoordinator.cancelPermissionAlert()
                                 onCancelPermissionAlertNotification()
-                                voiceUxLogger.log(
-                                    category = VoiceUxLogger.CAT_TURN,
-                                    event = "failed",
-                                    sessionKey = sessionKey,
-                                    metrics = mapOf("turnMs" to (clockElapsedMs() - turnStartedMs)),
+
+                                val afterWindow = sessionClient.fetchTurnsWindow(
+                                    serverUrl = serverUrl,
+                                    sessionId = pinnedSession.sessionId,
+                                    directory = pinnedSession.directory,
+                                    stopAtMessageIds = baselineAssistantId?.let(::setOf).orEmpty(),
+                                    maxPages = SessionClient.DEFAULT_MAX_PAGES,
+                                    pageLimit = SessionClient.DEFAULT_PAGE_LIMIT,
                                 )
-                                onError(turnEvent.message.ifBlank { "Agent execution failed" }, false)
-                                break
-                            }
+                                val afterIdx = baselineAssistantId?.let { id ->
+                                    afterWindow.records.indexOfFirst { it.id == id }
+                                } ?: -1
+                                val newerIds = if (afterIdx >= 0) {
+                                    afterWindow.records.subList(afterIdx + 1, afterWindow.records.size)
+                                        .asSequence()
+                                        .map { it.id }
+                                        .toHashSet()
+                                } else {
+                                    null
+                                }
+                                val itemsToSpeak = afterWindow.turns
+                                    .asSequence()
+                                    .flatMap { it.responses.asSequence() }
+                                    .filter { it.isCompleted && it.assistantText.isNotBlank() }
+                                    .filter { newerIds == null || it.messageId in newerIds }
+                                    .toList()
 
-                            is TurnEvent.Interrupted -> {
-                                stillWorkingJob?.cancel()
-                                stillWorkingJob = null
-                                permissionDelayJob?.cancel()
-                                permissionDelayJob = null
-                                speechCoordinator.cancelPermissionAlert()
-                                onCancelPermissionAlertNotification()
-                                updateStatusText("Turn interrupted (${turnEvent.reason})")
                                 voiceUxLogger.log(
                                     category = VoiceUxLogger.CAT_TURN,
-                                    event = "interrupted",
+                                    event = "completed",
                                     sessionKey = sessionKey,
                                     metrics = mapOf(
-                                        "reason" to turnEvent.reason,
                                         "turnMs" to (clockElapsedMs() - turnStartedMs),
+                                        "hasReply" to itemsToSpeak.isNotEmpty(),
+                                        "fromDraft" to fromStagedDraft,
                                     ),
                                 )
-                                onAgentInterrupted()
-                                break
+
+                                if (itemsToSpeak.isNotEmpty()) {
+                                    updateLastSpokenSummary(null)
+                                    updateLastReply(itemsToSpeak.last().assistantText)
+                                    syncActiveBubble(null)
+                                    onAgentCompleted(true)
+                                    setActivePromptTurn(false)
+                                    if (currentState() == PttState.SPEAKING_TTS && isPlaybackFocusGranted()) {
+                                        speechCoordinator.enqueueExplicitItemsAndAwait(
+                                            serverId = serverId,
+                                            serverUrl = serverUrl,
+                                            pinnedSession = pinnedSession,
+                                            items = itemsToSpeak,
+                                        )
+                                    }
+                                } else {
+                                    onAgentCompleted(false)
+                                    setActivePromptTurn(false)
+                                }
+                                true
                             }
                         }
+
+                        is TurnEvent.Failed -> {
+                            stillWorkingJob?.cancel()
+                            stillWorkingJob = null
+                            permissionDelayJob?.cancel()
+                            permissionDelayJob = null
+                            speechCoordinator.cancelPermissionAlert()
+                            onCancelPermissionAlertNotification()
+                            voiceUxLogger.log(
+                                category = VoiceUxLogger.CAT_TURN,
+                                event = "failed",
+                                sessionKey = sessionKey,
+                                metrics = mapOf("turnMs" to (clockElapsedMs() - turnStartedMs)),
+                            )
+                            onError(turnEvent.message.ifBlank { "Agent execution failed" }, false)
+                            true
+                        }
+
+                        is TurnEvent.Interrupted -> {
+                            stillWorkingJob?.cancel()
+                            stillWorkingJob = null
+                            permissionDelayJob?.cancel()
+                            permissionDelayJob = null
+                            speechCoordinator.cancelPermissionAlert()
+                            onCancelPermissionAlertNotification()
+                            updateStatusText("Turn interrupted (${turnEvent.reason})")
+                            voiceUxLogger.log(
+                                category = VoiceUxLogger.CAT_TURN,
+                                event = "interrupted",
+                                sessionKey = sessionKey,
+                                metrics = mapOf(
+                                    "reason" to turnEvent.reason,
+                                    "turnMs" to (clockElapsedMs() - turnStartedMs),
+                                ),
+                            )
+                            onAgentInterrupted()
+                            true
+                        }
+                    }
+
+                    while (true) {
+                        val buffered = pendingEvent
+                        val turnEvent = if (buffered != null) {
+                            pendingEvent = null
+                            buffered
+                        } else {
+                            val received = turnEvents.receiveCatching()
+                            if (received.isClosed) break
+                            received.getOrNull() ?: break
+                        }
+                        if (handleTurnEvent(turnEvent)) break
                     }
                 } finally {
                     setActivePromptTurn(false)
@@ -645,6 +712,7 @@ internal class AgentTurnRunner(
     }
 
     fun speakPendingReplies() {
+        if (!isPlaybackFocusGranted()) return
         val activeServer = tokenStore.getActiveServer()
         val pinnedSession = activeServer?.lastPinnedSession
         if (activeServer == null || pinnedSession == null) {
@@ -659,6 +727,7 @@ internal class AgentTurnRunner(
     }
 
     fun readLastReply() {
+        if (!isPlaybackFocusGranted()) return
         val activeServer = tokenStore.getActiveServer()
         val pinnedSession = activeServer?.lastPinnedSession
         if (activeServer == null || pinnedSession == null) {
@@ -674,6 +743,7 @@ internal class AgentTurnRunner(
     }
 
     fun launchDraftPreviewSpeech(serverUrl: String, draft: StagedDraft) {
+        if (!isPlaybackFocusGranted()) return
         val activeServerId = tokenStore.getActiveServer()?.id
             ?: draft.sessionKey.substringBefore('|').takeIf { it.isNotBlank() }
         speechCoordinator.preemptWithDraftPreview(
@@ -683,1022 +753,20 @@ internal class AgentTurnRunner(
         )
     }
 
-    private enum class ActiveSpeechKind {
-        DRAIN_AUTO_REPLIES,
-        OPERATOR_SPEECH,
-        PERMISSION_ALERT,
-        MANUAL_READ,
-        DRAFT_PREVIEW,
-        EXPLICIT_ITEMS,
+    fun speakVoicePreview(
+        request: VoicePreviewRequest,
+        serverId: String? = tokenStore.getActiveServer()?.id,
+        onPreviewFailed: ((Throwable) -> Unit)? = null,
+    ) {
+        speechCoordinator.preemptWithVoicePreview(
+            serverId = serverId,
+            request = request,
+            onPreviewFailed = onPreviewFailed,
+        )
     }
 
-    private enum class IntentOutcome {
-        COMPLETED,
-        ABORTED,
-        ERROR,
-    }
-
-    private sealed interface SpeechIntent {
-        val epoch: Long
-        val kind: ActiveSpeechKind
-        val isTtsStateIntent: Boolean
-            get() = kind != ActiveSpeechKind.PERMISSION_ALERT
-
-        data class DrainAutoReplies(
-            override val epoch: Long,
-            val serverId: String,
-            val serverUrl: String,
-            val pinnedSession: PinnedSession,
-            val waiters: MutableList<CompletableDeferred<Unit>> = mutableListOf(),
-        ) : SpeechIntent {
-            override val kind: ActiveSpeechKind = ActiveSpeechKind.DRAIN_AUTO_REPLIES
-        }
-
-        data class OperatorSpeech(
-            override val epoch: Long,
-            val serverId: String,
-            val serverUrl: String,
-            val pinnedSession: PinnedSession,
-            val text: String,
-            val speechKind: String,
-            val waiters: MutableList<CompletableDeferred<Unit>> = mutableListOf(),
-        ) : SpeechIntent {
-            override val kind: ActiveSpeechKind = ActiveSpeechKind.OPERATOR_SPEECH
-        }
-
-        data class PermissionAlert(
-            override val epoch: Long,
-            val permissionEpoch: Long,
-            val serverId: String,
-            val serverUrl: String,
-            val toolName: String,
-        ) : SpeechIntent {
-            override val kind: ActiveSpeechKind = ActiveSpeechKind.PERMISSION_ALERT
-        }
-
-        data class ManualRead(
-            override val epoch: Long,
-            val serverId: String,
-            val serverUrl: String,
-            val pinnedSession: PinnedSession,
-            val drainTrailingAutoItems: Boolean,
-        ) : SpeechIntent {
-            override val kind: ActiveSpeechKind = ActiveSpeechKind.MANUAL_READ
-        }
-
-        data class DraftPreview(
-            override val epoch: Long,
-            val serverId: String?,
-            val serverUrl: String,
-            val draft: StagedDraft,
-        ) : SpeechIntent {
-            override val kind: ActiveSpeechKind = ActiveSpeechKind.DRAFT_PREVIEW
-        }
-
-        data class ExplicitItems(
-            override val epoch: Long,
-            val serverId: String,
-            val serverUrl: String,
-            val pinnedSession: PinnedSession,
-            val items: List<AssistantResponseItem>,
-            val waiters: MutableList<CompletableDeferred<Unit>> = mutableListOf(),
-        ) : SpeechIntent {
-            override val kind: ActiveSpeechKind = ActiveSpeechKind.EXPLICIT_ITEMS
-        }
-    }
-
-    private inner class SpeechCoordinator {
-        private val lock = Any()
-        private val playbackActiveFlag = AtomicBoolean(false)
-        private var epoch: Long = 0L
-        private var permissionEpoch: Long = 0L
-        private val queue = ArrayDeque<SpeechIntent>()
-        private var workerJob: Job? = null
-        private var activeIntentJob: Job? = null
-        private var activeIntent: SpeechIntent? = null
-        private var drainRecheckRequested: Boolean = false
-        private val activeDrainWaiters = mutableListOf<CompletableDeferred<Unit>>()
-
-        val isPlaybackActive: Boolean
-            get() = playbackActiveFlag.get()
-
-        fun enqueueDrainAutoReplies(
-            serverId: String,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-        ) {
-            enqueueDrainAutoRepliesInternal(serverId, serverUrl, pinnedSession, waiter = null)
-        }
-
-        suspend fun enqueueDrainAutoRepliesAndAwait(
-            serverId: String,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-        ) {
-            val waiter = CompletableDeferred<Unit>()
-            enqueueDrainAutoRepliesInternal(serverId, serverUrl, pinnedSession, waiter = waiter)
-            waiter.await()
-        }
-
-        private fun enqueueDrainAutoRepliesInternal(
-            serverId: String,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-            waiter: CompletableDeferred<Unit>?,
-        ) {
-            val jobToStart: Job?
-            synchronized(lock) {
-                val curActive = activeIntent
-                if ((curActive is SpeechIntent.DrainAutoReplies || curActive is SpeechIntent.OperatorSpeech) &&
-                    curActive.epoch == epoch
-                ) {
-                    drainRecheckRequested = true
-                    if (waiter != null) activeDrainWaiters += waiter
-                    playbackActiveFlag.set(true)
-                    jobToStart = ensureWorkerLocked()
-                } else {
-                    val existingQueued = queue.firstOrNull {
-                        it is SpeechIntent.DrainAutoReplies && it.epoch == epoch
-                    } as? SpeechIntent.DrainAutoReplies
-                    if (existingQueued != null) {
-                        if (waiter != null) existingQueued.waiters += waiter
-                        playbackActiveFlag.set(true)
-                        jobToStart = ensureWorkerLocked()
-                    } else {
-                        val intent = SpeechIntent.DrainAutoReplies(
-                            epoch = epoch,
-                            serverId = serverId,
-                            serverUrl = serverUrl,
-                            pinnedSession = pinnedSession,
-                        )
-                        if (waiter != null) intent.waiters += waiter
-                        queue.addLast(intent)
-                        playbackActiveFlag.set(true)
-                        jobToStart = ensureWorkerLocked()
-                    }
-                }
-            }
-            jobToStart?.start()
-        }
-
-        fun enqueueOperatorSpeech(
-            serverId: String,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-            text: String,
-            speechKind: String,
-        ) {
-            enqueueOperatorSpeechInternal(serverId, serverUrl, pinnedSession, text, speechKind, waiter = null)
-        }
-
-        suspend fun enqueueOperatorSpeechAndAwait(
-            serverId: String,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-            text: String,
-            speechKind: String,
-        ) {
-            val waiter = CompletableDeferred<Unit>()
-            enqueueOperatorSpeechInternal(serverId, serverUrl, pinnedSession, text, speechKind, waiter = waiter)
-            waiter.await()
-        }
-
-        private fun enqueueOperatorSpeechInternal(
-            serverId: String,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-            text: String,
-            speechKind: String,
-            waiter: CompletableDeferred<Unit>?,
-        ) {
-            val jobToStart: Job?
-            synchronized(lock) {
-                val intent = SpeechIntent.OperatorSpeech(
-                    epoch = epoch,
-                    serverId = serverId,
-                    serverUrl = serverUrl,
-                    pinnedSession = pinnedSession,
-                    text = text,
-                    speechKind = speechKind,
-                )
-                if (waiter != null) intent.waiters += waiter
-                queue.addLast(intent)
-                playbackActiveFlag.set(true)
-                jobToStart = ensureWorkerLocked()
-            }
-            jobToStart?.start()
-        }
-
-        suspend fun enqueueExplicitItemsAndAwait(
-            serverId: String,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-            items: List<AssistantResponseItem>,
-        ) {
-            val waiter = CompletableDeferred<Unit>()
-            val jobToStart: Job?
-            synchronized(lock) {
-                val intent = SpeechIntent.ExplicitItems(
-                    epoch = epoch,
-                    serverId = serverId,
-                    serverUrl = serverUrl,
-                    pinnedSession = pinnedSession,
-                    items = items,
-                )
-                intent.waiters += waiter
-                queue.addLast(intent)
-                playbackActiveFlag.set(true)
-                jobToStart = ensureWorkerLocked()
-            }
-            jobToStart?.start()
-            waiter.await()
-        }
-
-        fun enqueuePermissionAlert(
-            serverId: String,
-            serverUrl: String,
-            toolName: String,
-        ) {
-            val jobToStart: Job?
-            synchronized(lock) {
-                queue.removeAll { it is SpeechIntent.PermissionAlert }
-                queue.addLast(
-                    SpeechIntent.PermissionAlert(
-                        epoch = epoch,
-                        permissionEpoch = permissionEpoch,
-                        serverId = serverId,
-                        serverUrl = serverUrl,
-                        toolName = toolName,
-                    ),
-                )
-                playbackActiveFlag.set(true)
-                jobToStart = ensureWorkerLocked()
-            }
-            jobToStart?.start()
-        }
-
-        fun cancelPermissionAlert() {
-            val jobToCancel: Job?
-            val shouldStopTts: Boolean
-            synchronized(lock) {
-                permissionEpoch += 1L
-                queue.removeAll { it is SpeechIntent.PermissionAlert }
-                if (activeIntent is SpeechIntent.PermissionAlert) {
-                    jobToCancel = activeIntentJob
-                    shouldStopTts = true
-                } else {
-                    jobToCancel = null
-                    shouldStopTts = false
-                }
-            }
-            if (shouldStopTts) {
-                stopTts()
-                jobToCancel?.cancel(CancellationException("Permission resolved"))
-            }
-        }
-
-        fun preemptWithManualRead(
-            serverId: String,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-            drainTrailingAutoItems: Boolean,
-        ) {
-            val waitersToRelease: List<CompletableDeferred<Unit>>
-            val jobToCancel: Job?
-            val jobToStart: Job?
-            synchronized(lock) {
-                epoch += 1L
-                permissionEpoch += 1L
-                drainRecheckRequested = false
-                waitersToRelease = collectAndClearAllWaitersLocked()
-                queue.clear()
-                queue.addLast(
-                    SpeechIntent.ManualRead(
-                        epoch = epoch,
-                        serverId = serverId,
-                        serverUrl = serverUrl,
-                        pinnedSession = pinnedSession,
-                        drainTrailingAutoItems = drainTrailingAutoItems,
-                    ),
-                )
-                jobToCancel = activeIntentJob
-                playbackActiveFlag.set(true)
-                jobToStart = ensureWorkerLocked()
-            }
-            setSpeakingMessage(null)
-            stopTts()
-            jobToCancel?.cancel(CancellationException("Preempted by manual read"))
-            waitersToRelease.forEach { it.complete(Unit) }
-            jobToStart?.start()
-        }
-
-        fun preemptWithDraftPreview(
-            serverId: String?,
-            serverUrl: String,
-            draft: StagedDraft,
-        ) {
-            val waitersToRelease: List<CompletableDeferred<Unit>>
-            val jobToCancel: Job?
-            val jobToStart: Job?
-            synchronized(lock) {
-                epoch += 1L
-                permissionEpoch += 1L
-                drainRecheckRequested = false
-                waitersToRelease = collectAndClearAllWaitersLocked()
-                queue.clear()
-                queue.addLast(
-                    SpeechIntent.DraftPreview(
-                        epoch = epoch,
-                        serverId = serverId,
-                        serverUrl = serverUrl,
-                        draft = draft,
-                    ),
-                )
-                jobToCancel = activeIntentJob
-                playbackActiveFlag.set(true)
-                jobToStart = ensureWorkerLocked()
-            }
-            setSpeakingMessage(null)
-            stopTts()
-            jobToCancel?.cancel(CancellationException("Preempted by draft preview"))
-            waitersToRelease.forEach { it.complete(Unit) }
-            jobToStart?.start()
-        }
-
-        fun abortAllSpeech() {
-            val waitersToRelease: List<CompletableDeferred<Unit>>
-            val jobToCancel: Job?
-            synchronized(lock) {
-                epoch += 1L
-                permissionEpoch += 1L
-                drainRecheckRequested = false
-                waitersToRelease = collectAndClearAllWaitersLocked()
-                queue.clear()
-                jobToCancel = activeIntentJob
-                playbackActiveFlag.set(false)
-            }
-            setSpeakingMessage(null)
-            stopTts()
-            jobToCancel?.cancel(CancellationException("Speech aborted"))
-            waitersToRelease.forEach { it.complete(Unit) }
-        }
-
-        private fun ensureWorkerLocked(): Job? {
-            if (workerJob?.isActive == true) return null
-            lateinit var myJob: Job
-            val job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
-                runWorkerLoop(myJob)
-            }
-            myJob = job
-            workerJob = job
-            return job
-        }
-
-        private suspend fun runWorkerLoop(myWorkerJob: Job) {
-            try {
-                supervisorScope {
-                    while (isActive) {
-                        val intent = synchronized(lock) {
-                            if (queue.isEmpty()) {
-                                playbackActiveFlag.set(false)
-                                if (workerJob === myWorkerJob) {
-                                    workerJob = null
-                                }
-                                null
-                            } else {
-                                val next = queue.removeFirst()
-                                activeIntent = next
-                                playbackActiveFlag.set(true)
-                                next
-                            }
-                        } ?: break
-
-                        var outcome = IntentOutcome.ABORTED
-                        val child = launch(start = CoroutineStart.LAZY) {
-                            outcome = executeIntent(intent)
-                        }
-                        val registered = synchronized(lock) {
-                            val epochOk = epoch == intent.epoch
-                            val permOk = intent !is SpeechIntent.PermissionAlert ||
-                                permissionEpoch == intent.permissionEpoch
-                            if (epochOk && permOk && activeIntent === intent) {
-                                activeIntentJob = child
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        if (!registered) {
-                            child.cancel()
-                        } else {
-                            child.start()
-                            child.join()
-                        }
-
-                        var shouldNotifyFinished = false
-                        val waitersToComplete: List<CompletableDeferred<Unit>>
-                        synchronized(lock) {
-                            if (activeIntent === intent) {
-                                activeIntent = null
-                            }
-                            if (activeIntentJob === child) {
-                                activeIntentJob = null
-                            }
-                            if (drainRecheckRequested &&
-                                epoch == intent.epoch &&
-                                outcome == IntentOutcome.COMPLETED &&
-                                (intent is SpeechIntent.DrainAutoReplies || intent is SpeechIntent.OperatorSpeech) &&
-                                queue.none { it is SpeechIntent.OperatorSpeech } &&
-                                currentState() == PttState.SPEAKING_TTS
-                            ) {
-                                drainRecheckRequested = false
-                                val (sid, surl, ps) = if (intent is SpeechIntent.DrainAutoReplies) {
-                                    Triple(intent.serverId, intent.serverUrl, intent.pinnedSession)
-                                } else {
-                                    val op = intent as SpeechIntent.OperatorSpeech
-                                    Triple(op.serverId, op.serverUrl, op.pinnedSession)
-                                }
-                                val carryWaiters = activeDrainWaiters.toMutableList()
-                                activeDrainWaiters.clear()
-                                queue.addFirst(
-                                    SpeechIntent.DrainAutoReplies(
-                                        epoch = intent.epoch,
-                                        serverId = sid,
-                                        serverUrl = surl,
-                                        pinnedSession = ps,
-                                        waiters = carryWaiters,
-                                    ),
-                                )
-                                waitersToComplete = intentWaitersOf(intent)
-                            } else {
-                                drainRecheckRequested = false
-                                waitersToComplete = buildList {
-                                    addAll(intentWaitersOf(intent))
-                                    addAll(activeDrainWaiters)
-                                }
-                                activeDrainWaiters.clear()
-                                val state = currentState()
-                                val stateMatches = when (intent.kind) {
-                                    ActiveSpeechKind.DRAFT_PREVIEW -> state == PttState.STAGED_DRAFT_SPEAKING
-                                    ActiveSpeechKind.PERMISSION_ALERT -> false
-                                    ActiveSpeechKind.DRAIN_AUTO_REPLIES,
-                                    ActiveSpeechKind.OPERATOR_SPEECH,
-                                    ActiveSpeechKind.MANUAL_READ,
-                                    ActiveSpeechKind.EXPLICIT_ITEMS,
-                                    -> state == PttState.SPEAKING_TTS
-                                }
-                                shouldNotifyFinished = intent.isTtsStateIntent &&
-                                    outcome == IntentOutcome.COMPLETED &&
-                                    epoch == intent.epoch &&
-                                    queue.isEmpty() &&
-                                    stateMatches
-                                if (queue.isEmpty()) {
-                                    playbackActiveFlag.set(false)
-                                }
-                            }
-                        }
-
-                        waitersToComplete.forEach { it.complete(Unit) }
-
-                        if (shouldNotifyFinished) {
-                            val stillCurrent = synchronized(lock) {
-                                epoch == intent.epoch && queue.isEmpty() && activeIntent == null
-                            }
-                            if (stillCurrent) {
-                                onTtsFinished()
-                            }
-                        }
-                    }
-                }
-            } finally {
-                val leftoverWaiters: List<CompletableDeferred<Unit>>
-                synchronized(lock) {
-                    activeIntentJob = null
-                    activeIntent = null
-                    drainRecheckRequested = false
-                    leftoverWaiters = collectAndClearAllWaitersLocked()
-                    queue.clear()
-                    playbackActiveFlag.set(false)
-                    if (workerJob === myWorkerJob) {
-                        workerJob = null
-                    }
-                }
-                leftoverWaiters.forEach { it.complete(Unit) }
-            }
-        }
-
-        private suspend fun executeIntent(intent: SpeechIntent): IntentOutcome = when (intent) {
-            is SpeechIntent.DrainAutoReplies -> {
-                try {
-                    speakQueuedAutoItemsLoop(
-                        myEpoch = intent.epoch,
-                        serverUrl = intent.serverUrl,
-                        pinnedSession = intent.pinnedSession,
-                    )
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    setSpeakingMessage(null)
-                    handleUnauthorizedIfNeeded(intent.serverId, t)
-                    onError(
-                        t.message?.takeIf { it.isNotBlank() } ?: "TTS playback failed",
-                        PttForegroundService.isUnauthorizedError(t),
-                    )
-                    IntentOutcome.ERROR
-                }
-            }
-
-            is SpeechIntent.OperatorSpeech -> {
-                try {
-                    if (!isEpochActive(intent.epoch) ||
-                        currentState() != PttState.SPEAKING_TTS ||
-                        !currentCoroutineContext().isActive
-                    ) {
-                        return IntentOutcome.ABORTED
-                    }
-                    val result = speakTts(
-                        TtsSpeakRequest(
-                            serverUrl = intent.serverUrl,
-                            text = intent.text,
-                            role = VoiceRole.OPERATOR,
-                            inputModeOverride = TtsInputMode.RAW,
-                            kind = intent.speechKind,
-                            notifySpokenSummary = false,
-                        ),
-                    )
-                    if (result != TtsPlaybackResult.COMPLETED ||
-                        !isEpochActive(intent.epoch) ||
-                        currentState() != PttState.SPEAKING_TTS ||
-                        !currentCoroutineContext().isActive
-                    ) {
-                        return IntentOutcome.ABORTED
-                    }
-                    speakQueuedAutoItemsLoop(
-                        myEpoch = intent.epoch,
-                        serverUrl = intent.serverUrl,
-                        pinnedSession = intent.pinnedSession,
-                    )
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    setSpeakingMessage(null)
-                    handleUnauthorizedIfNeeded(intent.serverId, t)
-                    onError(
-                        t.message?.takeIf { it.isNotBlank() } ?: "TTS failed",
-                        PttForegroundService.isUnauthorizedError(t),
-                    )
-                    IntentOutcome.ERROR
-                }
-            }
-
-            is SpeechIntent.PermissionAlert -> {
-                try {
-                    if (!isEpochActive(intent.epoch) ||
-                        !isPermissionEpochActive(intent.permissionEpoch) ||
-                        currentState() != PttState.PERMISSION_BLOCKED ||
-                        !currentCoroutineContext().isActive
-                    ) {
-                        return IntentOutcome.ABORTED
-                    }
-                    withStandalonePlaybackFocus {
-                        if (!isEpochActive(intent.epoch) ||
-                            !isPermissionEpochActive(intent.permissionEpoch) ||
-                            currentState() != PttState.PERMISSION_BLOCKED ||
-                            !currentCoroutineContext().isActive
-                        ) {
-                            return@withStandalonePlaybackFocus
-                        }
-                        speakTts(
-                            TtsSpeakRequest(
-                                serverUrl = intent.serverUrl,
-                                text = PttForegroundService.formatPermissionAlertSpeech(intent.toolName),
-                                role = VoiceRole.OPERATOR,
-                                inputModeOverride = TtsInputMode.RAW,
-                                kind = TTS_KIND_PERMISSION,
-                                notifySpokenSummary = false,
-                            ),
-                        )
-                    }
-                    IntentOutcome.COMPLETED
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    IntentOutcome.ERROR
-                }
-            }
-
-            is SpeechIntent.ManualRead -> executeManualRead(intent)
-
-            is SpeechIntent.DraftPreview -> {
-                try {
-                    if (!isEpochActive(intent.epoch) ||
-                        currentState() != PttState.STAGED_DRAFT_SPEAKING ||
-                        !currentCoroutineContext().isActive
-                    ) {
-                        return IntentOutcome.ABORTED
-                    }
-                    val result = speakTts(
-                        TtsSpeakRequest(
-                            serverUrl = intent.serverUrl,
-                            text = intent.draft.organizedText,
-                            role = VoiceRole.OPERATOR,
-                            inputModeOverride = TtsInputMode.RAW,
-                            kind = TTS_KIND_DRAFT_PREVIEW,
-                            notifySpokenSummary = false,
-                        ),
-                    )
-                    if (result != TtsPlaybackResult.COMPLETED ||
-                        !isEpochActive(intent.epoch) ||
-                        currentState() != PttState.STAGED_DRAFT_SPEAKING ||
-                        !currentCoroutineContext().isActive
-                    ) {
-                        return IntentOutcome.ABORTED
-                    }
-                    voiceUxLogger.log(
-                        category = VoiceUxLogger.CAT_TTS,
-                        event = "completed",
-                        sessionKey = intent.draft.sessionKey,
-                        metrics = mapOf("kind" to TTS_KIND_DRAFT_PREVIEW, "chars" to intent.draft.organizedText.length),
-                    )
-                    IntentOutcome.COMPLETED
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    val sid = intent.serverId ?: tokenStore.getActiveServer()?.id
-                    if (sid != null) {
-                        handleUnauthorizedIfNeeded(sid, t)
-                    }
-                    if (isEpochActive(intent.epoch) &&
-                        currentState() == PttState.STAGED_DRAFT_SPEAKING &&
-                        currentCoroutineContext().isActive
-                    ) {
-                        IntentOutcome.COMPLETED
-                    } else {
-                        IntentOutcome.ABORTED
-                    }
-                }
-            }
-
-            is SpeechIntent.ExplicitItems -> {
-                try {
-                    speakExplicitItemsLoop(
-                        myEpoch = intent.epoch,
-                        serverUrl = intent.serverUrl,
-                        pinnedSession = intent.pinnedSession,
-                        initialItems = intent.items,
-                        drainTrailingAutoItems = false,
-                        isManualRead = false,
-                    )
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    setSpeakingMessage(null)
-                    handleUnauthorizedIfNeeded(intent.serverId, t)
-                    onError(
-                        t.message?.takeIf { it.isNotBlank() } ?: "TTS playback failed",
-                        PttForegroundService.isUnauthorizedError(t),
-                    )
-                    IntentOutcome.ERROR
-                }
-            }
-        }
-
-        private suspend fun executeManualRead(intent: SpeechIntent.ManualRead): IntentOutcome {
-            return try {
-                if (!isEpochActive(intent.epoch) ||
-                    currentState() != PttState.SPEAKING_TTS ||
-                    !currentCoroutineContext().isActive
-                ) {
-                    return IntentOutcome.ABORTED
-                }
-                val initialItems: List<AssistantResponseItem>
-                if (onSyncForManualReadAloud != null) {
-                    val refreshError = try {
-                        onSyncForManualReadAloud.invoke()
-                        null
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (t: Throwable) {
-                        t
-                    }
-                    if (!isEpochActive(intent.epoch) ||
-                        currentState() != PttState.SPEAKING_TTS ||
-                        !currentCoroutineContext().isActive
-                    ) {
-                        return IntentOutcome.ABORTED
-                    }
-                    if (refreshError != null) {
-                        if (PttForegroundService.isUnauthorizedError(refreshError)) {
-                            handleUnauthorizedIfNeeded(intent.serverId, refreshError)
-                            onError(
-                                refreshError.message?.takeIf { it.isNotBlank() } ?: "Session expired",
-                                true,
-                            )
-                            return IntentOutcome.ERROR
-                        }
-                        if (!hasCachedResponses()) {
-                            onError(
-                                refreshError.message?.takeIf { it.isNotBlank() } ?: "Failed to read previous message",
-                                false,
-                            )
-                            return IntentOutcome.ERROR
-                        }
-                    }
-                    initialItems = itemsForManualReadAloud()
-                } else {
-                    val refreshResult = runCatching {
-                        sessionClient.fetchTurnsWindow(
-                            serverUrl = intent.serverUrl,
-                            sessionId = intent.pinnedSession.sessionId,
-                            directory = intent.pinnedSession.directory,
-                            maxPages = 2,
-                            pageLimit = SessionClient.DEFAULT_PAGE_LIMIT,
-                        )
-                    }
-                    if (!isEpochActive(intent.epoch) ||
-                        currentState() != PttState.SPEAKING_TTS ||
-                        !currentCoroutineContext().isActive
-                    ) {
-                        return IntentOutcome.ABORTED
-                    }
-                    val refreshError = refreshResult.exceptionOrNull()
-                    if (refreshError != null) {
-                        if (refreshError is CancellationException) throw refreshError
-                        if (PttForegroundService.isUnauthorizedError(refreshError)) {
-                            handleUnauthorizedIfNeeded(intent.serverId, refreshError)
-                            onError(
-                                refreshError.message?.takeIf { it.isNotBlank() } ?: "Session expired",
-                                true,
-                            )
-                            return IntentOutcome.ERROR
-                        }
-                        val cached = currentLastReply()?.takeIf { it.isNotBlank() }
-                        if (cached == null) {
-                            onError(
-                                refreshError.message?.takeIf { it.isNotBlank() } ?: "Failed to read previous message",
-                                false,
-                            )
-                            return IntentOutcome.ERROR
-                        }
-                        initialItems = listOf(
-                            AssistantResponseItem(
-                                messageId = "cached_reply",
-                                turnId = "cached_turn",
-                                triggerKind = TurnTriggerKind.USER_PROMPT,
-                                triggerLabel = null,
-                                triggerText = null,
-                                assistantText = cached,
-                                createdAtMs = 0L,
-                                isFinalStep = true,
-                                isCompleted = true,
-                            ),
-                        )
-                    } else {
-                        val window = refreshResult.getOrThrow()
-                        initialItems = window.turns.lastOrNull { it.responses.isNotEmpty() }?.responses.orEmpty()
-                    }
-                }
-
-                if (!isEpochActive(intent.epoch) ||
-                    currentState() != PttState.SPEAKING_TTS ||
-                    !currentCoroutineContext().isActive
-                ) {
-                    return IntentOutcome.ABORTED
-                }
-
-                if (initialItems.isEmpty()) {
-                    updateStatusText("No previous assistant reply in this session")
-                    return if (isEpochActive(intent.epoch) &&
-                        currentState() == PttState.SPEAKING_TTS &&
-                        currentCoroutineContext().isActive
-                    ) {
-                        IntentOutcome.COMPLETED
-                    } else {
-                        IntentOutcome.ABORTED
-                    }
-                }
-
-                speakExplicitItemsLoop(
-                    myEpoch = intent.epoch,
-                    serverUrl = intent.serverUrl,
-                    pinnedSession = intent.pinnedSession,
-                    initialItems = initialItems,
-                    drainTrailingAutoItems = intent.drainTrailingAutoItems,
-                    isManualRead = true,
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                setSpeakingMessage(null)
-                handleUnauthorizedIfNeeded(intent.serverId, t)
-                onError(
-                    t.message?.takeIf { it.isNotBlank() } ?: "Failed to read previous message",
-                    PttForegroundService.isUnauthorizedError(t),
-                )
-                IntentOutcome.ERROR
-            }
-        }
-
-        private suspend fun speakQueuedAutoItemsLoop(
-            myEpoch: Long,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-        ): IntentOutcome {
-            val sessionLabel = PttForegroundService.formatSpeechSessionLabel(pinnedSession)
-            val attemptedIds = HashSet<String>()
-            while (currentCoroutineContext().isActive &&
-                isEpochActive(myEpoch) &&
-                currentState() == PttState.SPEAKING_TTS
-            ) {
-                val nextItem = nextAutoSpeakItem()
-                if (nextItem == null) {
-                    val recheck = synchronized(lock) {
-                        if (drainRecheckRequested && epoch == myEpoch) {
-                            drainRecheckRequested = false
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if (recheck) continue
-                    break
-                }
-                if (!attemptedIds.add(nextItem.messageId)) break
-                if (nextItem.assistantText.isBlank()) {
-                    markItemHeard(nextItem)
-                    continue
-                }
-                setSpeakingMessage(nextItem.messageId)
-                val result = speakTts(
-                    TtsSpeakRequest(
-                        serverUrl = serverUrl,
-                        text = nextItem.assistantText,
-                        role = VoiceRole.AGENT,
-                        sessionLabel = sessionLabel,
-                        kind = TTS_KIND_REPLY,
-                        notifySpokenSummary = true,
-                        messageId = nextItem.messageId,
-                        onAudibleStart = onSpeechAudibleStart,
-                    ),
-                )
-                if (result != TtsPlaybackResult.COMPLETED ||
-                    !isEpochActive(myEpoch) ||
-                    currentState() != PttState.SPEAKING_TTS ||
-                    !currentCoroutineContext().isActive
-                ) {
-                    setSpeakingMessage(null)
-                    return IntentOutcome.ABORTED
-                }
-                markItemHeard(nextItem)
-                setSpeakingMessage(null)
-                val yieldToQueuedIntent = synchronized(lock) {
-                    epoch == myEpoch && queue.any { it !is SpeechIntent.DrainAutoReplies }
-                }
-                if (yieldToQueuedIntent) {
-                    break
-                }
-            }
-            setSpeakingMessage(null)
-            return if (isEpochActive(myEpoch) &&
-                currentState() == PttState.SPEAKING_TTS &&
-                currentCoroutineContext().isActive
-            ) {
-                IntentOutcome.COMPLETED
-            } else {
-                IntentOutcome.ABORTED
-            }
-        }
-
-        private suspend fun speakExplicitItemsLoop(
-            myEpoch: Long,
-            serverUrl: String,
-            pinnedSession: PinnedSession,
-            initialItems: List<AssistantResponseItem>,
-            drainTrailingAutoItems: Boolean,
-            isManualRead: Boolean,
-        ): IntentOutcome {
-            val sessionLabel = PttForegroundService.formatSpeechSessionLabel(pinnedSession)
-            val attemptedIds = HashSet<String>()
-            val standaloneFallbackMode = (onSyncForManualReadAloud == null && syncForPromptTurnCompletion == null)
-
-            for (item in initialItems) {
-                if (!isEpochActive(myEpoch) ||
-                    currentState() != PttState.SPEAKING_TTS ||
-                    !currentCoroutineContext().isActive
-                ) {
-                    setSpeakingMessage(null)
-                    return IntentOutcome.ABORTED
-                }
-                if (!attemptedIds.add(item.messageId)) continue
-                if (item.assistantText.isBlank()) {
-                    markItemHeard(item)
-                    continue
-                }
-                setSpeakingMessage(item.messageId)
-                if (standaloneFallbackMode) {
-                    if (currentLastReply() != item.assistantText) {
-                        updateLastSpokenSummary(null)
-                    }
-                    updateLastReply(item.assistantText)
-                    syncActiveBubble(null)
-                }
-                val result = speakTts(
-                    TtsSpeakRequest(
-                        serverUrl = serverUrl,
-                        text = item.assistantText,
-                        role = VoiceRole.AGENT,
-                        sessionLabel = sessionLabel,
-                        kind = TTS_KIND_REPLY,
-                        notifySpokenSummary = true,
-                        isManualRead = isManualRead,
-                        messageId = item.messageId,
-                        onAudibleStart = onSpeechAudibleStart,
-                    ),
-                )
-                if (result != TtsPlaybackResult.COMPLETED ||
-                    !isEpochActive(myEpoch) ||
-                    currentState() != PttState.SPEAKING_TTS ||
-                    !currentCoroutineContext().isActive
-                ) {
-                    setSpeakingMessage(null)
-                    return IntentOutcome.ABORTED
-                }
-                markItemHeard(item)
-                setSpeakingMessage(null)
-            }
-
-            if (drainTrailingAutoItems) {
-                while (currentCoroutineContext().isActive &&
-                    isEpochActive(myEpoch) &&
-                    currentState() == PttState.SPEAKING_TTS
-                ) {
-                    val trailing = nextUnreadItem() ?: break
-                    if (!attemptedIds.add(trailing.messageId)) break
-                    if (trailing.assistantText.isBlank()) {
-                        markItemHeard(trailing)
-                        continue
-                    }
-                    setSpeakingMessage(trailing.messageId)
-                    val result = speakTts(
-                        TtsSpeakRequest(
-                            serverUrl = serverUrl,
-                            text = trailing.assistantText,
-                            role = VoiceRole.AGENT,
-                            sessionLabel = sessionLabel,
-                            kind = TTS_KIND_REPLY,
-                            notifySpokenSummary = true,
-                            messageId = trailing.messageId,
-                            onAudibleStart = onSpeechAudibleStart,
-                        ),
-                    )
-                    if (result != TtsPlaybackResult.COMPLETED ||
-                        !isEpochActive(myEpoch) ||
-                        currentState() != PttState.SPEAKING_TTS ||
-                        !currentCoroutineContext().isActive
-                    ) {
-                        setSpeakingMessage(null)
-                        return IntentOutcome.ABORTED
-                    }
-                    markItemHeard(trailing)
-                    setSpeakingMessage(null)
-                }
-            }
-
-            setSpeakingMessage(null)
-            return if (isEpochActive(myEpoch) &&
-                currentState() == PttState.SPEAKING_TTS &&
-                currentCoroutineContext().isActive
-            ) {
-                IntentOutcome.COMPLETED
-            } else {
-                IntentOutcome.ABORTED
-            }
-        }
-
-        private fun isEpochActive(expectedEpoch: Long): Boolean =
-            synchronized(lock) { epoch == expectedEpoch }
-
-        private fun isPermissionEpochActive(expectedPermEpoch: Long): Boolean =
-            synchronized(lock) { permissionEpoch == expectedPermEpoch }
-
-        private fun intentWaitersOf(intent: SpeechIntent): List<CompletableDeferred<Unit>> = when (intent) {
-            is SpeechIntent.DrainAutoReplies -> intent.waiters
-            is SpeechIntent.OperatorSpeech -> intent.waiters
-            is SpeechIntent.ExplicitItems -> intent.waiters
-            is SpeechIntent.PermissionAlert,
-            is SpeechIntent.ManualRead,
-            is SpeechIntent.DraftPreview,
-            -> emptyList()
-        }
-
-        private fun collectAndClearAllWaitersLocked(): List<CompletableDeferred<Unit>> = buildList {
-            activeIntent?.let { addAll(intentWaitersOf(it)) }
-            for (queued in queue) {
-                addAll(intentWaitersOf(queued))
-            }
-            addAll(activeDrainWaiters)
-            activeDrainWaiters.clear()
-        }
+    fun stopVoicePreview() {
+        speechCoordinator.cancelVoicePreview()
     }
 
     fun organizeAndSpeakDraft(rawBurst: String) {
@@ -1763,7 +831,7 @@ internal class AgentTurnRunner(
 
                     if (currentState() == PttState.TRANSCRIBING_STAGE) {
                         val tr = onDraftPreviewReady()
-                        if (tr.current == PttState.STAGED_DRAFT_SPEAKING) {
+                        if (tr.current == PttState.STAGED_DRAFT_SPEAKING && isPlaybackFocusGranted()) {
                             launchDraftPreviewSpeech(serverUrl, saved)
                         }
                     }

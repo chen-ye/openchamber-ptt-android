@@ -75,7 +75,7 @@ internal fun SettingsSectionHeading(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = title,
@@ -254,9 +254,9 @@ internal fun <T> SettingsChoiceGroup(
 @Composable
 internal fun SettingsChevronRow(
     title: String,
-    subtitle: String? = null,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
 ) {
     Row(
         modifier = modifier
@@ -393,13 +393,13 @@ internal fun ActiveGestureMapCard(
                         text = stateLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.weight(0.28f),
+                        modifier = Modifier.weight(0.36f),
                     )
                     Text(
                         text = actions,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(0.72f),
+                        modifier = Modifier.weight(0.64f),
                     )
                 }
             }
@@ -431,6 +431,7 @@ internal fun SettingsSelectableRowCard(
         shape = RoundedCornerShape(12.dp),
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = 56.dp)
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick),
     ) {

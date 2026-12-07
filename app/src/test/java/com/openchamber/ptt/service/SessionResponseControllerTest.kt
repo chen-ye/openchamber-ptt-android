@@ -11,6 +11,7 @@ import com.openchamber.ptt.tts.TtsInputMode
 import com.openchamber.ptt.voice.AssistantResponseItem
 import com.openchamber.ptt.voice.DirectVoiceAnswer
 import com.openchamber.ptt.voice.EventStreamClient
+import com.openchamber.ptt.voice.PromptTurnSettlement
 import com.openchamber.ptt.voice.SessionClient
 import com.openchamber.ptt.voice.SessionTurnProjection
 import com.openchamber.ptt.voice.TurnEvent
@@ -22,6 +23,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Response
@@ -111,6 +113,7 @@ class SessionResponseControllerTest {
         onAutoSpeak: () -> Unit = {},
         lookupCachedSpokenSummary: ((String) -> String?)? = null,
         clockElapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        onUnauthorized: ((serverId: String) -> Unit)? = null,
     ): Triple<TokenStore, BoundServerSession, SessionResponseController> {
         val store = TokenStore(InMemoryPrefs())
         val srv = store.upsertServer(baseUrl, label = "Local", token = "tok_test", makeActive = true)
@@ -136,6 +139,7 @@ class SessionResponseControllerTest {
             onTriggerAutoSpeak = onAutoSpeak,
             lookupCachedSpokenSummary = lookupCachedSpokenSummary,
             clockElapsedMs = clockElapsedMs,
+            onUnauthorized = onUnauthorized,
         )
         controller.bindSession(session, forceClear = true)
         return Triple(store, session, controller)
@@ -2114,6 +2118,62 @@ class SessionResponseControllerTest {
                 controller.onUserBargeIn()
                 assertEquals("a1", store.getReplyCursor(session.sessionKey)?.lastHeardMessageId)
                 assertTrue(controller.feedState.value.unreadQueue.isEmpty())
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `armed WebSocket 401 clears auth only for failing server and invokes onUnauthorized without reconnecting`() =
+        runBlocking {
+            val wsAttempts = AtomicInteger(0)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/api/global/event/ws" -> {
+                        wsAttempts.incrementAndGet()
+                        MockResponse()
+                            .setResponseCode(401)
+                            .setBody("""{"error":"Unauthorized"}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val unauthorizedServers = CopyOnWriteArrayList<String>()
+                val unauthorizedLatch = CountDownLatch(1)
+                val (store, session, controller) = createController(
+                    scope = scope,
+                    baseUrl = baseUrl,
+                    stateProvider = { PttState.ARMED_IDLE },
+                    onUnauthorized = { serverId ->
+                        unauthorizedServers.add(serverId)
+                        unauthorizedLatch.countDown()
+                    },
+                )
+                val otherServer = store.upsertServer(
+                    "https://other.example.test",
+                    label = "Other",
+                    token = "tok_other",
+                    makeActive = false,
+                )
+
+                assertEquals("tok_test", store.getServer(session.serverId)?.token)
+                assertEquals("tok_other", store.getServer(otherServer.id)?.token)
+
+                controller.setArmed(true)
+
+                assertTrue(
+                    "Expected onUnauthorized callback on WebSocket 401",
+                    unauthorizedLatch.await(3, TimeUnit.SECONDS),
+                )
+                assertEquals(listOf(session.serverId), unauthorizedServers)
+                assertNull(store.getServer(session.serverId)?.token)
+                assertEquals("tok_other", store.getServer(otherServer.id)?.token)
+                assertEquals(1, wsAttempts.get())
+                assertTrue(scope.isActive)
             } finally {
                 scope.cancel()
             }

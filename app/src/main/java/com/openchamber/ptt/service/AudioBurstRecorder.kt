@@ -177,7 +177,7 @@ internal class AudioBurstRecorder internal constructor(
     private val sessionKeyProvider: () -> String?,
     private val lastTtsStopElapsedMsProvider: () -> Long,
     private val hasRecordAudioPermission: () -> Boolean,
-    private val pinBluetoothScoProvider: () -> Boolean,
+    private val useBluetoothMicProvider: () -> Boolean,
     private val sttEngineProvider: () -> SttEngine,
     private val sttFallbackToParakeetProvider: () -> Boolean,
     private val onPlayWarningCue: () -> Unit,
@@ -358,7 +358,7 @@ internal class AudioBurstRecorder internal constructor(
             throw IllegalStateException("RECORD_AUDIO permission not granted")
         }
 
-        val source = captureSourceFactory(pinBluetoothScoProvider())
+        val source = captureSourceFactory(useBluetoothMicProvider())
         if (!captureController.attach(source)) {
             runCatching { source.release() }
             return@coroutineScope null

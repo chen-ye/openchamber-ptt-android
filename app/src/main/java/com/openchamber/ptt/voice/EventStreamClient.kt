@@ -1,6 +1,7 @@
 package com.openchamber.ptt.voice
 
 import com.openchamber.ptt.network.OpenChamberHttp
+import com.openchamber.ptt.session.SessionApiException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -84,7 +85,17 @@ class EventStreamClient(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    closedSignal.complete(Unit)
+                    if (response?.code == 401) {
+                        closedSignal.completeExceptionally(
+                            SessionApiException(
+                                statusCode = 401,
+                                message = "Unauthorized event stream (401)",
+                                cause = t,
+                            ),
+                        )
+                    } else {
+                        closedSignal.complete(Unit)
+                    }
                 }
             }
 

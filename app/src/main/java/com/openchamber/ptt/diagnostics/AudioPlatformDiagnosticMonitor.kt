@@ -21,6 +21,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
@@ -32,7 +33,7 @@ import androidx.core.content.IntentCompat
  * Uses strictly public SDK APIs (`minSdk = 29`, `compileSdk = 35`) and registers Bluetooth
  * receivers with [ContextCompat.RECEIVER_EXPORTED] because `com.android.bluetooth` runs as UID 1002.
  */
-class AudioPlatformDiagnosticMonitor(
+internal class AudioPlatformDiagnosticMonitor(
     context: Context,
     private val buffer: AudioDebugBuffer = AudioDebugRegistry.shared,
     private val onAudioBecomingNoisy: () -> Unit = {},
@@ -52,6 +53,8 @@ class AudioPlatformDiagnosticMonitor(
 
     private var lastPlaybackSummary: String? = null
     private var lastRecordingSummary: String? = null
+    private var lastConnectedBtDeviceLabel: String? = null
+    private var lastBtScoAudioState: Int? = null
 
     fun start() {
         val playbackCb: AudioManager.AudioPlaybackCallback?
@@ -158,7 +161,6 @@ class AudioPlatformDiagnosticMonitor(
         }
 
         refreshAudioManagerSnapshot()
-        seedInitialBluetoothAndStreamState()
     }
 
     fun stop() {
@@ -186,6 +188,8 @@ class AudioPlatformDiagnosticMonitor(
             commDeviceObserverHandle = null
             lastPlaybackSummary = null
             lastRecordingSummary = null
+            lastConnectedBtDeviceLabel = null
+            lastBtScoAudioState = null
         }
 
         if (genRx != null) runCatching { appContext.unregisterReceiver(genRx) }
@@ -202,70 +206,38 @@ class AudioPlatformDiagnosticMonitor(
     }
 
     fun refreshAudioManagerSnapshot() {
-        val mgr = audioManager ?: return
-        val modeLabel = runCatching { audioModeName(mgr.mode) }.getOrDefault("Unknown")
-        val commDeviceLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { Api31CommDeviceHelper.getCommunicationDevice(mgr) }
-                .getOrNull()
-                ?.let { formatAudioDevice(it) }
-                ?: "None"
-        } else {
-            @Suppress("DEPRECATION")
-            val legacyScoOn = runCatching { mgr.isBluetoothScoOn }.getOrDefault(false)
-            if (legacyScoOn) "Bluetooth SCO (legacy)" else "Default (API ${Build.VERSION.SDK_INT})"
-        }
-        val playbackSummary = runCatching { mgr.activePlaybackConfigurations }.getOrNull()?.let { configs ->
-            summarizePlaybackConfigs(configs).also { summary ->
-                synchronized(lock) { lastPlaybackSummary = summary }
+        val snapshot = capturePlatformAudioSnapshot(appContext)
+        val (trackedDevice, trackedSco) = synchronized(lock) {
+            snapshot.activePlaybackSummary?.let { lastPlaybackSummary = it }
+            snapshot.activeRecordingSummary?.let { lastRecordingSummary = it }
+            when (val btRead = snapshot.btRead) {
+                is BtProfileReadResult.ProfileState -> {
+                    when (btRead.state) {
+                        BluetoothProfile.STATE_DISCONNECTED -> {
+                            lastConnectedBtDeviceLabel = null
+                            lastBtScoAudioState = null
+                        }
+                        BluetoothProfile.STATE_CONNECTING,
+                        BluetoothProfile.STATE_DISCONNECTING,
+                        -> {
+                            lastBtScoAudioState = null
+                        }
+                    }
+                }
+                is BtProfileReadResult.StatusLabel -> {
+                    lastConnectedBtDeviceLabel = null
+                    lastBtScoAudioState = null
+                }
+                BtProfileReadResult.UnavailableRead -> Unit
             }
+            lastConnectedBtDeviceLabel to lastBtScoAudioState
         }
-        val recordingSummary = runCatching { mgr.activeRecordingConfigurations }.getOrNull()?.let { configs ->
-            summarizeRecordingConfigs(configs).also { summary ->
-                synchronized(lock) { lastRecordingSummary = summary }
-            }
-        }
-        val btStateLabel = readCurrentHeadsetProfileState()
-        buffer.updateLiveStatus { current ->
-            current.copy(
-                audioMode = modeLabel,
-                communicationDevice = commDeviceLabel,
-                btHeadsetState = btStateLabel ?: current.btHeadsetState,
-                activePlaybackSummary = playbackSummary ?: current.activePlaybackSummary,
-                activeRecordingSummary = recordingSummary ?: current.activeRecordingSummary,
-            )
-        }
-    }
-
-    private fun seedInitialBluetoothAndStreamState() {
-        val mgr = audioManager
-        if (mgr != null) {
-            runCatching { mgr.activePlaybackConfigurations }.getOrNull()?.let { configs ->
-                val summary = summarizePlaybackConfigs(configs)
-                synchronized(lock) { lastPlaybackSummary = summary }
-                buffer.updateLiveStatus { it.copy(activePlaybackSummary = summary) }
-            }
-            runCatching { mgr.activeRecordingConfigurations }.getOrNull()?.let { configs ->
-                val summary = summarizeRecordingConfigs(configs)
-                synchronized(lock) { lastRecordingSummary = summary }
-                buffer.updateLiveStatus { it.copy(activeRecordingSummary = summary) }
-            }
-        }
-
-        val btStateLabel = readCurrentHeadsetProfileState()
-        if (btStateLabel != null) {
-            buffer.updateLiveStatus { it.copy(btHeadsetState = btStateLabel) }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun readCurrentHeadsetProfileState(): String? {
-        if (!hasBluetoothConnectPermission()) return "Permission needed"
-        val btManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            ?: return null
-        val adapter = btManager.adapter ?: return "Unavailable"
-        val state = runCatching { adapter.getProfileConnectionState(BluetoothProfile.HEADSET) }
-            .getOrNull() ?: return null
-        return btProfileStateName(state)
+        applyPlatformSnapshot(
+            buffer = buffer,
+            snapshot = snapshot,
+            lastDeviceLabel = trackedDevice,
+            lastScoState = trackedSco,
+        )
     }
 
     private fun handleGeneralBroadcast(intent: Intent, isInitialSticky: Boolean) {
@@ -280,12 +252,35 @@ class AudioPlatformDiagnosticMonitor(
                 )
                 val deviceLabel = safeBluetoothDeviceLabel(device)
                 val stateLabel = btProfileStateName(state)
-                buffer.updateLiveStatus { current ->
-                    val nextBtState = if (state == BluetoothProfile.STATE_CONNECTED) {
-                        "Connected ($deviceLabel)"
-                    } else {
-                        stateLabel
+                val (trackedDevice, trackedSco) = synchronized(lock) {
+                    when (state) {
+                        BluetoothProfile.STATE_CONNECTED -> {
+                            if (device != null) {
+                                if (lastConnectedBtDeviceLabel != null && lastConnectedBtDeviceLabel != deviceLabel) {
+                                    lastBtScoAudioState = null
+                                }
+                                lastConnectedBtDeviceLabel = deviceLabel
+                            }
+                        }
+                        BluetoothProfile.STATE_DISCONNECTED -> {
+                            lastConnectedBtDeviceLabel = null
+                            lastBtScoAudioState = null
+                        }
+                        BluetoothProfile.STATE_CONNECTING,
+                        BluetoothProfile.STATE_DISCONNECTING,
+                        -> {
+                            lastBtScoAudioState = null
+                        }
                     }
+                    lastConnectedBtDeviceLabel to lastBtScoAudioState
+                }
+                buffer.updateLiveStatus { current ->
+                    val nextBtState = resolveEffectiveBtHeadsetState(
+                        profileState = state,
+                        currentLabel = current.btHeadsetState,
+                        lastDeviceLabel = trackedDevice,
+                        lastScoState = trackedSco,
+                    ) ?: stateLabel
                     current.copy(btHeadsetState = nextBtState)
                 }
                 buffer.record(
@@ -311,13 +306,49 @@ class AudioPlatformDiagnosticMonitor(
                 )
                 val deviceLabel = safeBluetoothDeviceLabel(device)
                 val stateLabel = btAudioStateName(state)
+                val trackedDevice = synchronized(lock) {
+                    when (state) {
+                        BluetoothHeadset.STATE_AUDIO_CONNECTED,
+                        BluetoothHeadset.STATE_AUDIO_CONNECTING,
+                        -> {
+                            if (device != null) {
+                                lastConnectedBtDeviceLabel = deviceLabel
+                            }
+                            lastBtScoAudioState = state
+                        }
+                        BluetoothHeadset.STATE_AUDIO_DISCONNECTED -> {
+                            val wasScoActive = lastBtScoAudioState == BluetoothHeadset.STATE_AUDIO_CONNECTED ||
+                                lastBtScoAudioState == BluetoothHeadset.STATE_AUDIO_CONNECTING
+                            if (wasScoActive) {
+                                lastBtScoAudioState = BluetoothHeadset.STATE_AUDIO_DISCONNECTED
+                                if (device != null) {
+                                    lastConnectedBtDeviceLabel = deviceLabel
+                                }
+                            } else if (lastBtScoAudioState != null) {
+                                lastBtScoAudioState = BluetoothHeadset.STATE_AUDIO_DISCONNECTED
+                            }
+                        }
+                    }
+                    lastConnectedBtDeviceLabel
+                }
                 buffer.updateLiveStatus { current ->
                     val nextBtState = when (state) {
-                        BluetoothHeadset.STATE_AUDIO_CONNECTED -> "SCO Connected ($deviceLabel)"
-                        BluetoothHeadset.STATE_AUDIO_CONNECTING -> "SCO Connecting ($deviceLabel)"
+                        BluetoothHeadset.STATE_AUDIO_CONNECTED,
+                        BluetoothHeadset.STATE_AUDIO_CONNECTING,
+                        -> resolveEffectiveBtHeadsetState(
+                            profileState = BluetoothProfile.STATE_CONNECTED,
+                            currentLabel = current.btHeadsetState,
+                            lastDeviceLabel = trackedDevice,
+                            lastScoState = state,
+                        ) ?: current.btHeadsetState
                         BluetoothHeadset.STATE_AUDIO_DISCONNECTED -> {
                             if (current.btHeadsetState.startsWith("SCO ")) {
-                                "Connected ($deviceLabel)"
+                                resolveEffectiveBtHeadsetState(
+                                    profileState = BluetoothProfile.STATE_CONNECTED,
+                                    currentLabel = current.btHeadsetState,
+                                    lastDeviceLabel = trackedDevice,
+                                    lastScoState = BluetoothHeadset.STATE_AUDIO_DISCONNECTED,
+                                ) ?: current.btHeadsetState
                             } else {
                                 current.btHeadsetState
                             }
@@ -474,44 +505,10 @@ class AudioPlatformDiagnosticMonitor(
         refreshAudioManagerSnapshot()
     }
 
-    private fun summarizePlaybackConfigs(configs: List<AudioPlaybackConfiguration>): String {
-        if (configs.isEmpty()) return "Idle"
-        return configs.joinToString("; ") { config ->
-            val attrs = config.audioAttributes
-            val usage = audioUsageName(attrs.usage)
-            val content = audioContentTypeName(attrs.contentType)
-            val deviceLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                Api31PlaybackHelper.getAudioDeviceInfo(config)?.let { " -> ${formatAudioDevice(it)}" } ?: ""
-            } else {
-                ""
-            }
-            "$usage/$content$deviceLabel"
-        }
-    }
-
-    private fun summarizeRecordingConfigs(configs: List<AudioRecordingConfiguration>): String {
-        if (configs.isEmpty()) return "Idle"
-        return configs.joinToString("; ") { config ->
-            val clientSrc = audioSourceName(config.clientAudioSource)
-            val activeSrc = audioSourceName(config.audioSource)
-            val dev = config.audioDevice?.let { formatAudioDevice(it) } ?: "Unknown"
-            val silenced = if (config.isClientSilenced) " [SILENCED]" else ""
-            "$clientSrc(actual=$activeSrc) @ $dev$silenced"
-        }
-    }
-
-    private fun hasBluetoothConnectPermission(): Boolean {
-        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            ContextCompat.checkSelfPermission(
-                appContext,
-                Manifest.permission.BLUETOOTH_CONNECT,
-            ) == PackageManager.PERMISSION_GRANTED
-    }
-
     @SuppressLint("MissingPermission")
     private fun safeBluetoothDeviceLabel(device: BluetoothDevice?): String {
         if (device == null) return "Unknown"
-        if (!hasBluetoothConnectPermission()) return "Bluetooth Device (no permission)"
+        if (!hasBluetoothConnectPermission(appContext)) return "Bluetooth Device (no permission)"
         val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
         val addrSuffix = runCatching { device.address }.getOrNull()?.takeLast(5)
         return when {
@@ -522,12 +519,19 @@ class AudioPlatformDiagnosticMonitor(
         }
     }
 
-    private fun formatAudioDevice(device: AudioDeviceInfo?): String {
-        if (device == null) return "None"
-        val typeLabel = audioDeviceTypeName(device.type)
-        val product = device.productName?.toString()?.trim()?.takeIf { it.isNotBlank() }
-        return if (product != null) "$typeLabel ($product)" else typeLabel
+    private sealed interface BtProfileReadResult {
+        data class ProfileState(val state: Int) : BtProfileReadResult
+        data class StatusLabel(val label: String) : BtProfileReadResult
+        data object UnavailableRead : BtProfileReadResult
     }
+
+    private data class PlatformAudioSnapshot(
+        val audioMode: String?,
+        val communicationDevice: String?,
+        val activePlaybackSummary: String?,
+        val activeRecordingSummary: String?,
+        val btRead: BtProfileReadResult,
+    )
 
     @RequiresApi(Build.VERSION_CODES.S)
     private object Api31PlaybackHelper {
@@ -569,6 +573,254 @@ class AudioPlatformDiagnosticMonitor(
         private val VENDOR_COMPANY_IDS = listOf(
             76, 224, 117, 301, 158, 103, 85, 130, 10, 29, 93, 148, 688, 1452, 135, 911, 1862,
         )
+
+        /**
+         * One-shot live audio/Bluetooth status refresh without allocating a monitor or registering
+         * platform receivers. Safe for UI surfaces such as `MainRoute.AudioDebug`.
+         */
+        internal fun refreshSnapshot(
+            context: Context,
+            buffer: AudioDebugBuffer = AudioDebugRegistry.shared,
+        ) {
+            val snapshot = capturePlatformAudioSnapshot(context)
+            applyPlatformSnapshot(
+                buffer = buffer,
+                snapshot = snapshot,
+                lastDeviceLabel = null,
+                lastScoState = null,
+            )
+        }
+
+        /**
+         * Records a foreground hardware [KeyEvent] into [buffer] using the same schema previously
+         * logged by `AudioDebugActivity`.
+         */
+        internal fun recordForegroundKeyEvent(
+            event: KeyEvent,
+            actionLabel: String = keyActionLabel(event.action),
+            buffer: AudioDebugBuffer = AudioDebugRegistry.shared,
+        ): AudioDebugEntry {
+            val deviceName = runCatching { event.device?.name }
+                .getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            return recordForegroundKeyEventData(
+                keyCodeName = KeyEvent.keyCodeToString(event.keyCode),
+                actionLabel = actionLabel,
+                repeatCount = event.repeatCount,
+                deviceName = deviceName,
+                buffer = buffer,
+            )
+        }
+
+        internal fun recordForegroundKeyEventData(
+            keyCodeName: String,
+            actionLabel: String,
+            repeatCount: Int,
+            deviceName: String?,
+            buffer: AudioDebugBuffer = AudioDebugRegistry.shared,
+        ): AudioDebugEntry {
+            val normalizedDevice = deviceName?.trim()?.takeIf { it.isNotEmpty() }
+            return buffer.record(
+                category = AudioDebugCategory.FOREGROUND_KEY,
+                event = keyCodeName,
+                outcome = AudioDebugOutcome.ACCEPTED,
+                details = buildMap {
+                    put("action", actionLabel)
+                    put("repeatCount", repeatCount.toString())
+                    if (normalizedDevice != null) {
+                        put("device", normalizedDevice)
+                    }
+                },
+            )
+        }
+
+        /**
+         * Resolves the effective Bluetooth headset status label from a polled [profileState] while
+         * preserving richer device/SCO state (`Connected (<device>)`, `SCO Connected (<device>)`,
+         * `SCO Connecting (<device>)`) whenever HFP remains [BluetoothProfile.STATE_CONNECTED].
+         */
+        internal fun resolveEffectiveBtHeadsetState(
+            profileState: Int?,
+            currentLabel: String,
+            lastDeviceLabel: String?,
+            lastScoState: Int?,
+        ): String? {
+            if (profileState == null) return null
+            if (profileState != BluetoothProfile.STATE_CONNECTED) {
+                return btProfileStateName(profileState)
+            }
+
+            val normalizedLastDevice = lastDeviceLabel?.trim()?.takeIf { it.isNotEmpty() }
+            val currentDevice = extractBtDeviceLabel(currentLabel)
+            val effectiveDevice = normalizedLastDevice ?: currentDevice
+
+            return when (lastScoState) {
+                BluetoothHeadset.STATE_AUDIO_CONNECTED -> {
+                    if (effectiveDevice != null) "SCO Connected ($effectiveDevice)" else "SCO Connected"
+                }
+                BluetoothHeadset.STATE_AUDIO_CONNECTING -> {
+                    if (effectiveDevice != null) "SCO Connecting ($effectiveDevice)" else "SCO Connecting"
+                }
+                BluetoothHeadset.STATE_AUDIO_DISCONNECTED -> {
+                    if (effectiveDevice != null) "Connected ($effectiveDevice)" else "CONNECTED"
+                }
+                else -> {
+                    val sameOrUnknownDevice = normalizedLastDevice == null ||
+                        currentDevice == null ||
+                        currentDevice == normalizedLastDevice
+                    when {
+                        currentLabel.startsWith("SCO Connected") && sameOrUnknownDevice -> {
+                            if (effectiveDevice != null) "SCO Connected ($effectiveDevice)" else "SCO Connected"
+                        }
+                        currentLabel.startsWith("SCO Connecting") && sameOrUnknownDevice -> {
+                            if (effectiveDevice != null) "SCO Connecting ($effectiveDevice)" else "SCO Connecting"
+                        }
+                        effectiveDevice != null -> "Connected ($effectiveDevice)"
+                        else -> "CONNECTED"
+                    }
+                }
+            }
+        }
+
+        private fun extractBtDeviceLabel(label: String): String? {
+            val prefixes = listOf("SCO Connected (", "SCO Connecting (", "Connected (")
+            for (prefix in prefixes) {
+                if (label.startsWith(prefix) && label.endsWith(")")) {
+                    return label.substring(prefix.length, label.length - 1)
+                        .trim()
+                        .takeIf { it.isNotEmpty() }
+                }
+            }
+            return null
+        }
+
+        private fun capturePlatformAudioSnapshot(context: Context): PlatformAudioSnapshot {
+            val appContext = context.applicationContext ?: context
+            val mgr = appContext.getSystemService(AudioManager::class.java)
+            val modeLabel = mgr?.let { runCatching { audioModeName(it.mode) }.getOrDefault("Unknown") }
+            val commDeviceLabel = mgr?.let { audioMgr ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching { Api31CommDeviceHelper.getCommunicationDevice(audioMgr) }
+                        .getOrNull()
+                        ?.let { formatAudioDevice(it) }
+                        ?: "None"
+                } else {
+                    @Suppress("DEPRECATION")
+                    val legacyScoOn = runCatching { audioMgr.isBluetoothScoOn }.getOrDefault(false)
+                    if (legacyScoOn) "Bluetooth SCO (legacy)" else "Default (API ${Build.VERSION.SDK_INT})"
+                }
+            }
+            val playbackSummary = mgr?.let { audioMgr ->
+                runCatching { audioMgr.activePlaybackConfigurations }
+                    .getOrNull()
+                    ?.let { summarizePlaybackConfigs(it) }
+            }
+            val recordingSummary = mgr?.let { audioMgr ->
+                runCatching { audioMgr.activeRecordingConfigurations }
+                    .getOrNull()
+                    ?.let { summarizeRecordingConfigs(it) }
+            }
+            val btRead = readHeadsetProfileState(appContext)
+            return PlatformAudioSnapshot(
+                audioMode = modeLabel,
+                communicationDevice = commDeviceLabel,
+                activePlaybackSummary = playbackSummary,
+                activeRecordingSummary = recordingSummary,
+                btRead = btRead,
+            )
+        }
+
+        private fun applyPlatformSnapshot(
+            buffer: AudioDebugBuffer,
+            snapshot: PlatformAudioSnapshot,
+            lastDeviceLabel: String?,
+            lastScoState: Int?,
+        ) {
+            buffer.updateLiveStatus { current ->
+                val nextBtState = when (val btRead = snapshot.btRead) {
+                    is BtProfileReadResult.ProfileState -> {
+                        resolveEffectiveBtHeadsetState(
+                            profileState = btRead.state,
+                            currentLabel = current.btHeadsetState,
+                            lastDeviceLabel = lastDeviceLabel,
+                            lastScoState = lastScoState,
+                        ) ?: current.btHeadsetState
+                    }
+                    is BtProfileReadResult.StatusLabel -> btRead.label
+                    BtProfileReadResult.UnavailableRead -> current.btHeadsetState
+                }
+                current.copy(
+                    audioMode = snapshot.audioMode ?: current.audioMode,
+                    communicationDevice = snapshot.communicationDevice ?: current.communicationDevice,
+                    btHeadsetState = nextBtState,
+                    activePlaybackSummary = snapshot.activePlaybackSummary ?: current.activePlaybackSummary,
+                    activeRecordingSummary = snapshot.activeRecordingSummary ?: current.activeRecordingSummary,
+                )
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        private fun readHeadsetProfileState(context: Context): BtProfileReadResult {
+            if (!hasBluetoothConnectPermission(context)) {
+                return BtProfileReadResult.StatusLabel("Permission needed")
+            }
+            val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                ?: return BtProfileReadResult.UnavailableRead
+            val adapter = btManager.adapter ?: return BtProfileReadResult.StatusLabel("Unavailable")
+            val state = runCatching { adapter.getProfileConnectionState(BluetoothProfile.HEADSET) }
+                .getOrNull() ?: return BtProfileReadResult.UnavailableRead
+            return BtProfileReadResult.ProfileState(state)
+        }
+
+        private fun hasBluetoothConnectPermission(context: Context): Boolean {
+            return Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        private fun summarizePlaybackConfigs(configs: List<AudioPlaybackConfiguration>): String {
+            if (configs.isEmpty()) return "Idle"
+            return configs.joinToString("; ") { config ->
+                val attrs = config.audioAttributes
+                val usage = audioUsageName(attrs.usage)
+                val content = audioContentTypeName(attrs.contentType)
+                val deviceLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    Api31PlaybackHelper.getAudioDeviceInfo(config)?.let { " -> ${formatAudioDevice(it)}" } ?: ""
+                } else {
+                    ""
+                }
+                "$usage/$content$deviceLabel"
+            }
+        }
+
+        private fun summarizeRecordingConfigs(configs: List<AudioRecordingConfiguration>): String {
+            if (configs.isEmpty()) return "Idle"
+            return configs.joinToString("; ") { config ->
+                val clientSrc = audioSourceName(config.clientAudioSource)
+                val activeSrc = audioSourceName(config.audioSource)
+                val dev = config.audioDevice?.let { formatAudioDevice(it) } ?: "Unknown"
+                val silenced = if (config.isClientSilenced) " [SILENCED]" else ""
+                "$clientSrc(actual=$activeSrc) @ $dev$silenced"
+            }
+        }
+
+        private fun formatAudioDevice(device: AudioDeviceInfo?): String {
+            if (device == null) return "None"
+            val typeLabel = audioDeviceTypeName(device.type)
+            val product = device.productName?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            return if (product != null) "$typeLabel ($product)" else typeLabel
+        }
+
+        private fun keyActionLabel(action: Int): String = when (action) {
+            KeyEvent.ACTION_DOWN -> "DOWN"
+            KeyEvent.ACTION_UP -> "UP"
+            @Suppress("DEPRECATION")
+            KeyEvent.ACTION_MULTIPLE -> "MULTIPLE"
+            else -> "ACTION($action)"
+        }
 
         private fun btProfileStateName(state: Int): String = when (state) {
             BluetoothProfile.STATE_DISCONNECTED -> "DISCONNECTED"

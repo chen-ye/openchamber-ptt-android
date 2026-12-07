@@ -1839,4 +1839,211 @@ class TtsPlayerTest {
         assertEquals(TtsPlaybackResult.COMPLETED, r2)
         assertEquals(listOf("start:m2", "reset:m2", "start:m2"), events.toList())
     }
+
+    @Test
+    fun `unexpected speaker CancellationException while generation active triggers fallback or TtsException instead of stranding SPEAKING_TTS`() =
+        runTest {
+            val events = CopyOnWriteArrayList<String>()
+            val unexpectedStopMlKit = object : SystemTtsSpeaker {
+                override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) = Unit
+                override suspend fun speak(
+                    text: String,
+                    preferredVoiceName: String?,
+                    useCommunicationUsage: Boolean,
+                    onPlaybackStarted: (() -> Unit)?,
+                ) {
+                    onPlaybackStarted?.invoke()
+                    throw CancellationException("ML Kit GenAI TTS stopped")
+                }
+                override fun stop() = Unit
+                override fun shutdown() = Unit
+            }
+            val unexpectedStopSystem = object : SystemTtsSpeaker {
+                override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) = Unit
+                override suspend fun speak(
+                    text: String,
+                    preferredVoiceName: String?,
+                    useCommunicationUsage: Boolean,
+                    onPlaybackStarted: (() -> Unit)?,
+                ) {
+                    onPlaybackStarted?.invoke()
+                    throw CancellationException("Android TextToSpeech utterance stopped")
+                }
+                override fun stop() = Unit
+                override fun shutdown() = Unit
+            }
+            val succeedingSystem = object : SystemTtsSpeaker {
+                override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) = Unit
+                override suspend fun speak(
+                    text: String,
+                    preferredVoiceName: String?,
+                    useCommunicationUsage: Boolean,
+                    onPlaybackStarted: (() -> Unit)?,
+                ) {
+                    onPlaybackStarted?.invoke()
+                }
+                override fun stop() = Unit
+                override fun shutdown() = Unit
+            }
+            val fakeTrack = object : PcmTrackPlayer {
+                override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
+                override fun stopNow() = Unit
+            }
+
+            // 1. Unexpected ML Kit Status.STOP while generation active resets audible state and falls back to Android System
+            val p1 = TtsPlayer(
+                ttsClient = TtsClient(OpenChamberHttp.createClient()),
+                pcmPlayerFactory = { fakeTrack },
+                systemTtsSpeaker = succeedingSystem,
+                mlKitTtsSpeaker = unexpectedStopMlKit,
+                ioDispatcher = Dispatchers.Unconfined,
+                pipelineProvider = {
+                    listOf(
+                        TtsEngineOption(TtsEngine.MLKIT_GENAI, enabled = true),
+                        TtsEngineOption(TtsEngine.ANDROID_SYSTEM, enabled = true),
+                    )
+                },
+                inputModeProvider = { TtsInputMode.RAW },
+            )
+            val r1 = p1.speakWithResult(
+                serverUrl = "http://localhost:4096",
+                text = "Fallback on unexpected stop",
+                messageId = "m-stop",
+                onAudibleStart = { id, _ -> events += "start:$id" },
+                onAudibleReset = { id -> events += "reset:$id" },
+            )
+            assertEquals(TtsPlaybackResult.COMPLETED, r1)
+            assertEquals(listOf("start:m-stop", "reset:m-stop", "start:m-stop"), events.toList())
+
+            // 2. When NO fallback engine succeeds, unexpected OS onStop throws TtsException instead of returning ABORTED
+            val p2 = TtsPlayer(
+                ttsClient = TtsClient(OpenChamberHttp.createClient()),
+                pcmPlayerFactory = { fakeTrack },
+                systemTtsSpeaker = unexpectedStopSystem,
+                ioDispatcher = Dispatchers.Unconfined,
+                pipelineProvider = { listOf(TtsEngineOption(TtsEngine.ANDROID_SYSTEM, enabled = true)) },
+                inputModeProvider = { TtsInputMode.RAW },
+            )
+            var caught: TtsException? = null
+            try {
+                p2.speakWithResult(serverUrl = "http://localhost:4096", text = "No fallback left")
+            } catch (ex: TtsException) {
+                caught = ex
+            }
+            assertTrue("Expected TtsException on exhausted unexpected stop", caught != null)
+            assertTrue(caught!!.message.orEmpty().contains("Android TextToSpeech utterance stopped"))
+
+            // 3. Explicit barge-in TtsPlayer.stop() STILL returns ABORTED without triggering fallback
+            val started = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val fallbackCalled = AtomicBoolean(false)
+            val blockingMlKit = object : SystemTtsSpeaker {
+                override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) = Unit
+                override suspend fun speak(
+                    text: String,
+                    preferredVoiceName: String?,
+                    useCommunicationUsage: Boolean,
+                    onPlaybackStarted: (() -> Unit)?,
+                ) {
+                    onPlaybackStarted?.invoke()
+                    started.complete(Unit)
+                    gate.await()
+                }
+                override fun stop() {
+                    gate.cancel(CancellationException("ML Kit GenAI TTS stopped"))
+                }
+                override fun shutdown() = Unit
+            }
+            val trackingSystem = object : SystemTtsSpeaker {
+                override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) {
+                    fallbackCalled.set(true)
+                }
+                override fun stop() = Unit
+                override fun shutdown() = Unit
+            }
+            val p3 = TtsPlayer(
+                ttsClient = TtsClient(OpenChamberHttp.createClient()),
+                pcmPlayerFactory = { fakeTrack },
+                systemTtsSpeaker = trackingSystem,
+                mlKitTtsSpeaker = blockingMlKit,
+                ioDispatcher = Dispatchers.Unconfined,
+                pipelineProvider = {
+                    listOf(
+                        TtsEngineOption(TtsEngine.MLKIT_GENAI, enabled = true),
+                        TtsEngineOption(TtsEngine.ANDROID_SYSTEM, enabled = true),
+                    )
+                },
+                inputModeProvider = { TtsInputMode.RAW },
+            )
+            val bargeInJob = async {
+                p3.speakWithResult(serverUrl = "http://localhost:4096", text = "User stops this")
+            }
+            started.await()
+            p3.stop()
+            assertEquals(TtsPlaybackResult.ABORTED, bargeInJob.await())
+            assertFalse(fallbackCalled.get())
+        }
+
+    @Test
+    fun `localVoiceNamesFrom excludes network-required voices and cold-start on-device speaker warms distinct role voices`() =
+        runTest {
+            val summaries = listOf(
+                SystemTtsVoiceSummary("en-us-local-a", "a (en-US)", "en-US", isNetworkRequired = false),
+                SystemTtsVoiceSummary("en-us-net-1", "net1 (en-US)", "en-US", isNetworkRequired = true),
+                SystemTtsVoiceSummary("en-us-local-b", "b (en-US)", "en-US", isNetworkRequired = false),
+                SystemTtsVoiceSummary("en-us-local-a", "a dup (en-US)", "en-US", isNetworkRequired = false),
+                SystemTtsVoiceSummary("en-us-local-c", "c (en-US)", "en-US", isNetworkRequired = false),
+            )
+            assertEquals(
+                listOf("en-us-local-a", "en-us-local-b", "en-us-local-c"),
+                TtsPlayer.localVoiceNamesFrom(summaries),
+            )
+
+            // Cold-start speaker starts with empty availableVoices and populates on warmAvailableVoices()
+            val warmCalls = AtomicInteger(0)
+            val spokenVoices = mutableListOf<String?>()
+            val coldSystemSpeaker = object : SystemTtsSpeaker {
+                private var voices: List<String> = emptyList()
+                override val availableVoices: List<String>
+                    get() = voices
+
+                override suspend fun warmAvailableVoices(): List<String> {
+                    warmCalls.incrementAndGet()
+                    voices = TtsPlayer.localVoiceNamesFrom(summaries)
+                    return voices
+                }
+
+                override suspend fun speak(
+                    text: String,
+                    preferredVoiceName: String?,
+                    useCommunicationUsage: Boolean,
+                ) {
+                    spokenVoices += preferredVoiceName
+                }
+
+                override fun stop() = Unit
+                override fun shutdown() = Unit
+            }
+            val fakeTrack = object : PcmTrackPlayer {
+                override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
+                override fun stopNow() = Unit
+            }
+
+            val player = TtsPlayer(
+                ttsClient = TtsClient(OpenChamberHttp.createClient()),
+                pcmPlayerFactory = { fakeTrack },
+                systemTtsSpeaker = coldSystemSpeaker,
+                ioDispatcher = Dispatchers.Unconfined,
+                pipelineProvider = { listOf(TtsEngineOption(TtsEngine.ANDROID_SYSTEM, enabled = true)) },
+                inputModeProvider = { TtsInputMode.RAW },
+            )
+
+            // Even on the very first cold-start OPERATOR turn, warmAvailableVoices runs so OPERATOR gets local-b (not default/local-a)
+            player.speak("http://localhost:4096", "Operator note", role = VoiceRole.OPERATOR)
+            player.speak("http://localhost:4096", "Agent reply", role = VoiceRole.AGENT)
+            player.speak("http://localhost:4096", "Cue phrase", role = VoiceRole.CUE)
+
+            assertEquals(1, warmCalls.get())
+            assertEquals(listOf("en-us-local-b", "en-us-local-a", "en-us-local-c"), spokenVoices)
+        }
 }

@@ -1,5 +1,7 @@
 package com.openchamber.ptt.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.SystemClock
 import android.provider.Settings
@@ -56,7 +58,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -66,7 +67,6 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -179,6 +179,15 @@ internal fun shouldAnimateMotion(context: Context): Boolean {
             1f,
         ) != 0f
     }.getOrDefault(true)
+}
+
+internal fun copyPlainTextToClipboard(
+    context: Context,
+    label: String,
+    text: String,
+) {
+    context.getSystemService(ClipboardManager::class.java)
+        ?.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
 @Composable
@@ -790,6 +799,7 @@ internal fun PermissionWarningBanner(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError,
                     ),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_open_in_new),
@@ -802,6 +812,7 @@ internal fun PermissionWarningBanner(
                 OutlinedButton(
                     onClick = onReArm,
                     enabled = canReArm,
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Re-Arm")
                 }
@@ -1061,8 +1072,6 @@ internal fun TurnTranscriptPanel(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 val panelContext = LocalContext.current
-                @Suppress("DEPRECATION")
-                val clipboardManager = LocalClipboardManager.current
 
                 if (inspectable.size <= 1 && unreadQueue.isEmpty()) {
                     Row(
@@ -1084,7 +1093,7 @@ internal fun TurnTranscriptPanel(
                             ) {
                                 IconButton(
                                     onClick = {
-                                        clipboardManager.setText(AnnotatedString(replyText))
+                                        copyPlainTextToClipboard(panelContext, "OpenChamber reply", replyText)
                                         Toast.makeText(panelContext, "Copied reply", Toast.LENGTH_SHORT).show()
                                     },
                                 ) {
@@ -1189,7 +1198,7 @@ internal fun TurnTranscriptPanel(
                             if (replyText != null) {
                                 IconButton(
                                     onClick = {
-                                        clipboardManager.setText(AnnotatedString(replyText))
+                                        copyPlainTextToClipboard(panelContext, "OpenChamber reply", replyText)
                                         Toast.makeText(panelContext, "Copied reply", Toast.LENGTH_SHORT).show()
                                     },
                                     modifier = Modifier.align(Alignment.CenterVertically),

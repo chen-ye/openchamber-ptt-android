@@ -232,4 +232,47 @@ class TtsCacheTest {
             cache.close()
         }
     }
+
+    @Test
+    fun `singleFlight coalesces concurrent callers arriving before LAZY deferred starts`() = runBlocking {
+        val root = tempFolder.newFolder("tts_singleflight_lazy")
+        val creatorPausedBeforeStart = CountDownLatch(1)
+        val allowCreatorProceed = CountDownLatch(1)
+        val cache = TtsCache(
+            rootDir = root,
+            ioDispatcher = Dispatchers.IO,
+            onBeforeSingleFlightStart = {
+                creatorPausedBeforeStart.countDown()
+                allowCreatorProceed.await(3, TimeUnit.SECONDS)
+            },
+        )
+        try {
+            val executions = AtomicInteger(0)
+            val caller1 = async(Dispatchers.IO) {
+                cache.singleFlight("lazy_key") {
+                    executions.incrementAndGet()
+                    "creator_result"
+                }
+            }
+
+            // Pause creator strictly after LAZY deferred insertion and BEFORE deferred.start()
+            assertTrue(creatorPausedBeforeStart.await(3, TimeUnit.SECONDS))
+
+            val caller2 = async(Dispatchers.IO) {
+                cache.singleFlight("lazy_key") {
+                    executions.incrementAndGet()
+                    "second_caller_should_not_run"
+                }
+            }
+
+            // Caller 2 joins the unstarted LAZY flight and drives it to completion
+            assertEquals("creator_result", caller2.await())
+            allowCreatorProceed.countDown()
+            assertEquals("creator_result", caller1.await())
+            assertEquals(1, executions.get())
+        } finally {
+            allowCreatorProceed.countDown()
+            cache.close()
+        }
+    }
 }

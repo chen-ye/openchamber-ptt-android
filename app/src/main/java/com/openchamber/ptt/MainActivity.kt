@@ -7,8 +7,10 @@ import android.content.ServiceConnection
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -61,16 +64,16 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openchamber.ptt.auth.AuthClient
 import com.openchamber.ptt.bubble.BubbleAvailability
 import com.openchamber.ptt.bubble.BubbleHelper
+import com.openchamber.ptt.diagnostics.AudioDebugRegistry
+import com.openchamber.ptt.diagnostics.AudioPlatformDiagnosticMonitor
 import com.openchamber.ptt.logging.VoiceUxLogger
 import com.openchamber.ptt.network.OpenChamberHttp
 import com.openchamber.ptt.service.BluetoothCaptureMode
@@ -82,6 +85,7 @@ import com.openchamber.ptt.tts.SttEngine
 import com.openchamber.ptt.tts.TtsClient
 import com.openchamber.ptt.tts.TtsInputMode
 import com.openchamber.ptt.tts.VoiceRole
+import com.openchamber.ptt.ui.AudioDebugScreen
 import com.openchamber.ptt.ui.HeroPttControl
 import com.openchamber.ptt.ui.PermissionCheckRow
 import com.openchamber.ptt.ui.PermissionStatusSnapshot
@@ -97,6 +101,7 @@ import com.openchamber.ptt.ui.TurnTranscriptPanel
 import com.openchamber.ptt.ui.VoiceCockpitSheets
 import com.openchamber.ptt.ui.VoicePickerScreen
 import com.openchamber.ptt.ui.VoiceUxLogScreen
+import com.openchamber.ptt.ui.copyPlainTextToClipboard
 import com.openchamber.ptt.ui.launchBatteryOptimizationSettings
 import com.openchamber.ptt.ui.rememberVoiceCockpitState
 import com.openchamber.ptt.ui.theme.OpenChamberPttTheme
@@ -112,6 +117,7 @@ class MainActivity : ComponentActivity() {
     private var boundService by mutableStateOf<PttForegroundService?>(null)
     private var isServiceBound = false
     private var pendingSettingsSection by mutableStateOf<SettingsSection?>(null)
+    private var isViewingAudioDebug: Boolean = false
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -130,7 +136,7 @@ class MainActivity : ComponentActivity() {
         consumeIntentExtras(intent)
 
         val appContext = applicationContext
-        val tokenStore = TokenStore(appContext)
+        val tokenStore = TokenStore.getInstance(appContext)
         val httpClient = OpenChamberHttp.createClient(
             tokenForUrlProvider = { url -> tokenStore.getTokenForUrl(url) },
         )
@@ -152,6 +158,7 @@ class MainActivity : ComponentActivity() {
                         boundService = boundService,
                         pendingSettingsSection = pendingSettingsSection,
                         onConsumePendingSettingsSection = { pendingSettingsSection = null },
+                        onViewingAudioDebugChanged = { isViewingAudioDebug = it },
                     )
                 }
             }
@@ -179,12 +186,29 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (!isChangingConfigurations) {
+            boundService?.stopVoicePreview()
+        }
         if (isServiceBound) {
             runCatching { unbindService(serviceConnection) }
             isServiceBound = false
         }
         boundService = null
         super.onStop()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (isViewingAudioDebug && event != null) {
+            AudioPlatformDiagnosticMonitor.recordForegroundKeyEvent(event)
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (isViewingAudioDebug && event != null) {
+            AudioPlatformDiagnosticMonitor.recordForegroundKeyEvent(event)
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     companion object {
@@ -201,6 +225,7 @@ private sealed interface MainRoute {
         val openedFromSettings: Boolean = false,
     ) : MainRoute
     data object VoiceUxLog : MainRoute
+    data object AudioDebug : MainRoute
 }
 
 private val mainRouteStackSaver = listSaver<List<MainRoute>, String>(
@@ -211,6 +236,7 @@ private val mainRouteStackSaver = listSaver<List<MainRoute>, String>(
                 MainRoute.Settings -> "settings"
                 is MainRoute.VoicePicker -> "voice:${route.initialRole.name}:${if (route.openedFromSettings) 1 else 0}"
                 MainRoute.VoiceUxLog -> "telemetry"
+                MainRoute.AudioDebug -> "audio_debug"
             }
         }
     },
@@ -220,6 +246,7 @@ private val mainRouteStackSaver = listSaver<List<MainRoute>, String>(
                 item == "cockpit" -> MainRoute.Cockpit
                 item == "settings" -> MainRoute.Settings
                 item == "telemetry" -> MainRoute.VoiceUxLog
+                item == "audio_debug" -> MainRoute.AudioDebug
                 item.startsWith("voice:") -> {
                     val parts = item.split(":")
                     val role = parts.getOrNull(1)?.let { r ->
@@ -244,6 +271,7 @@ private fun OpenChamberPttScreen(
     boundService: PttForegroundService?,
     pendingSettingsSection: SettingsSection? = null,
     onConsumePendingSettingsSection: () -> Unit = {},
+    onViewingAudioDebugChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -281,6 +309,16 @@ private fun OpenChamberPttScreen(
     var settingsSection by rememberSaveable { mutableStateOf(SettingsSection.CONTROLS) }
     val routeStateHolder = rememberSaveableStateHolder()
     val currentRoute = routeStack.lastOrNull() ?: MainRoute.Cockpit
+    val viewingAudioDebug = currentRoute == MainRoute.AudioDebug
+
+    DisposableEffect(viewingAudioDebug) {
+        onViewingAudioDebugChanged(viewingAudioDebug)
+        onDispose {
+            if (viewingAudioDebug) {
+                onViewingAudioDebugChanged(false)
+            }
+        }
+    }
 
     fun openSettingsRoute(section: SettingsSection, addServerOpen: Boolean = false) {
         settingsSection = section
@@ -371,6 +409,9 @@ private fun OpenChamberPttScreen(
             MainRoute.VoiceUxLog -> {
                 refreshTelemetrySummary()
             }
+            MainRoute.AudioDebug -> {
+                AudioPlatformDiagnosticMonitor.refreshSnapshot(context)
+            }
             MainRoute.Cockpit -> Unit
         }
     }
@@ -449,32 +490,19 @@ private fun OpenChamberPttScreen(
         val snapshot = cockpit.permissionSnapshot
         when (snapshot.bubbleAvailability) {
             BubbleAvailability.AVAILABLE -> {
-                val focused = cockpit.focusedResponse
-                val triggerPrompt = focused?.let { item ->
-                    val label = item.triggerLabel?.trim()?.takeIf { it.isNotEmpty() }
-                    val text = item.triggerText?.trim()?.takeIf { it.isNotEmpty() }
-                    when {
-                        label != null && text != null -> "$label: $text"
-                        text != null -> text
-                        label != null -> label
-                        else -> null
-                    }
-                }
-                val bubblePrompt = cockpit.lastTranscript?.takeIf { it.isNotBlank() } ?: triggerPrompt
-                val rawReply = cockpit.lastReply?.takeIf { it.isNotBlank() }
-                    ?: focused?.assistantText?.takeIf { it.isNotBlank() }
-                val unreadCount = cockpit.unreadCount
-                val bubbleReply = when {
-                    unreadCount > 0 && rawReply != null -> "$unreadCount unread · $rawReply"
-                    unreadCount > 0 -> "$unreadCount unread"
-                    else -> rawReply
-                }
+                val bubble = BubbleHelper.formatBubbleContent(
+                    sessionTitle = cockpit.pinnedSession?.title,
+                    statusSummary = cockpit.statusText,
+                    feed = cockpit.responseFeed,
+                    userTranscript = cockpit.lastTranscript,
+                    lastReply = cockpit.lastReply,
+                )
                 val ok = BubbleHelper.showOrUpdateBubble(
                     context = context,
-                    sessionTitle = cockpit.pinnedSession?.title ?: "OpenChamber Voice",
-                    statusSummary = cockpit.statusText,
-                    userPrompt = bubblePrompt,
-                    agentReply = bubbleReply,
+                    sessionTitle = bubble.sessionTitle,
+                    statusSummary = bubble.statusSummary,
+                    userPrompt = bubble.userPrompt,
+                    agentReply = bubble.agentReply,
                     autoExpand = true,
                 )
                 if (!ok) {
@@ -522,6 +550,7 @@ private fun OpenChamberPttScreen(
         MainRoute.Settings -> "settings"
         is MainRoute.VoicePicker -> "voice_${currentRoute.initialRole.name}_${currentRoute.openedFromSettings}"
         MainRoute.VoiceUxLog -> "telemetry"
+        MainRoute.AudioDebug -> "audio_debug"
     }
 
     routeStateHolder.SaveableStateProvider(key = routeKey) {
@@ -646,7 +675,7 @@ private fun OpenChamberPttScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                val headsetMicLabel = if (cockpit.pinSco &&
+                                val headsetMicLabel = if (cockpit.useBluetoothMic &&
                                     cockpit.bluetoothCaptureMode == BluetoothCaptureMode.TELECOM_HFP
                                 ) {
                                     "Headset mic · Call"
@@ -654,8 +683,9 @@ private fun OpenChamberPttScreen(
                                     "Headset mic"
                                 }
                                 FilterChip(
-                                    selected = cockpit.pinSco,
-                                    onClick = { cockpit.togglePinSco() },
+                                    selected = cockpit.useBluetoothMic,
+                                    onClick = { cockpit.toggleUseBluetoothMic() },
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     label = { Text(headsetMicLabel) },
                                     leadingIcon = {
                                         Icon(
@@ -667,14 +697,8 @@ private fun OpenChamberPttScreen(
                                 )
 
                                 AssistChip(
-                                    onClick = {
-                                        pushRoute(
-                                            MainRoute.VoicePicker(
-                                                initialRole = VoiceRole.AGENT,
-                                                openedFromSettings = false,
-                                            ),
-                                        )
-                                    },
+                                    onClick = { cockpit.openVoicePicker() },
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     label = {
                                         Text(
                                             text = cockpit.activeVoiceChipLabel,
@@ -694,6 +718,7 @@ private fun OpenChamberPttScreen(
                                 if (cockpit.pttState != PttState.DISARMED) {
                                     AssistChip(
                                         onClick = { cockpit.disarmPtt() },
+                                        modifier = Modifier.heightIn(min = 48.dp),
                                         label = { Text("Disarm") },
                                         leadingIcon = {
                                             Icon(
@@ -892,6 +917,7 @@ private fun OpenChamberPttScreen(
                     roleVoiceProfiles = cockpit.roleVoiceProfiles,
                     availableGeminiVoiceIds = cockpit.availableGeminiVoiceIds,
                     availableMlKitVoiceNames = cockpit.availableMlKitVoiceNames,
+                    availableLocalSystemVoices = cockpit.localSystemVoiceNames,
                     systemVoiceLabels = cockpit.systemVoiceLabels,
                     ttsCacheStats = cockpit.ttsCacheStats,
                     onClearTtsCache = {
@@ -978,14 +1004,14 @@ private fun OpenChamberPttScreen(
                         pushRoute(MainRoute.VoiceUxLog)
                     },
                     onOpenAudioDebug = {
-                        context.startActivity(Intent(context, AudioDebugActivity::class.java))
+                        pushRoute(MainRoute.AudioDebug)
                     },
                     controlScheme = cockpit.controlSchemeConfig,
                     onApplyControlPreset = { preset ->
                         cockpit.applyControlPreset(preset)
                     },
-                    onTogglePinBluetoothSco = { enabled ->
-                        cockpit.setPinSco(enabled)
+                    onToggleUseBluetoothMic = { enabled ->
+                        cockpit.setUseBluetoothMic(enabled)
                     },
                     onSelectBluetoothCaptureMode = { mode ->
                         cockpit.selectBluetoothCaptureMode(mode)
@@ -1040,6 +1066,7 @@ private fun OpenChamberPttScreen(
                     },
                     onSelectOpenAiVoice = { role, voiceId -> cockpit.selectRoleOpenAiVoice(role, voiceId) },
                     systemVoices = cockpit.systemVoices,
+                    localSystemVoiceNames = cockpit.localSystemVoiceNames,
                     isLoadingSystemVoices = cockpit.isLoadingSystemVoices,
                     onRefreshSystemVoices = { cockpit.refreshSystemVoices() },
                     onSelectSystemVoice = { role, voiceName -> cockpit.selectRoleSystemVoice(role, voiceName) },
@@ -1066,8 +1093,6 @@ private fun OpenChamberPttScreen(
             }
 
             MainRoute.VoiceUxLog -> {
-                @Suppress("DEPRECATION")
-                val clipboardManager = LocalClipboardManager.current
                 VoiceUxLogScreen(
                     summary = uxSummary,
                     onRefresh = { refreshTelemetrySummary() },
@@ -1075,7 +1100,7 @@ private fun OpenChamberPttScreen(
                         scope.launch(Dispatchers.IO) {
                             val jsonl = boundService?.exportVoiceUxLog() ?: fallbackUxLogger.exportJsonl()
                             withContext(Dispatchers.Main) {
-                                clipboardManager.setText(AnnotatedString(jsonl))
+                                copyPlainTextToClipboard(context, "OpenChamber Voice UX JSONL", jsonl)
                                 Toast.makeText(context, "Copied Voice UX JSONL log", Toast.LENGTH_SHORT).show()
                             }
                         }
@@ -1089,6 +1114,15 @@ private fun OpenChamberPttScreen(
                             }
                         }
                     },
+                    onNavigateBack = { popRoute() },
+                )
+            }
+
+            MainRoute.AudioDebug -> {
+                BackHandler(onBack = { popRoute() })
+                AudioDebugScreen(
+                    buffer = AudioDebugRegistry.shared,
+                    onRefresh = { AudioPlatformDiagnosticMonitor.refreshSnapshot(context) },
                     onNavigateBack = { popRoute() },
                 )
             }
@@ -1114,7 +1148,6 @@ private fun OpenChamberPttScreen(
         onOpenSettings = {
             openSettingsRoute(SettingsSection.VOICE, addServerOpen = false)
         },
-        includeVoicePickerSheet = false,
     )
 }
 
@@ -1231,12 +1264,18 @@ private fun SetupFlowContent(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             if (!snapshot.allRuntimeGranted) {
-                                Button(onClick = onRequestPermissions) {
+                                Button(
+                                    onClick = onRequestPermissions,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
                                     Text("Grant Permissions")
                                 }
                             }
                             if (!snapshot.isIgnoringBatteryOptimizations) {
-                                OutlinedButton(onClick = onRequestBatteryExemption) {
+                                OutlinedButton(
+                                    onClick = onRequestBatteryExemption,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
                                     Text("Battery Exempt")
                                 }
                             }

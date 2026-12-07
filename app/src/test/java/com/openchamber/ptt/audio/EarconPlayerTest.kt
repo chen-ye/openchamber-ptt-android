@@ -25,11 +25,16 @@ class EarconPlayerTest {
     fun `JVM fallback synthesizes non-empty PCM16 clips for all cues and stops after release`() {
         val played = CopyOnWriteArrayList<Pair<Earcon, EarconPlayer.DecodedClip>>()
         val latch = CountDownLatch(Earcon.entries.size)
+        val isReleased = AtomicBoolean(false)
+        val afterReleaseLatch = CountDownLatch(1)
         val player = EarconPlayer(
             context = null,
             clipObserver = { earcon, clip ->
                 played.add(earcon to clip)
                 latch.countDown()
+                if (isReleased.get()) {
+                    afterReleaseLatch.countDown()
+                }
             },
         )
         try {
@@ -51,9 +56,13 @@ class EarconPlayerTest {
         }
 
         // Calls after release are ignored cleanly
+        isReleased.set(true)
         val afterReleaseCount = played.size
         player.play(Earcon.ARMED)
-        Thread.sleep(50L)
+        assertFalse(
+            "Expected clipObserver not to fire after release",
+            afterReleaseLatch.await(50, TimeUnit.MILLISECONDS),
+        )
         assertEquals(afterReleaseCount, played.size)
         assertNotNull(EarconPlayer.toneSpecFor(Earcon.ARMED))
     }

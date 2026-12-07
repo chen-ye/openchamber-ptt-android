@@ -204,7 +204,7 @@ class PttForegroundServiceHelpersTest {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
             PttForegroundService.resolveForegroundServiceType(
                 state = PttState.DISARMED,
-                promotedForStandaloneTts = false,
+                isStandalonePlayback = false,
                 hasRecordAudioPermission = true,
                 sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
             ),
@@ -213,7 +213,7 @@ class PttForegroundServiceHelpersTest {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
             PttForegroundService.resolveForegroundServiceType(
                 state = PttState.SPEAKING_TTS,
-                promotedForStandaloneTts = true,
+                isStandalonePlayback = true,
                 hasRecordAudioPermission = true,
                 sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
             ),
@@ -222,7 +222,7 @@ class PttForegroundServiceHelpersTest {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
             PttForegroundService.resolveForegroundServiceType(
                 state = PttState.RECORDING,
-                promotedForStandaloneTts = false,
+                isStandalonePlayback = false,
                 hasRecordAudioPermission = true,
                 sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
             ),
@@ -231,11 +231,41 @@ class PttForegroundServiceHelpersTest {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
             PttForegroundService.resolveForegroundServiceType(
                 state = PttState.ARMED_IDLE,
-                promotedForStandaloneTts = false,
+                isStandalonePlayback = false,
                 hasRecordAudioPermission = false,
                 sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
             ),
         )
+    }
+
+    @Test
+    fun `arm during standalone SPEAKING_TTS preserves isStandalonePlayback and MEDIA_PLAYBACK-only FGS type`() {
+        val stateMachine = PttStateMachine()
+        val started = stateMachine.dispatch(PttEvent.PlayLastReply)
+        assertEquals(PttState.SPEAKING_TTS, started.current)
+        assertTrue(started.isStandalonePlayback)
+        assertTrue(stateMachine.isStandalonePlayback)
+
+        val armAttempt = stateMachine.dispatch(PttEvent.Arm(hasPersistedDraft = false))
+        assertEquals(PttState.SPEAKING_TTS, armAttempt.current)
+        assertFalse(armAttempt.changed)
+        assertTrue(armAttempt.isStandalonePlayback)
+        assertTrue(stateMachine.isStandalonePlayback)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            PttForegroundService.resolveForegroundServiceType(
+                state = stateMachine.currentState,
+                isStandalonePlayback = stateMachine.isStandalonePlayback,
+                hasRecordAudioPermission = true,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            ),
+        )
+
+        val stopped = stateMachine.dispatch(PttEvent.SingleTap)
+        assertEquals(PttState.DISARMED, stopped.current)
+        assertFalse(stopped.isStandalonePlayback)
+        assertFalse(stateMachine.isStandalonePlayback)
+        assertTrue(PttEffect.StopStandaloneForeground in stopped.effects)
     }
 
     @Test

@@ -1,12 +1,7 @@
 package com.openchamber.ptt.tts
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
-import android.os.Build
 import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.openchamber.ptt.audio.AudioCodecDecoder
 import com.openchamber.ptt.audio.AudioOutputCoordinator
@@ -25,19 +20,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 enum class TtsPlaybackResult {
     COMPLETED,
@@ -59,6 +48,7 @@ data class SystemTtsVoiceSummary(
 internal interface SystemTtsSpeaker {
     val availableVoices: List<String>
         get() = emptyList()
+    suspend fun warmAvailableVoices(): List<String> = availableVoices
     suspend fun speak(
         text: String,
         preferredVoiceName: String? = null,
@@ -91,6 +81,20 @@ data class TtsSpeakStats(
     val audioCacheHit: Boolean = false,
 )
 
+/**
+ * Serialized multi-engine speech player for cloud (`GEMINI_BRIDGE`, `LOCAL_KOKORO`, `OPENAI_CLOUD`)
+ * and on-device (`MLKIT_GENAI`, `ANDROID_SYSTEM`) TTS output.
+ *
+ * - Serializes concurrent callers fairly on [playbackMutex] with an isolated inner child [Job] and
+ *   monotonic [abortEpoch] so [stop] returns [TtsPlaybackResult.ABORTED] without cancelling caller
+ *   parent coroutines.
+ * - Coordinates cue draining, cold-A2DP TPDF dither pre-roll, and slow-synthesis latency bridges
+ *   (450 ms delay + 200 ms comfort-dither keep-alive chunks capped at 12 s) via
+ *   [AudioOutputCoordinator].
+ * - Distinguishes intentional barge-in/caller cancellation from unexpected OS speaker
+ *   `onStop`/`Status.STOP` interruptions so the fallback pipeline can recover instead of stranding
+ *   `SPEAKING_TTS`.
+ */
 class TtsPlayer internal constructor(
     private val ttsClient: TtsClient,
     private val pcmPlayerFactory: () -> PcmTrackPlayer,
@@ -102,10 +106,10 @@ class TtsPlayer internal constructor(
     private val roleProfilesProvider: () -> RoleVoiceProfileMap = { RoleVoiceProfileMap() },
     private val availableGeminiVoicesProvider: () -> List<String> = { emptyList() },
     private val availableMlKitVoicesProvider: () -> List<String> = {
-        (mlKitTtsSpeaker as? MlKitTtsSpeaker)?.availableVoiceNames.orEmpty()
+        mlKitTtsSpeaker?.availableVoices.orEmpty()
     },
     private val availableSystemVoicesProvider: () -> List<String> = {
-        (systemTtsSpeaker as? AndroidTextToSpeechSpeaker)?.availableLocalVoiceNames.orEmpty()
+        systemTtsSpeaker.availableVoices
     },
     private val inputModeProvider: () -> TtsInputMode = { TtsInputMode.SUMMARIZED },
     private val detailLevelProvider: () -> SpokenDetailLevel = { SpokenDetailLevel.BALANCED },
@@ -159,6 +163,12 @@ class TtsPlayer internal constructor(
         latencyBridgeDelayMs = latencyBridgeDelayMs,
         keepAliveSinkPlayer = null,
         onSpokenTextSynthesizedForMessage = onSpokenTextSynthesizedForMessage,
+    )
+
+    private data class EngineAttemptResult(
+        val voiceId: String?,
+        val prerollMs: Int,
+        val audioCacheHit: Boolean,
     )
 
     private val lock = Any()
@@ -303,8 +313,8 @@ class TtsPlayer internal constructor(
                 }
 
                 val geminiVoicePool = availableGeminiVoicesProvider()
-                val mlKitVoicePool = availableMlKitVoicesProvider()
-                val systemVoicePool = availableSystemVoicesProvider()
+                var mlKitVoicePool = availableMlKitVoicesProvider()
+                var systemVoicePool = availableSystemVoicesProvider()
 
                 val failures = mutableListOf<String>()
                 var lastStatusCode: Int? = null
@@ -317,6 +327,11 @@ class TtsPlayer internal constructor(
                 for (option in enabledPipeline) {
                     ensureGenerationActive(myGeneration)
                     val engine = option.engine
+                    if (engine == TtsEngine.MLKIT_GENAI && mlKitVoicePool.isEmpty()) {
+                        mlKitVoicePool = warmSpeakerVoicesSafely(mlKitTtsSpeaker, myGeneration)
+                    } else if (engine == TtsEngine.ANDROID_SYSTEM && systemVoicePool.isEmpty()) {
+                        systemVoicePool = warmSpeakerVoicesSafely(systemTtsSpeaker, myGeneration)
+                    }
                     val resolvedVoice = VoiceRoleResolver.resolveVoiceForEngine(
                         engine = engine,
                         role = role,
@@ -326,176 +341,36 @@ class TtsPlayer internal constructor(
                         availableSystemVoices = systemVoicePool,
                     )
                     var audibleStartedForAttempt = false
-                    val success = try {
-                        when (engine) {
-                            TtsEngine.MLKIT_GENAI -> {
-                                val speaker = mlKitTtsSpeaker
-                                    ?: throw TtsException(message = "ML Kit GenAI TTS speaker not configured")
-                                ensureGenerationActive(myGeneration)
-                                finishSynthesisBridge()
-                                val prerollMs = audioOutputCoordinator?.awaitCueDrainAndResolvePrerollMs(useComm) ?: 0
-                                ensureGenerationActive(myGeneration)
-                                val routeLabel = if (useComm) "SCO" else "Media"
-                                onStatusEvent("ML Kit GenAI TTS ($routeLabel)")
-                                if (notifySpokenSummary) {
-                                    onSpokenTextSynthesized?.invoke(spokenText)
-                                    onSpokenTextSynthesizedForMessage?.invoke(messageId, spokenText)
-                                }
-                                val estimatedMs = (spokenText.length * 65L).coerceAtLeast(600L)
-                                var playbackStarted = false
-                                try {
-                                    audioOutputCoordinator?.onSpeechPlaybackStarted()
-                                    playbackStarted = true
-                                    if (prerollMs > 0) {
-                                        val wakeupWav = AudioPreroll.createDitheredSilenceWav(
-                                            durationMs = prerollMs,
-                                            sampleRate = ON_DEVICE_PREROLL_SAMPLE_RATE_HZ,
-                                            channels = 1,
-                                        )
-                                        playParsedWav(wakeupWav, myGeneration, useComm)
-                                        ensureGenerationActive(myGeneration)
-                                    }
-                                    speaker.speak(
-                                        text = spokenText,
-                                        preferredVoiceName = resolvedVoice.voiceId,
-                                        useCommunicationUsage = useComm,
-                                        onPlaybackStarted = {
-                                            if (tryMarkAudibleOutputStarted(myGeneration)) {
-                                                audibleStartedForAttempt = true
-                                                onAudibleStart?.invoke(messageId, estimatedMs)
-                                            }
-                                        },
-                                    )
-                                } finally {
-                                    audibleOutputFlag.set(false)
-                                    if (playbackStarted) {
-                                        audioOutputCoordinator?.onSpeechPlaybackFinished()
-                                    }
-                                }
-                                usedVoiceId = resolvedVoice.voiceId
-                                usedPrerollMs = prerollMs
-                                usedAudioCacheHit = false
-                                true
-                            }
-                            TtsEngine.ANDROID_SYSTEM -> {
-                                ensureGenerationActive(myGeneration)
-                                finishSynthesisBridge()
-                                val prerollMs = audioOutputCoordinator?.awaitCueDrainAndResolvePrerollMs(useComm) ?: 0
-                                ensureGenerationActive(myGeneration)
-                                val routeLabel = if (useComm) "SCO" else "Media"
-                                onStatusEvent("Android System TTS ($routeLabel)")
-                                if (notifySpokenSummary) {
-                                    onSpokenTextSynthesized?.invoke(spokenText)
-                                    onSpokenTextSynthesizedForMessage?.invoke(messageId, spokenText)
-                                }
-                                val estimatedMs = (spokenText.length * 65L).coerceAtLeast(600L)
-                                var playbackStarted = false
-                                try {
-                                    audioOutputCoordinator?.onSpeechPlaybackStarted()
-                                    playbackStarted = true
-                                    if (prerollMs > 0) {
-                                        val wakeupWav = AudioPreroll.createDitheredSilenceWav(
-                                            durationMs = prerollMs,
-                                            sampleRate = ON_DEVICE_PREROLL_SAMPLE_RATE_HZ,
-                                            channels = 1,
-                                        )
-                                        playParsedWav(wakeupWav, myGeneration, useComm)
-                                        ensureGenerationActive(myGeneration)
-                                    }
-                                    systemTtsSpeaker.speak(
-                                        text = spokenText,
-                                        preferredVoiceName = resolvedVoice.voiceId,
-                                        useCommunicationUsage = useComm,
-                                        onPlaybackStarted = {
-                                            if (tryMarkAudibleOutputStarted(myGeneration)) {
-                                                audibleStartedForAttempt = true
-                                                onAudibleStart?.invoke(messageId, estimatedMs)
-                                            }
-                                        },
-                                    )
-                                } finally {
-                                    audibleOutputFlag.set(false)
-                                    if (playbackStarted) {
-                                        audioOutputCoordinator?.onSpeechPlaybackFinished()
-                                    }
-                                }
-                                usedVoiceId = resolvedVoice.voiceId
-                                usedPrerollMs = prerollMs
-                                usedAudioCacheHit = false
-                                true
-                            }
-                            TtsEngine.GEMINI_BRIDGE,
-                            TtsEngine.LOCAL_KOKORO,
-                            TtsEngine.OPENAI_CLOUD,
-                            -> {
-                                val engineVoice = resolvedVoice.voiceId ?: when (engine) {
-                                    TtsEngine.OPENAI_CLOUD -> VoicePipelineDefaults.DEFAULT_OPENAI_VOICE
-                                    else -> TtsClient.DEFAULT_TTS_VOICE
-                                }
-                                val synthesized = ttsClient.synthesizeWithEngineDetailed(
-                                    serverUrl = serverUrl,
-                                    text = spokenText,
-                                    voice = engineVoice,
-                                    engine = engine,
-                                    kokoroSpeakerId = resolvedVoice.kokoroSpeakerId,
-                                )
-                                val audio = synthesized.audio
-                                ensureGenerationActive(myGeneration)
-                                val wav = if (isRiffWav(audio.bytes)) {
-                                    WavParser.parse(audio.bytes)
-                                } else {
-                                    withContext(ioDispatcher) {
-                                        ensureGenerationActive(myGeneration)
-                                        encodedAudioDecoder(audio.bytes, audio.contentType)
-                                    }
-                                }
-                                ensureGenerationActive(myGeneration)
-                                finishSynthesisBridge()
-                                val bytesPerSample = (wav.bitsPerSample / 8).coerceAtLeast(1)
-                                val frameBytes = (wav.channels * bytesPerSample).coerceAtLeast(1)
-                                val speechDurationMs = if (wav.sampleRate > 0) {
-                                    (((wav.pcmData.size / frameBytes).toLong() * 1000L) / wav.sampleRate.toLong()).coerceAtLeast(1L)
-                                } else {
-                                    1L
-                                }
-                                val prerollMs = audioOutputCoordinator?.awaitCueDrainAndResolvePrerollMs(useComm) ?: 0
-                                ensureGenerationActive(myGeneration)
-                                val playableWav = AudioPreroll.prependDitheredPreroll(wav, prerollMs)
-                                if (notifySpokenSummary) {
-                                    onSpokenTextSynthesized?.invoke(spokenText)
-                                    onSpokenTextSynthesizedForMessage?.invoke(messageId, spokenText)
-                                }
-                                val routeLabel = if (useComm) "SCO" else "Media"
-                                val durSec = if (wav.sampleRate > 0 && wav.channels > 0 && wav.bitsPerSample > 0) {
-                                    wav.pcmData.size.toDouble() / (wav.sampleRate * wav.channels * (wav.bitsPerSample / 8))
-                                } else {
-                                    0.0
-                                }
-                                onStatusEvent("${engine.title} (${wav.sampleRate}Hz, ${"%.1f".format(durSec)}s, $routeLabel)")
-                                var playbackStarted = false
-                                try {
-                                    audioOutputCoordinator?.onSpeechPlaybackStarted()
-                                    playbackStarted = true
-                                    if (!tryMarkAudibleOutputStarted(myGeneration)) {
-                                        throw CancellationException("TTS stopped")
-                                    }
-                                    audibleStartedForAttempt = true
-                                    onAudibleStart?.invoke(messageId, speechDurationMs)
-                                    playParsedWav(playableWav, myGeneration, useComm)
-                                } finally {
-                                    audibleOutputFlag.set(false)
-                                    if (playbackStarted) {
-                                        audioOutputCoordinator?.onSpeechPlaybackFinished()
-                                    }
-                                }
-                                usedVoiceId = resolvedVoice.voiceId
-                                usedPrerollMs = prerollMs
-                                usedAudioCacheHit = synthesized.cacheHit
-                                true
-                            }
-                        }
+                    val attemptResult = try {
+                        playSingleEngineAttempt(
+                            myGeneration = myGeneration,
+                            serverUrl = serverUrl,
+                            spokenText = spokenText,
+                            engine = engine,
+                            requestedVoiceId = resolvedVoice.voiceId,
+                            kokoroSpeakerId = resolvedVoice.kokoroSpeakerId,
+                            useComm = useComm,
+                            requireServerUrlForCloud = false,
+                            emitStatusEvents = true,
+                            notifySpokenSummary = notifySpokenSummary,
+                            messageId = messageId,
+                            beforePlayback = { finishSynthesisBridge() },
+                            onAudibleMarked = { audibleStartedForAttempt = true },
+                            onAudibleStart = onAudibleStart,
+                        )
                     } catch (ce: CancellationException) {
-                        throw ce
+                        if (!currentCoroutineContext().isActive || isGenerationStopped(myGeneration)) {
+                            throw ce
+                        }
+                        if (audibleStartedForAttempt) {
+                            onAudibleReset?.invoke(messageId)
+                        }
+                        val msg = ce.message?.takeIf { it.isNotBlank() } ?: "TTS speaker stopped unexpectedly"
+                        failures += "${engine.title}: $msg"
+                        runCatching {
+                            Log.w(TAG, "TTS engine ${engine.title} stopped unexpectedly while generation active", ce)
+                        }
+                        null
                     } catch (t: Throwable) {
                         if (audibleStartedForAttempt) {
                             onAudibleReset?.invoke(messageId)
@@ -507,11 +382,14 @@ class TtsPlayer internal constructor(
                         val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
                         failures += "${engine.title}: $msg"
                         runCatching { Log.w(TAG, "TTS engine ${engine.title} failed", t) }
-                        false
+                        null
                     }
-                    if (success) {
+                    if (attemptResult != null) {
                         played = true
                         usedEngine = engine
+                        usedVoiceId = attemptResult.voiceId
+                        usedPrerollMs = attemptResult.prerollMs
+                        usedAudioCacheHit = attemptResult.audioCacheHit
                         break
                     }
                 }
@@ -562,135 +440,30 @@ class TtsPlayer internal constructor(
 
         runSerializedPlaybackSession(onAborted = {}) { myGeneration ->
             val useComm = useCommunicationUsage()
-            var usedVoiceId: String? = voiceId?.trim()?.takeIf { it.isNotEmpty() }
-            var usedPrerollMs = 0
-            var usedAudioCacheHit = false
+            val cleanVoiceId = voiceId?.trim()?.takeIf { it.isNotEmpty() }
 
-            try {
-                when (engine) {
-                    TtsEngine.MLKIT_GENAI -> {
-                        val speaker = mlKitTtsSpeaker
-                            ?: throw TtsException(message = "ML Kit GenAI TTS speaker not configured")
-                        ensureGenerationActive(myGeneration)
-                        val prerollMs = audioOutputCoordinator?.awaitCueDrainAndResolvePrerollMs(useComm) ?: 0
-                        ensureGenerationActive(myGeneration)
-                        var playbackStarted = false
-                        try {
-                            audioOutputCoordinator?.onSpeechPlaybackStarted()
-                            playbackStarted = true
-                            if (prerollMs > 0) {
-                                val wakeupWav = AudioPreroll.createDitheredSilenceWav(
-                                    durationMs = prerollMs,
-                                    sampleRate = ON_DEVICE_PREROLL_SAMPLE_RATE_HZ,
-                                    channels = 1,
-                                )
-                                playParsedWav(wakeupWav, myGeneration, useComm)
-                                ensureGenerationActive(myGeneration)
-                            }
-                            speaker.speak(
-                                text = trimmed,
-                                preferredVoiceName = usedVoiceId,
-                                useCommunicationUsage = useComm,
-                                onPlaybackStarted = {
-                                    tryMarkAudibleOutputStarted(myGeneration)
-                                },
-                            )
-                        } finally {
-                            audibleOutputFlag.set(false)
-                            if (playbackStarted) {
-                                audioOutputCoordinator?.onSpeechPlaybackFinished()
-                            }
-                        }
-                        usedPrerollMs = prerollMs
-                    }
-
-                    TtsEngine.ANDROID_SYSTEM -> {
-                        ensureGenerationActive(myGeneration)
-                        val prerollMs = audioOutputCoordinator?.awaitCueDrainAndResolvePrerollMs(useComm) ?: 0
-                        ensureGenerationActive(myGeneration)
-                        var playbackStarted = false
-                        try {
-                            audioOutputCoordinator?.onSpeechPlaybackStarted()
-                            playbackStarted = true
-                            if (prerollMs > 0) {
-                                val wakeupWav = AudioPreroll.createDitheredSilenceWav(
-                                    durationMs = prerollMs,
-                                    sampleRate = ON_DEVICE_PREROLL_SAMPLE_RATE_HZ,
-                                    channels = 1,
-                                )
-                                playParsedWav(wakeupWav, myGeneration, useComm)
-                                ensureGenerationActive(myGeneration)
-                            }
-                            systemTtsSpeaker.speak(
-                                text = trimmed,
-                                preferredVoiceName = usedVoiceId,
-                                useCommunicationUsage = useComm,
-                                onPlaybackStarted = {
-                                    tryMarkAudibleOutputStarted(myGeneration)
-                                },
-                            )
-                        } finally {
-                            audibleOutputFlag.set(false)
-                            if (playbackStarted) {
-                                audioOutputCoordinator?.onSpeechPlaybackFinished()
-                            }
-                        }
-                        usedPrerollMs = prerollMs
-                    }
-
-                    TtsEngine.GEMINI_BRIDGE,
-                    TtsEngine.LOCAL_KOKORO,
-                    TtsEngine.OPENAI_CLOUD,
-                    -> {
-                        if (serverUrl.isBlank()) {
-                            throw TtsException(message = "Connect to an OpenChamber server to preview ${engine.title}")
-                        }
-                        val engineVoice = usedVoiceId ?: when (engine) {
-                            TtsEngine.OPENAI_CLOUD -> VoicePipelineDefaults.DEFAULT_OPENAI_VOICE
-                            else -> TtsClient.DEFAULT_TTS_VOICE
-                        }
-                        val synthesized = ttsClient.synthesizeWithEngineDetailed(
-                            serverUrl = serverUrl,
-                            text = trimmed,
-                            voice = engineVoice,
-                            engine = engine,
-                            kokoroSpeakerId = kokoroSpeakerId,
-                        )
-                        val audio = synthesized.audio
-                        ensureGenerationActive(myGeneration)
-                        val wav = if (isRiffWav(audio.bytes)) {
-                            WavParser.parse(audio.bytes)
-                        } else {
-                            withContext(ioDispatcher) {
-                                ensureGenerationActive(myGeneration)
-                                encodedAudioDecoder(audio.bytes, audio.contentType)
-                            }
-                        }
-                        ensureGenerationActive(myGeneration)
-                        val prerollMs = audioOutputCoordinator?.awaitCueDrainAndResolvePrerollMs(useComm) ?: 0
-                        ensureGenerationActive(myGeneration)
-                        val playableWav = AudioPreroll.prependDitheredPreroll(wav, prerollMs)
-                        var playbackStarted = false
-                        try {
-                            audioOutputCoordinator?.onSpeechPlaybackStarted()
-                            playbackStarted = true
-                            if (!tryMarkAudibleOutputStarted(myGeneration)) {
-                                throw CancellationException("TTS stopped")
-                            }
-                            playParsedWav(playableWav, myGeneration, useComm)
-                        } finally {
-                            audibleOutputFlag.set(false)
-                            if (playbackStarted) {
-                                audioOutputCoordinator?.onSpeechPlaybackFinished()
-                            }
-                        }
-                        usedVoiceId = if (engine == TtsEngine.LOCAL_KOKORO) null else engineVoice
-                        usedPrerollMs = prerollMs
-                        usedAudioCacheHit = synthesized.cacheHit
-                    }
-                }
+            val attemptResult = try {
+                playSingleEngineAttempt(
+                    myGeneration = myGeneration,
+                    serverUrl = serverUrl,
+                    spokenText = trimmed,
+                    engine = engine,
+                    requestedVoiceId = cleanVoiceId,
+                    kokoroSpeakerId = kokoroSpeakerId,
+                    useComm = useComm,
+                    requireServerUrlForCloud = true,
+                    emitStatusEvents = false,
+                    notifySpokenSummary = false,
+                    messageId = null,
+                )
             } catch (ce: CancellationException) {
-                throw ce
+                if (!currentCoroutineContext().isActive || isGenerationStopped(myGeneration)) {
+                    throw ce
+                }
+                throw TtsException(
+                    message = ce.message?.takeIf { it.isNotBlank() } ?: "${engine.title} stopped unexpectedly",
+                    cause = ce,
+                )
             } catch (t: Throwable) {
                 ensureGenerationActive(myGeneration)
                 throw t
@@ -704,13 +477,187 @@ class TtsPlayer internal constructor(
                     spokenChars = trimmed.length,
                     engine = engine,
                     role = role,
-                    voiceId = usedVoiceId,
+                    voiceId = attemptResult.voiceId,
                     kind = KIND_PREVIEW,
-                    prerollMs = usedPrerollMs,
+                    prerollMs = attemptResult.prerollMs,
                     textCacheHit = false,
-                    audioCacheHit = usedAudioCacheHit,
+                    audioCacheHit = attemptResult.audioCacheHit,
                 ),
             )
+        }
+    }
+
+    private suspend fun playSingleEngineAttempt(
+        myGeneration: Long,
+        serverUrl: String,
+        spokenText: String,
+        engine: TtsEngine,
+        requestedVoiceId: String?,
+        kokoroSpeakerId: Int,
+        useComm: Boolean,
+        requireServerUrlForCloud: Boolean,
+        emitStatusEvents: Boolean,
+        notifySpokenSummary: Boolean,
+        messageId: String?,
+        beforePlayback: (suspend () -> Unit)? = null,
+        onAudibleMarked: (() -> Unit)? = null,
+        onAudibleStart: ((messageId: String?, estimatedDurationMs: Long?) -> Unit)? = null,
+    ): EngineAttemptResult = when (engine) {
+        TtsEngine.MLKIT_GENAI,
+        TtsEngine.ANDROID_SYSTEM,
+        -> {
+            val speaker = if (engine == TtsEngine.MLKIT_GENAI) {
+                mlKitTtsSpeaker
+                    ?: throw TtsException(message = "ML Kit GenAI TTS speaker not configured")
+            } else {
+                systemTtsSpeaker
+            }
+            ensureGenerationActive(myGeneration)
+            beforePlayback?.invoke()
+            val prerollMs = audioOutputCoordinator?.awaitCueDrainAndResolvePrerollMs(useComm) ?: 0
+            ensureGenerationActive(myGeneration)
+            if (emitStatusEvents) {
+                val routeLabel = if (useComm) "SCO" else "Media"
+                onStatusEvent("${engine.title} ($routeLabel)")
+            }
+            if (notifySpokenSummary) {
+                onSpokenTextSynthesized?.invoke(spokenText)
+                onSpokenTextSynthesizedForMessage?.invoke(messageId, spokenText)
+            }
+            val estimatedMs = (spokenText.length * 65L).coerceAtLeast(600L)
+            var playbackStarted = false
+            try {
+                audioOutputCoordinator?.onSpeechPlaybackStarted()
+                playbackStarted = true
+                if (prerollMs > 0) {
+                    val wakeupWav = AudioPreroll.createDitheredSilenceWav(
+                        durationMs = prerollMs,
+                        sampleRate = ON_DEVICE_PREROLL_SAMPLE_RATE_HZ,
+                        channels = 1,
+                    )
+                    playParsedWav(wakeupWav, myGeneration, useComm)
+                    ensureGenerationActive(myGeneration)
+                }
+                speaker.speak(
+                    text = spokenText,
+                    preferredVoiceName = requestedVoiceId,
+                    useCommunicationUsage = useComm,
+                    onPlaybackStarted = {
+                        if (tryMarkAudibleOutputStarted(myGeneration)) {
+                            onAudibleMarked?.invoke()
+                            onAudibleStart?.invoke(messageId, estimatedMs)
+                        }
+                    },
+                )
+            } finally {
+                audibleOutputFlag.set(false)
+                if (playbackStarted) {
+                    audioOutputCoordinator?.onSpeechPlaybackFinished()
+                }
+            }
+            EngineAttemptResult(
+                voiceId = requestedVoiceId,
+                prerollMs = prerollMs,
+                audioCacheHit = false,
+            )
+        }
+
+        TtsEngine.GEMINI_BRIDGE,
+        TtsEngine.LOCAL_KOKORO,
+        TtsEngine.OPENAI_CLOUD,
+        -> {
+            if (requireServerUrlForCloud && serverUrl.isBlank()) {
+                throw TtsException(message = "Connect to an OpenChamber server to preview ${engine.title}")
+            }
+            val engineVoice = requestedVoiceId ?: when (engine) {
+                TtsEngine.OPENAI_CLOUD -> VoicePipelineDefaults.DEFAULT_OPENAI_VOICE
+                else -> TtsClient.DEFAULT_TTS_VOICE
+            }
+            val synthesized = ttsClient.synthesizeWithEngineDetailed(
+                serverUrl = serverUrl,
+                text = spokenText,
+                voice = engineVoice,
+                engine = engine,
+                kokoroSpeakerId = kokoroSpeakerId,
+            )
+            val audio = synthesized.audio
+            ensureGenerationActive(myGeneration)
+            val wav = if (isRiffWav(audio.bytes)) {
+                WavParser.parse(audio.bytes)
+            } else {
+                withContext(ioDispatcher) {
+                    ensureGenerationActive(myGeneration)
+                    encodedAudioDecoder(audio.bytes, audio.contentType)
+                }
+            }
+            ensureGenerationActive(myGeneration)
+            beforePlayback?.invoke()
+            val bytesPerSample = (wav.bitsPerSample / 8).coerceAtLeast(1)
+            val frameBytes = (wav.channels * bytesPerSample).coerceAtLeast(1)
+            val speechDurationMs = if (wav.sampleRate > 0) {
+                (((wav.pcmData.size / frameBytes).toLong() * 1000L) / wav.sampleRate.toLong()).coerceAtLeast(1L)
+            } else {
+                1L
+            }
+            val prerollMs = audioOutputCoordinator?.awaitCueDrainAndResolvePrerollMs(useComm) ?: 0
+            ensureGenerationActive(myGeneration)
+            val playableWav = AudioPreroll.prependDitheredPreroll(wav, prerollMs)
+            if (notifySpokenSummary) {
+                onSpokenTextSynthesized?.invoke(spokenText)
+                onSpokenTextSynthesizedForMessage?.invoke(messageId, spokenText)
+            }
+            if (emitStatusEvents) {
+                val routeLabel = if (useComm) "SCO" else "Media"
+                val durSec = if (wav.sampleRate > 0 && wav.channels > 0 && wav.bitsPerSample > 0) {
+                    wav.pcmData.size.toDouble() / (wav.sampleRate * wav.channels * (wav.bitsPerSample / 8))
+                } else {
+                    0.0
+                }
+                onStatusEvent("${engine.title} (${wav.sampleRate}Hz, ${"%.1f".format(durSec)}s, $routeLabel)")
+            }
+            var playbackStarted = false
+            try {
+                audioOutputCoordinator?.onSpeechPlaybackStarted()
+                playbackStarted = true
+                if (!tryMarkAudibleOutputStarted(myGeneration)) {
+                    throw CancellationException("TTS stopped")
+                }
+                onAudibleMarked?.invoke()
+                onAudibleStart?.invoke(messageId, speechDurationMs)
+                playParsedWav(playableWav, myGeneration, useComm)
+            } finally {
+                audibleOutputFlag.set(false)
+                if (playbackStarted) {
+                    audioOutputCoordinator?.onSpeechPlaybackFinished()
+                }
+            }
+            val reportedVoiceId = if (engine == TtsEngine.LOCAL_KOKORO) {
+                null
+            } else {
+                requestedVoiceId ?: engineVoice
+            }
+            EngineAttemptResult(
+                voiceId = reportedVoiceId,
+                prerollMs = prerollMs,
+                audioCacheHit = synthesized.cacheHit,
+            )
+        }
+    }
+
+    private suspend fun warmSpeakerVoicesSafely(
+        speaker: SystemTtsSpeaker?,
+        myGeneration: Long,
+    ): List<String> {
+        if (speaker == null) return emptyList()
+        return try {
+            speaker.warmAvailableVoices()
+        } catch (ce: CancellationException) {
+            if (!currentCoroutineContext().isActive || isGenerationStopped(myGeneration)) {
+                throw ce
+            }
+            emptyList()
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 
@@ -967,11 +914,13 @@ class TtsPlayer internal constructor(
         }
     }
 
-    private fun ensureGenerationActive(expectedGeneration: Long) {
-        val active = synchronized(lock) {
-            !released && playbackGeneration == expectedGeneration
+    private fun isGenerationStopped(expectedGeneration: Long): Boolean =
+        synchronized(lock) {
+            released || playbackGeneration != expectedGeneration
         }
-        if (!active) {
+
+    private fun ensureGenerationActive(expectedGeneration: Long) {
+        if (isGenerationStopped(expectedGeneration)) {
             throw CancellationException("TTS stopped")
         }
     }
@@ -985,9 +934,11 @@ class TtsPlayer internal constructor(
             }
         }
     }
+
     companion object {
         private const val TAG = "TtsPlayer"
         private const val ON_DEVICE_PREROLL_SAMPLE_RATE_HZ = 24_000
+        private const val MAX_SYSTEM_TTS_VOICES = 30
         const val DEFAULT_LATENCY_BRIDGE_DELAY_MS = 450L
         const val KIND_REPLY = "reply"
         const val KIND_PREVIEW = "preview"
@@ -1007,35 +958,57 @@ class TtsPlayer internal constructor(
                     }
                     val ok = withTimeoutOrNull(5_000L) { ready.await() } ?: false
                     if (!ok) return@withContext emptyList()
-                    val defaultLang = java.util.Locale.getDefault().language
                     val rawVoices = runCatching { engine.voices }.getOrNull().orEmpty()
-                    rawVoices
-                        .filter { v ->
-                            v.locale != null &&
-                                (v.locale.language.equals(defaultLang, ignoreCase = true) ||
-                                    v.locale.language.equals("en", ignoreCase = true))
-                        }
-                        .sortedWith(
-                            compareBy<android.speech.tts.Voice>(
-                                { !it.locale.language.equals(defaultLang, ignoreCase = true) },
-                                { it.isNetworkConnectionRequired },
-                                { it.name },
-                            ),
-                        )
-                        .distinctBy { it.name }
-                        .take(30)
-                        .map { v ->
-                            SystemTtsVoiceSummary(
-                                name = v.name,
-                                label = formatSystemVoiceLabel(v),
-                                localeTag = v.locale?.toLanguageTag().orEmpty(),
-                                isNetworkRequired = v.isNetworkConnectionRequired,
-                            )
-                        }
+                    rankSystemTtsVoices(rawVoices)
                 } finally {
                     runCatching { engine?.shutdown() }
                 }
             }
+
+        /**
+         * Returns the ordered offline (local-only) voice names from [summaries] so UI `Auto`
+         * voice resolution matches the runtime [AndroidTextToSpeechSpeaker] local-voice pool.
+         */
+        fun localVoiceNamesFrom(summaries: List<SystemTtsVoiceSummary>): List<String> =
+            summaries
+                .asSequence()
+                .filter { !it.isNetworkRequired }
+                .mapNotNull { it.name.trim().takeIf(String::isNotEmpty) }
+                .distinct()
+                .toList()
+
+        internal fun rankSystemTtsVoices(
+            voices: Collection<android.speech.tts.Voice>,
+            defaultLang: String = Locale.getDefault().language,
+            limit: Int = MAX_SYSTEM_TTS_VOICES,
+        ): List<SystemTtsVoiceSummary> = voices
+            .asSequence()
+            .filter { v ->
+                val locale = v.locale
+                val notInstalled = v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true
+                locale != null &&
+                    !notInstalled &&
+                    (locale.language.equals(defaultLang, ignoreCase = true) ||
+                        locale.language.equals("en", ignoreCase = true))
+            }
+            .sortedWith(
+                compareBy<android.speech.tts.Voice>(
+                    { !it.locale.language.equals(defaultLang, ignoreCase = true) },
+                    { it.isNetworkConnectionRequired },
+                    { it.name },
+                ),
+            )
+            .distinctBy { it.name }
+            .take(limit)
+            .map { v ->
+                SystemTtsVoiceSummary(
+                    name = v.name,
+                    label = formatSystemVoiceLabel(v),
+                    localeTag = v.locale?.toLanguageTag().orEmpty(),
+                    isNetworkRequired = v.isNetworkConnectionRequired,
+                )
+            }
+            .toList()
 
         internal fun formatSystemVoiceLabel(voice: android.speech.tts.Voice): String {
             val tag = voice.locale?.toLanguageTag().orEmpty()
@@ -1053,464 +1026,6 @@ class TtsPlayer internal constructor(
                 bytes[9] == 'A'.code.toByte() &&
                 bytes[10] == 'V'.code.toByte() &&
                 bytes[11] == 'E'.code.toByte()
-    }
-}
-
-private class AndroidAudioTrackPlayer : PcmTrackPlayer {
-    private val stopped = AtomicBoolean(false)
-    private val trackLock = Any()
-    private var audioTrack: AudioTrack? = null
-
-    override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) {
-        if (stopped.get() || wav.pcmData.isEmpty()) return
-
-        val channelMask = when (wav.channels) {
-            1 -> AudioFormat.CHANNEL_OUT_MONO
-            2 -> AudioFormat.CHANNEL_OUT_STEREO
-            else -> throw WavParseException("Unsupported channel count for AudioTrack: ${wav.channels}")
-        }
-
-        val encoding = resolveAudioEncoding(wav)
-        val bytesPerSample = wav.bitsPerSample / 8
-        val frameSize = (wav.channels * bytesPerSample).coerceAtLeast(1)
-
-        val minBufferSize = AudioTrack.getMinBufferSize(wav.sampleRate, channelMask, encoding)
-        if (minBufferSize <= 0) {
-            throw IllegalStateException(
-                "Invalid AudioTrack minBufferSize ($minBufferSize) for ${wav.sampleRate}Hz/${wav.channels}ch/${wav.bitsPerSample}bit",
-            )
-        }
-
-        val targetBufferSize = maxOf(minBufferSize * 2, WRITE_CHUNK_BYTES)
-        val alignedBufferSize = ((targetBufferSize + frameSize - 1) / frameSize) * frameSize
-
-        val attributes = AudioAttributes.Builder()
-            .setUsage(
-                if (useCommunicationUsage) {
-                    AudioAttributes.USAGE_VOICE_COMMUNICATION
-                } else {
-                    AudioAttributes.USAGE_MEDIA
-                },
-            )
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-
-        val format = AudioFormat.Builder()
-            .setSampleRate(wav.sampleRate)
-            .setChannelMask(channelMask)
-            .setEncoding(encoding)
-            .build()
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(attributes)
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(alignedBufferSize)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        if (track.state != AudioTrack.STATE_INITIALIZED) {
-            runCatching { track.release() }
-            throw IllegalStateException("AudioTrack failed to initialize (state=${track.state})")
-        }
-
-        synchronized(trackLock) {
-            if (stopped.get()) {
-                runCatching { track.release() }
-                throw CancellationException("TTS stopped")
-            }
-            audioTrack = track
-        }
-
-        try {
-            track.play()
-
-            val pcm = wav.pcmData
-            val alignedChunkSize = ((WRITE_CHUNK_BYTES / frameSize).coerceAtLeast(1)) * frameSize
-            var offset = 0
-
-            while (offset < pcm.size && !stopped.get() && currentCoroutineContext().isActive) {
-                val length = minOf(alignedChunkSize, pcm.size - offset)
-                val written = track.write(pcm, offset, length, AudioTrack.WRITE_BLOCKING)
-                if (written < 0) {
-                    if (stopped.get()) {
-                        throw CancellationException("TTS stopped")
-                    }
-                    throw IllegalStateException("AudioTrack.write failed with code $written")
-                }
-                if (written == 0) {
-                    delay(10L)
-                } else {
-                    offset += written
-                }
-            }
-
-            if (stopped.get() || !currentCoroutineContext().isActive) {
-                throw CancellationException("TTS stopped")
-            }
-
-            waitForDrain(track, totalFrames = pcm.size / frameSize, sampleRate = wav.sampleRate)
-        } finally {
-            synchronized(trackLock) {
-                if (audioTrack === track) {
-                    audioTrack = null
-                }
-            }
-            runCatching {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.pause()
-                }
-            }
-            runCatching { track.flush() }
-            runCatching { track.stop() }
-            runCatching { track.release() }
-        }
-    }
-
-    override fun stopNow() {
-        stopped.set(true)
-        val track = synchronized(trackLock) { audioTrack }
-        track?.let {
-            runCatching { it.pause() }
-            runCatching { it.flush() }
-            runCatching { it.stop() }
-        }
-    }
-
-    private suspend fun waitForDrain(
-        track: AudioTrack,
-        totalFrames: Int,
-        sampleRate: Int,
-    ) {
-        if (totalFrames <= 0) return
-
-        val remainingFrames = (totalFrames.toLong() - (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL))
-            .coerceAtLeast(0L)
-        val expectedDrainMs = if (sampleRate > 0) (remainingFrames * 1000L) / sampleRate else 0L
-        val deadlineMs = System.currentTimeMillis() + maxOf(MIN_DRAIN_WAIT_MS, expectedDrainMs + DRAIN_GRACE_MS)
-
-        while (!stopped.get() && currentCoroutineContext().isActive) {
-            val headPosition = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-            if (headPosition >= totalFrames.toLong()) {
-                break
-            }
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                break
-            }
-            if (System.currentTimeMillis() >= deadlineMs) {
-                break
-            }
-            delay(DRAIN_POLL_INTERVAL_MS)
-        }
-    }
-
-    private fun resolveAudioEncoding(wav: WavAudio): Int {
-        if (wav.audioFormat == WavAudio.FORMAT_IEEE_FLOAT && wav.bitsPerSample == 32) {
-            return AudioFormat.ENCODING_PCM_FLOAT
-        }
-        if (wav.audioFormat != WavAudio.FORMAT_PCM) {
-            throw WavParseException("Unsupported WAV encoding format=${wav.audioFormat}, bits=${wav.bitsPerSample}")
-        }
-        return when (wav.bitsPerSample) {
-            8 -> AudioFormat.ENCODING_PCM_8BIT
-            16 -> AudioFormat.ENCODING_PCM_16BIT
-            24 -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                AudioFormat.ENCODING_PCM_24BIT_PACKED
-            } else {
-                throw WavParseException("24-bit PCM requires Android 12+ (API 31)")
-            }
-            32 -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                AudioFormat.ENCODING_PCM_32BIT
-            } else {
-                throw WavParseException("32-bit PCM requires Android 12+ (API 31)")
-            }
-            else -> throw WavParseException("Unsupported PCM bit depth: ${wav.bitsPerSample}")
-        }
-    }
-
-    companion object {
-        private const val WRITE_CHUNK_BYTES = 4096
-        private const val DRAIN_POLL_INTERVAL_MS = 20L
-        private const val MIN_DRAIN_WAIT_MS = 1_500L
-        private const val DRAIN_GRACE_MS = 1_500L
-    }
-}
-
-private class AndroidTextToSpeechSpeaker(
-    private val appContext: Context,
-) : SystemTtsSpeaker {
-    private class PendingUtterance(
-        val done: CompletableDeferred<Unit>,
-        onStart: (() -> Unit)? = null,
-    ) {
-        private val startCallback = AtomicReference(onStart)
-
-        fun fireOnStartOnce() {
-            startCallback.getAndSet(null)?.invoke()
-        }
-    }
-
-    private val lock = Any()
-    private val pendingUtterances = ConcurrentHashMap<String, PendingUtterance>()
-
-    private var tts: TextToSpeech? = null
-    private var initDeferred: CompletableDeferred<Boolean>? = null
-    private var initialized: Boolean = false
-    private var released: Boolean = false
-
-    @Volatile
-    var availableLocalVoiceNames: List<String> = emptyList()
-        private set
-
-    override val availableVoices: List<String>
-        get() = availableLocalVoiceNames
-
-    override suspend fun speak(
-        text: String,
-        preferredVoiceName: String?,
-        useCommunicationUsage: Boolean,
-    ) {
-        speak(
-            text = text,
-            preferredVoiceName = preferredVoiceName,
-            useCommunicationUsage = useCommunicationUsage,
-            onPlaybackStarted = null,
-        )
-    }
-
-    override suspend fun speak(
-        text: String,
-        preferredVoiceName: String?,
-        useCommunicationUsage: Boolean,
-        onPlaybackStarted: (() -> Unit)?,
-    ) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-
-        val engine = ensureInitialized()
-            ?: throw TtsException(message = "Android TextToSpeech engine failed to initialize")
-
-        val preferredName = preferredVoiceName?.trim()?.takeIf { it.isNotEmpty() }
-        if (preferredName != null) {
-            runCatching {
-                val voices = engine.voices
-                val matched = voices?.firstOrNull { it.name == preferredName }
-                    ?: voices?.firstOrNull { it.name.equals(preferredName, ignoreCase = true) }
-                if (matched != null) {
-                    engine.voice = matched
-                }
-            }
-        } else {
-            runCatching {
-                engine.defaultVoice?.let { engine.voice = it }
-            }
-        }
-
-        val attributes = AudioAttributes.Builder()
-            .setUsage(
-                if (useCommunicationUsage) {
-                    AudioAttributes.USAGE_VOICE_COMMUNICATION
-                } else {
-                    AudioAttributes.USAGE_MEDIA
-                },
-            )
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-        runCatching { engine.setAudioAttributes(attributes) }
-
-        val maxLen = runCatching { TextToSpeech.getMaxSpeechInputLength() }
-            .getOrDefault(DEFAULT_MAX_SPEECH_INPUT_LENGTH)
-            .coerceAtLeast(200)
-        val chunks = splitTextForSpeech(trimmed, maxLen)
-        if (chunks.isEmpty()) return
-
-        for ((index, chunk) in chunks.withIndex()) {
-            val utteranceId = UUID.randomUUID().toString()
-            val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            speakSingleUtterance(
-                engine = engine,
-                text = chunk,
-                queueMode = queueMode,
-                utteranceId = utteranceId,
-                onStart = if (index == 0) onPlaybackStarted else null,
-            )
-        }
-    }
-
-    override fun stop() {
-        val engine = synchronized(lock) { tts }
-        runCatching { engine?.stop() }
-        val iterator = pendingUtterances.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            entry.value.done.cancel(CancellationException("Android TTS stopped"))
-            iterator.remove()
-        }
-    }
-
-    override fun shutdown() {
-        val engineToShutdown: TextToSpeech?
-        synchronized(lock) {
-            released = true
-            initialized = false
-            initDeferred?.cancel(CancellationException("Android TTS shut down"))
-            initDeferred = null
-            engineToShutdown = tts
-            tts = null
-        }
-        stop()
-        runCatching { engineToShutdown?.shutdown() }
-    }
-
-    private suspend fun ensureInitialized(): TextToSpeech? {
-        val deferred = synchronized(lock) {
-            if (released) return null
-            if (initialized && tts != null) return tts
-            initDeferred?.let { return@synchronized it }
-
-            val newDeferred = CompletableDeferred<Boolean>()
-            initDeferred = newDeferred
-
-            var createdEngine: TextToSpeech? = null
-            createdEngine = TextToSpeech(appContext) { status ->
-                val success = status == TextToSpeech.SUCCESS
-                synchronized(lock) {
-                    if (released) {
-                        runCatching { createdEngine?.shutdown() }
-                        newDeferred.complete(false)
-                    } else if (success) {
-                        initialized = true
-                        createdEngine?.let { availableLocalVoiceNames = extractLocalVoiceNames(it) }
-                        newDeferred.complete(true)
-                    } else {
-                        initialized = false
-                        initDeferred = null
-                        tts = null
-                        runCatching { createdEngine?.shutdown() }
-                        newDeferred.complete(false)
-                    }
-                }
-            }
-
-            createdEngine.setOnUtteranceProgressListener(
-                object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        if (utteranceId == null) return
-                        pendingUtterances[utteranceId]?.fireOnStartOnce()
-                    }
-
-                    override fun onDone(utteranceId: String?) {
-                        if (utteranceId == null) return
-                        pendingUtterances.remove(utteranceId)?.done?.complete(Unit)
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        if (utteranceId == null) return
-                        pendingUtterances.remove(utteranceId)?.done?.completeExceptionally(
-                            TtsException(message = "Android TextToSpeech playback error"),
-                        )
-                    }
-
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                        if (utteranceId == null) return
-                        pendingUtterances.remove(utteranceId)?.done?.completeExceptionally(
-                            TtsException(message = "Android TextToSpeech playback error ($errorCode)"),
-                        )
-                    }
-
-                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                        if (utteranceId == null) return
-                        pendingUtterances.remove(utteranceId)?.done?.cancel(
-                            CancellationException("Android TextToSpeech utterance stopped"),
-                        )
-                    }
-                },
-            )
-
-            tts = createdEngine
-            newDeferred
-        }
-
-        val ready = withTimeoutOrNull(INIT_TIMEOUT_MS) {
-            deferred.await()
-        } ?: false
-
-        if (!ready) {
-            synchronized(lock) {
-                if (!initialized) {
-                    initDeferred = null
-                    runCatching { tts?.shutdown() }
-                    tts = null
-                }
-            }
-            return null
-        }
-
-        val activeEngine = synchronized(lock) { if (!released && initialized) tts else null }
-        if (activeEngine != null && availableLocalVoiceNames.isEmpty()) {
-            availableLocalVoiceNames = extractLocalVoiceNames(activeEngine)
-        }
-        return activeEngine
-    }
-
-    private fun extractLocalVoiceNames(engine: TextToSpeech): List<String> {
-        val defaultLang = Locale.getDefault().language
-        val rawVoices = runCatching { engine.voices }.getOrNull().orEmpty()
-        return rawVoices
-            .filter { v ->
-                !v.isNetworkConnectionRequired &&
-                    v.locale != null &&
-                    (v.locale.language.equals(defaultLang, ignoreCase = true) ||
-                        v.locale.language.equals("en", ignoreCase = true))
-            }
-            .sortedWith(
-                compareBy<android.speech.tts.Voice>(
-                    { !it.locale.language.equals(defaultLang, ignoreCase = true) },
-                    { it.name },
-                ),
-            )
-            .map { it.name }
-            .distinct()
-    }
-
-    private suspend fun speakSingleUtterance(
-        engine: TextToSpeech,
-        text: String,
-        queueMode: Int,
-        utteranceId: String,
-        onStart: (() -> Unit)? = null,
-    ) = suspendCancellableCoroutine { continuation ->
-        val deferred = CompletableDeferred<Unit>()
-        pendingUtterances[utteranceId] = PendingUtterance(done = deferred, onStart = onStart)
-
-        deferred.invokeOnCompletion { cause ->
-            pendingUtterances.remove(utteranceId)
-            if (continuation.isCancelled) return@invokeOnCompletion
-            if (cause == null) {
-                continuation.resume(Unit)
-            } else {
-                continuation.resumeWithException(cause)
-            }
-        }
-
-        continuation.invokeOnCancellation {
-            pendingUtterances.remove(utteranceId)
-            deferred.cancel(CancellationException("TTS utterance cancelled"))
-            runCatching { engine.stop() }
-        }
-
-        val speakResult = engine.speak(text, queueMode, null, utteranceId)
-        if (speakResult == TextToSpeech.ERROR) {
-            pendingUtterances.remove(utteranceId)
-            deferred.completeExceptionally(
-                TtsException(message = "Android TextToSpeech.speak returned ERROR"),
-            )
-        }
-    }
-
-    companion object {
-        private const val INIT_TIMEOUT_MS = 5_000L
-        private const val DEFAULT_MAX_SPEECH_INPUT_LENGTH = 3_900
     }
 }
 

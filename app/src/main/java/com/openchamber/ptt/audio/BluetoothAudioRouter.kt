@@ -151,6 +151,17 @@ private class AndroidAudioRoutingPlatform(
     }
 }
 
+/**
+ * Manages Android audio routing and transient audio focus with strict separation between
+ * **Capture Transport** ([acquireCaptureAudio] / [releaseCaptureAudio], bracketing active
+ * utterance recording via default mic, pinned Classic HFP SCO, or Telecom-managed capture) and
+ * **Playback Focus** ([acquirePlaybackFocus] / [releasePlaybackFocus], acquiring `USAGE_MEDIA`
+ * in `MODE_NORMAL` so TTS stays on stereo A2DP + AVRCP without opening a microphone link).
+ *
+ * Monotonic `pinGeneration` and `focusGeneration` tokens isolate delayed Bluetooth/focus
+ * callbacks and let playback-focus callers pass their acquired lease token to
+ * [releasePlaybackFocus] so overlapping transitions never abandon a newer owner's focus.
+ */
 class BluetoothAudioRouter internal constructor(
     private val appContext: Context?,
     private val audioManager: AudioManager?,
@@ -204,7 +215,7 @@ class BluetoothAudioRouter internal constructor(
         get() = synchronized(lock) { !telecomManagedCapture && (communicationDevicePinned || legacyScoStarted) }
 
     fun acquireCaptureAudio(
-        pinSco: Boolean,
+        useBluetoothMic: Boolean,
         telecomManaged: Boolean = false,
         onAudioFocusChange: (Int) -> Unit = {},
     ): Boolean {
@@ -229,7 +240,7 @@ class BluetoothAudioRouter internal constructor(
                     event = "acquireCaptureAudio",
                     outcome = "ACCEPTED",
                     details = mapOf(
-                        "pinSco" to pinSco.toString(),
+                        "useBluetoothMic" to useBluetoothMic.toString(),
                         "telecomManaged" to "true",
                         "clearedLingeringSco" to clearedLingeringSco.toString(),
                         "pinGeneration" to pinGeneration.toString(),
@@ -240,12 +251,12 @@ class BluetoothAudioRouter internal constructor(
             } else {
                 telecomManagedCapture = false
                 val focusGranted = requestTransientFocusLocked(
-                    forCommunication = pinSco,
+                    forCommunication = useBluetoothMic,
                     kind = FocusKind.CAPTURE,
                     onAudioFocusChange = onAudioFocusChange,
                 )
                 audioFocusInterrupted = !focusGranted
-                result = if (pinSco) {
+                result = if (useBluetoothMic) {
                     pinBluetoothScoLocked()
                 } else {
                     clearScoRoutingLocked()
@@ -255,7 +266,7 @@ class BluetoothAudioRouter internal constructor(
                     event = "acquireCaptureAudio",
                     outcome = if (result) "ACCEPTED" else "ERROR",
                     details = buildMap {
-                        put("pinSco", pinSco.toString())
+                        put("useBluetoothMic", useBluetoothMic.toString())
                         put("telecomManaged", "false")
                         put("focusGranted", focusGranted.toString())
                         put("pinGeneration", pinGeneration.toString())
@@ -308,8 +319,8 @@ class BluetoothAudioRouter internal constructor(
 
     fun acquirePlaybackFocus(
         onAudioFocusChange: (Int) -> Unit = {},
-    ): Boolean {
-        val focusGranted: Boolean
+    ): Long? {
+        val leaseGeneration: Long?
         val diagnostic: DiagnosticSnapshot
         synchronized(lock) {
             val clearedLingeringSco = hasLingeringScoStateLocked()
@@ -319,12 +330,13 @@ class BluetoothAudioRouter internal constructor(
             if (platform.getMode() == AudioManager.MODE_IN_COMMUNICATION) {
                 platform.setMode(AudioManager.MODE_NORMAL)
             }
-            focusGranted = requestTransientFocusLocked(
+            val focusGranted = requestTransientFocusLocked(
                 forCommunication = false,
                 kind = FocusKind.PLAYBACK,
                 onAudioFocusChange = onAudioFocusChange,
             )
             audioFocusInterrupted = !focusGranted
+            leaseGeneration = if (focusGranted) focusGeneration else null
             diagnostic = DiagnosticSnapshot(
                 event = "acquirePlaybackFocus",
                 outcome = if (focusGranted) "ACCEPTED" else "ERROR",
@@ -342,75 +354,56 @@ class BluetoothAudioRouter internal constructor(
             )
         }
         emitDiagnostic(diagnostic)
-        return focusGranted
+        return leaseGeneration
     }
 
-    fun releasePlaybackFocus() {
+    fun releasePlaybackFocus(expectedGeneration: Long? = null) {
         val diagnostic: DiagnosticSnapshot
         synchronized(lock) {
-            val clearedLingeringSco = hasLingeringScoStateLocked()
-            if (clearedLingeringSco) {
-                pinGeneration++
-                clearScoRoutingLocked()
+            if (expectedGeneration != null && focusGeneration != expectedGeneration) {
+                diagnostic = DiagnosticSnapshot(
+                    event = "releasePlaybackFocus",
+                    outcome = "IGNORED",
+                    details = mapOf(
+                        "reason" to "stale_focus_generation",
+                        "expectedGeneration" to expectedGeneration.toString(),
+                        "currentGeneration" to focusGeneration.toString(),
+                        "activeFocusKind" to activeFocusKind.name,
+                    ),
+                )
+            } else {
+                val clearedLingeringSco = activeFocusKind != FocusKind.CAPTURE && hasLingeringScoStateLocked()
+                if (clearedLingeringSco) {
+                    pinGeneration++
+                    clearScoRoutingLocked()
+                }
+                val hadPlaybackFocus = activeFocusKind == FocusKind.PLAYBACK
+                if (hadPlaybackFocus) {
+                    focusGeneration++
+                    audioFocusInterrupted = false
+                    activeFocusKind = FocusKind.NONE
+                    platform.abandonTransientFocus()
+                }
+                val changed = hadPlaybackFocus || clearedLingeringSco
+                diagnostic = DiagnosticSnapshot(
+                    event = "releasePlaybackFocus",
+                    outcome = if (changed) "STATE_CHANGE" else "IGNORED",
+                    details = buildMap {
+                        put("hadPlaybackFocus", hadPlaybackFocus.toString())
+                        put("clearedLingeringSco", clearedLingeringSco.toString())
+                        put("activeFocusKind", activeFocusKind.name)
+                        put("focusGeneration", focusGeneration.toString())
+                        if (expectedGeneration != null) {
+                            put("expectedGeneration", expectedGeneration.toString())
+                        }
+                        if (!changed) {
+                            put("reason", "playback_focus_not_active")
+                        }
+                    },
+                )
             }
-            val hadPlaybackFocus = activeFocusKind == FocusKind.PLAYBACK
-            if (hadPlaybackFocus) {
-                focusGeneration++
-                audioFocusInterrupted = false
-                activeFocusKind = FocusKind.NONE
-                platform.abandonTransientFocus()
-            }
-            val changed = hadPlaybackFocus || clearedLingeringSco
-            diagnostic = DiagnosticSnapshot(
-                event = "releasePlaybackFocus",
-                outcome = if (changed) "STATE_CHANGE" else "IGNORED",
-                details = buildMap {
-                    put("hadPlaybackFocus", hadPlaybackFocus.toString())
-                    put("clearedLingeringSco", clearedLingeringSco.toString())
-                    put("activeFocusKind", activeFocusKind.name)
-                    put("focusGeneration", focusGeneration.toString())
-                    if (!changed) {
-                        put("reason", "playback_focus_not_active")
-                    }
-                },
-            )
         }
         emitDiagnostic(diagnostic)
-    }
-
-    fun configureForPtt(
-        pinSco: Boolean,
-        onAudioFocusChange: (Int) -> Unit = {},
-    ): Boolean = acquireCaptureAudio(
-        pinSco = pinSco,
-        telecomManaged = false,
-        onAudioFocusChange = onAudioFocusChange,
-    )
-
-    fun requestTransientFocus(
-        forCommunication: Boolean = true,
-        onAudioFocusChange: (Int) -> Unit = {},
-    ): Boolean {
-        val granted: Boolean
-        val diagnostic: DiagnosticSnapshot
-        synchronized(lock) {
-            granted = requestTransientFocusLocked(
-                forCommunication = forCommunication,
-                kind = if (forCommunication) FocusKind.CAPTURE else FocusKind.PLAYBACK,
-                onAudioFocusChange = onAudioFocusChange,
-            )
-            diagnostic = DiagnosticSnapshot(
-                event = "requestTransientFocus",
-                outcome = if (granted) "ACCEPTED" else "ERROR",
-                details = mapOf(
-                    "forCommunication" to forCommunication.toString(),
-                    "focusGranted" to granted.toString(),
-                    "focusGeneration" to focusGeneration.toString(),
-                ),
-            )
-        }
-        emitDiagnostic(diagnostic)
-        return granted
     }
 
     fun isBluetoothScoAvailable(): Boolean = platform.isScoAvailable()
