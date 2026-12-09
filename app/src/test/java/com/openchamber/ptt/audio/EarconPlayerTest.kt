@@ -30,11 +30,11 @@ class EarconPlayerTest {
         val player = EarconPlayer(
             context = null,
             clipObserver = { earcon, clip ->
-                played.add(earcon to clip)
-                latch.countDown()
                 if (isReleased.get()) {
                     afterReleaseLatch.countDown()
                 }
+                played.add(earcon to clip)
+                latch.countDown()
             },
         )
         try {

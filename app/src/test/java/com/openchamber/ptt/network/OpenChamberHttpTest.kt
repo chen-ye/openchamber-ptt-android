@@ -1,5 +1,6 @@
 package com.openchamber.ptt.network
 
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -32,11 +33,31 @@ class OpenChamberHttpTest {
     @Test
     fun `websocket handshake includes Bearer, directory headers, and canonical Origin`() {
         val openLatch = CountDownLatch(1)
-        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
+        val clientClosedLatch = CountDownLatch(1)
+        val serverClosedLatch = CountDownLatch(1)
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, reason)
+                    }
 
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        serverClosedLatch.countDown()
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        serverClosedLatch.countDown()
+                    }
+                },
+            ),
+        )
+
+        val baseClient = OkHttpClient.Builder().build()
         val client = OpenChamberHttp.createClient(
             tokenProvider = { "oc_client_ws_token" },
             directoryProvider = { "/workspace/openchamber" },
+            baseClient = baseClient,
         )
 
         val wsUrl = server.url("/ws/ptt").toString().replaceFirst("http://", "ws://")
@@ -50,19 +71,35 @@ class OpenChamberHttpTest {
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     openLatch.countDown()
-                    webSocket.close(1000, "done")
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    clientClosedLatch.countDown()
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    clientClosedLatch.countDown()
                 }
             },
         )
 
-        assertTrue("WebSocket did not open in time", openLatch.await(5, TimeUnit.SECONDS))
-        ws.cancel()
+        try {
+            assertTrue("WebSocket did not open in time", openLatch.await(5, TimeUnit.SECONDS))
 
-        val recorded = server.takeRequest()
-        assertEquals("Bearer oc_client_ws_token", recorded.getHeader("Authorization"))
-        assertEquals("%2Fworkspace%2Fopenchamber", recorded.getHeader("x-opencode-directory"))
-        assertEquals("uri", recorded.getHeader("x-opencode-directory-encoding"))
-        assertEquals("http://${server.hostName}:${server.port}", recorded.getHeader("Origin"))
+            val recorded = server.takeRequest()
+            assertEquals("Bearer oc_client_ws_token", recorded.getHeader("Authorization"))
+            assertEquals("%2Fworkspace%2Fopenchamber", recorded.getHeader("x-opencode-directory"))
+            assertEquals("uri", recorded.getHeader("x-opencode-directory-encoding"))
+            assertEquals("http://${server.hostName}:${server.port}", recorded.getHeader("Origin"))
+
+            ws.close(1000, "done")
+            assertTrue("Client WebSocket did not close in time", clientClosedLatch.await(5, TimeUnit.SECONDS))
+            assertTrue("Server WebSocket did not close in time", serverClosedLatch.await(5, TimeUnit.SECONDS))
+        } finally {
+            ws.cancel()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
     }
 
     @Test
