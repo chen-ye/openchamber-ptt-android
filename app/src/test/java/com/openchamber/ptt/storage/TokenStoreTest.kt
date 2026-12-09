@@ -14,6 +14,7 @@ import com.openchamber.ptt.tts.SttEngine
 import com.openchamber.ptt.tts.TtsEngine
 import com.openchamber.ptt.tts.TtsEngineOption
 import com.openchamber.ptt.tts.TtsInputMode
+import com.openchamber.ptt.tts.TtsPlaybackMode
 import com.openchamber.ptt.tts.VoicePipelineDefaults
 import com.openchamber.ptt.tts.VoiceRole
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -731,6 +732,30 @@ class TokenStoreTest {
         store.saveAudioCueMode(AudioCueMode.TONES, customServerId = srvB.id)
         assertEquals(AudioCueMode.VOCAL, store.getEffectiveAudioCueMode(srvA.id))
         assertEquals(AudioCueMode.TONES, store.getEffectiveAudioCueMode(srvB.id))
+    }
+
+    @Test
+    fun `ttsPlaybackMode defaults to MEDIA_PLAYER and resolves global vs ServerVoiceOverride across reloads`() {
+        val prefs = InMemorySharedPreferences()
+        val store = TokenStore(prefs)
+        val srvA = store.upsertServer("http://srv-a:14096", label = "A", token = "tok_a")
+        val srvB = store.upsertServer("http://srv-b:14096", label = "B", token = "tok_b", makeActive = false)
+
+        assertEquals(TtsPlaybackMode.MEDIA_PLAYER, store.getTtsPlaybackMode())
+        assertEquals(TtsPlaybackMode.MEDIA_PLAYER, store.getEffectiveTtsPlaybackMode(srvA.id))
+
+        store.saveTtsPlaybackMode(TtsPlaybackMode.DUCK_MUSIC)
+        assertEquals(TtsPlaybackMode.DUCK_MUSIC, store.getTtsPlaybackMode())
+        assertEquals(TtsPlaybackMode.DUCK_MUSIC, store.getEffectiveTtsPlaybackMode(srvA.id))
+        assertEquals(TtsPlaybackMode.DUCK_MUSIC, store.getEffectiveTtsPlaybackMode(srvB.id))
+
+        store.saveTtsPlaybackMode(TtsPlaybackMode.MEDIA_PLAYER, customServerId = srvB.id)
+        assertEquals(TtsPlaybackMode.DUCK_MUSIC, store.getEffectiveTtsPlaybackMode(srvA.id))
+        assertEquals(TtsPlaybackMode.MEDIA_PLAYER, store.getEffectiveTtsPlaybackMode(srvB.id))
+
+        val reloaded = TokenStore(prefs)
+        assertEquals(TtsPlaybackMode.DUCK_MUSIC, reloaded.getEffectiveTtsPlaybackMode(srvA.id))
+        assertEquals(TtsPlaybackMode.MEDIA_PLAYER, reloaded.getEffectiveTtsPlaybackMode(srvB.id))
     }
 
     @Test

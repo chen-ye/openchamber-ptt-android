@@ -80,6 +80,7 @@ import com.openchamber.ptt.service.PttState
 import com.openchamber.ptt.storage.PinnedSession
 import com.openchamber.ptt.storage.StagedDraft
 import com.openchamber.ptt.tts.SpokenDetailLevel
+import com.openchamber.ptt.tts.TtsPlaybackMode
 import com.openchamber.ptt.voice.ResponseFeedState
 import com.openchamber.ptt.voice.TurnTriggerKind
 import kotlinx.coroutines.delay
@@ -155,6 +156,12 @@ internal fun rememberStateVisuals(pttState: PttState): PttStateVisuals {
             containerColor = scheme.tertiaryContainer,
             contentColor = scheme.onTertiaryContainer,
             dotColor = scheme.tertiary,
+        )
+        PttState.PAUSED_TTS -> PttStateVisuals(
+            label = "Paused",
+            containerColor = scheme.secondaryContainer,
+            contentColor = scheme.onSecondaryContainer,
+            dotColor = scheme.secondary,
         )
         PttState.PERMISSION_BLOCKED -> PttStateVisuals(
             label = "Approval needed",
@@ -319,6 +326,7 @@ internal fun HeroPttControl(
     pendingQuickTranscript: String? = null,
     controlScheme: ControlSchemeConfig = ControlSchemeConfig(),
     hasDraft: Boolean = false,
+    isStandalonePlayback: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -345,6 +353,7 @@ internal fun HeroPttControl(
         PttState.STAGED_DRAFT,
         PttState.STAGED_DRAFT_SPEAKING,
         PttState.SPEAKING_TTS,
+        PttState.PAUSED_TTS,
         -> true
         PttState.TRANSCRIBING_SEND, PttState.TRANSCRIBING_STAGE, PttState.WAITING_AGENT -> false
     }
@@ -360,6 +369,7 @@ internal fun HeroPttControl(
         PttState.TRANSCRIBING_SEND,
         PttState.TRANSCRIBING_STAGE,
         PttState.WAITING_AGENT,
+        PttState.PAUSED_TTS,
         -> MaterialTheme.colorScheme.secondaryContainer
         PttState.SEND_GRACE,
         PttState.STAGED_DRAFT_SPEAKING,
@@ -378,6 +388,7 @@ internal fun HeroPttControl(
         PttState.TRANSCRIBING_SEND,
         PttState.TRANSCRIBING_STAGE,
         PttState.WAITING_AGENT,
+        PttState.PAUSED_TTS,
         -> MaterialTheme.colorScheme.onSecondaryContainer
         PttState.SEND_GRACE,
         PttState.STAGED_DRAFT_SPEAKING,
@@ -427,6 +438,7 @@ internal fun HeroPttControl(
         PttState.SEND_GRACE -> R.drawable.ic_undo
         PttState.TRANSCRIBING_SEND, PttState.TRANSCRIBING_STAGE, PttState.WAITING_AGENT -> R.drawable.ic_hourglass_top
         PttState.SPEAKING_TTS, PttState.STAGED_DRAFT_SPEAKING -> R.drawable.ic_volume_off
+        PttState.PAUSED_TTS -> if (isStandalonePlayback) R.drawable.ic_play else R.drawable.ic_ptt_mic
         PttState.PERMISSION_BLOCKED -> R.drawable.ic_warning_amber
         PttState.ERROR -> R.drawable.ic_error_outline
     }
@@ -449,6 +461,7 @@ internal fun HeroPttControl(
         PttState.STAGED_DRAFT_SPEAKING -> "Stop Preview"
         PttState.WAITING_AGENT -> "Agent Thinking…"
         PttState.SPEAKING_TTS -> "Tap to Interrupt"
+        PttState.PAUSED_TTS -> if (isStandalonePlayback) "Paused · Tap to Resume" else "Paused · Tap to Talk"
         PttState.PERMISSION_BLOCKED -> "Tap to Re-Arm"
         PttState.ERROR -> "Tap to Re-Arm"
     }
@@ -460,6 +473,7 @@ internal fun HeroPttControl(
         statusText = statusText,
         pendingQuickTranscript = pendingQuickTranscript,
         canArm = canArm,
+        isStandalonePlayback = isStandalonePlayback,
     )
 
     Column(
@@ -495,6 +509,7 @@ internal fun HeroPttControl(
                         PttState.STAGED_DRAFT,
                         PttState.STAGED_DRAFT_SPEAKING,
                         PttState.SPEAKING_TTS,
+                        PttState.PAUSED_TTS,
                         -> onTapPtt()
                         PttState.TRANSCRIBING_SEND, PttState.TRANSCRIBING_STAGE, PttState.WAITING_AGENT -> Unit
                     }
@@ -833,8 +848,11 @@ internal fun TurnTranscriptPanel(
     responseFeed: ResponseFeedState = ResponseFeedState(),
     showQueueStrip: Boolean = true,
     isSpeaking: Boolean = false,
+    isPaused: Boolean = false,
+    playbackMode: TtsPlaybackMode = TtsPlaybackMode.DEFAULT,
     canReadAloud: Boolean = false,
     onReadAloudClick: (() -> Unit)? = null,
+    onStopPlaybackClick: (() -> Unit)? = null,
     onStepResponse: ((Int) -> Unit)? = null,
     onSelectResponse: ((String) -> Unit)? = null,
     onMarkAllRead: (() -> Unit)? = null,
@@ -1074,28 +1092,31 @@ internal fun TurnTranscriptPanel(
                 val panelContext = LocalContext.current
 
                 if (inspectable.size <= 1 && unreadQueue.isEmpty()) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = "Latest reply",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.tertiary,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .padding(end = 8.dp),
                         )
                         if (replyText != null) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 IconButton(
                                     onClick = {
                                         copyPlainTextToClipboard(panelContext, "OpenChamber reply", replyText)
                                         Toast.makeText(panelContext, "Copied reply", Toast.LENGTH_SHORT).show()
                                     },
+                                    modifier = Modifier.align(Alignment.CenterVertically),
                                 ) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_content_copy),
@@ -1105,23 +1126,50 @@ internal fun TurnTranscriptPanel(
                                     )
                                 }
                                 if (onReadAloudClick != null) {
+                                    val isFocusedPaused = isPaused &&
+                                        (focused == null || responseFeed.speakingMessageId == null || focused.messageId == responseFeed.speakingMessageId)
+                                    val buttonIcon = when {
+                                        isSpeaking && playbackMode == TtsPlaybackMode.MEDIA_PLAYER -> R.drawable.ic_pause
+                                        isSpeaking -> R.drawable.ic_volume_off
+                                        isFocusedPaused -> R.drawable.ic_play
+                                        else -> R.drawable.ic_volume_up
+                                    }
+                                    val buttonLabel = when {
+                                        isSpeaking && playbackMode == TtsPlaybackMode.MEDIA_PLAYER -> "Pause"
+                                        isSpeaking -> "Stop"
+                                        isFocusedPaused -> "Resume"
+                                        else -> "Read aloud"
+                                    }
                                     FilledTonalButton(
                                         onClick = onReadAloudClick,
                                         enabled = canReadAloud,
-                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        modifier = Modifier
+                                            .align(Alignment.CenterVertically)
+                                            .heightIn(min = 48.dp),
                                     ) {
                                         Icon(
-                                            painter = painterResource(
-                                                if (isSpeaking) R.drawable.ic_volume_off else R.drawable.ic_volume_up,
-                                            ),
+                                            painter = painterResource(buttonIcon),
                                             contentDescription = null,
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = if (isSpeaking) "Stop" else "Read aloud",
+                                            text = buttonLabel,
                                             style = MaterialTheme.typography.labelMedium,
                                         )
+                                    }
+                                    if (isPaused && onStopPlaybackClick != null) {
+                                        OutlinedButton(
+                                            onClick = onStopPlaybackClick,
+                                            modifier = Modifier
+                                                .align(Alignment.CenterVertically)
+                                                .heightIn(min = 48.dp),
+                                        ) {
+                                            Text(
+                                                text = "Stop",
+                                                style = MaterialTheme.typography.labelMedium,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1212,8 +1260,19 @@ internal fun TurnTranscriptPanel(
                                 }
                             }
                             if (onReadAloudClick != null && (replyText != null || unreadQueue.isNotEmpty())) {
+                                val isFocusedPaused = isPaused &&
+                                    (focused == null || responseFeed.speakingMessageId == null || focused.messageId == responseFeed.speakingMessageId)
+                                val readIcon = when {
+                                    isSpeaking && playbackMode == TtsPlaybackMode.MEDIA_PLAYER -> R.drawable.ic_pause
+                                    isSpeaking -> R.drawable.ic_volume_off
+                                    isFocusedPaused -> R.drawable.ic_play
+                                    else -> R.drawable.ic_volume_up
+                                }
                                 val readLabel = when {
+                                    isSpeaking && playbackMode == TtsPlaybackMode.MEDIA_PLAYER -> "Pause"
                                     isSpeaking -> "Stop"
+                                    isFocusedPaused -> "Resume"
+                                    isPaused -> "Read aloud"
                                     unreadQueue.isNotEmpty() -> "Read all (${unreadQueue.size})"
                                     activeTurnCount > 1 -> "Read turn ($activeTurnCount)"
                                     else -> "Read aloud"
@@ -1226,9 +1285,7 @@ internal fun TurnTranscriptPanel(
                                         .heightIn(min = 48.dp),
                                 ) {
                                     Icon(
-                                        painter = painterResource(
-                                            if (isSpeaking) R.drawable.ic_volume_off else R.drawable.ic_volume_up,
-                                        ),
+                                        painter = painterResource(readIcon),
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp),
                                     )
@@ -1237,6 +1294,19 @@ internal fun TurnTranscriptPanel(
                                         text = readLabel,
                                         style = MaterialTheme.typography.labelMedium,
                                     )
+                                }
+                                if (isPaused && onStopPlaybackClick != null) {
+                                    OutlinedButton(
+                                        onClick = onStopPlaybackClick,
+                                        modifier = Modifier
+                                            .align(Alignment.CenterVertically)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Text(
+                                            text = "Stop",
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1410,6 +1480,7 @@ internal fun TurnTranscriptPanel(
                                                 "Subagent${item.triggerLabel?.let { " · $it" }.orEmpty()}"
                                         }
                                         val statusTag = when {
+                                            isItemSpeaking && isPaused -> " · Paused"
                                             isItemSpeaking -> " · Speaking"
                                             isItemFocused -> " · Viewing"
                                             else -> ""
@@ -1444,8 +1515,8 @@ internal fun TurnTranscriptPanel(
                                             ) {
                                                 if (isItemSpeaking) {
                                                     Icon(
-                                                        painter = painterResource(R.drawable.ic_graphic_eq),
-                                                        contentDescription = "Speaking",
+                                                        painter = painterResource(if (isPaused) R.drawable.ic_pause else R.drawable.ic_graphic_eq),
+                                                        contentDescription = if (isPaused) "Paused" else "Speaking",
                                                         tint = MaterialTheme.colorScheme.tertiary,
                                                         modifier = Modifier.size(16.dp),
                                                     )

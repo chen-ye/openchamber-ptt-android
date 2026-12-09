@@ -29,6 +29,7 @@ import com.openchamber.ptt.audio.CueEvent
 import com.openchamber.ptt.audio.CuePackWarmState
 import com.openchamber.ptt.audio.CuePlayer
 import com.openchamber.ptt.audio.EarconPlayer
+import com.openchamber.ptt.audio.PlaybackFocusMode
 import com.openchamber.ptt.audio.ScoDropEvent
 import com.openchamber.ptt.audio.TelecomCallStartResult
 import com.openchamber.ptt.audio.TelecomCaptureCoordinator
@@ -54,8 +55,11 @@ import com.openchamber.ptt.tts.TtsClient
 import com.openchamber.ptt.tts.TtsEngine
 import com.openchamber.ptt.tts.TtsException
 import com.openchamber.ptt.tts.TtsInputMode
+import com.openchamber.ptt.tts.TtsPlaybackMode
+import com.openchamber.ptt.tts.TtsPlaybackProgress
 import com.openchamber.ptt.tts.TtsPlayer
 import com.openchamber.ptt.tts.VoiceRole
+import com.openchamber.ptt.voice.AssistantResponseItem
 import com.openchamber.ptt.voice.DictationClient
 import com.openchamber.ptt.voice.DictationException
 import com.openchamber.ptt.voice.EventStreamClient
@@ -67,6 +71,7 @@ import com.openchamber.ptt.voice.SessionClient
 import com.openchamber.ptt.voice.TurnTriggerKind
 import com.openchamber.ptt.voice.VoiceControlPlane
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -116,6 +121,7 @@ class PttForegroundService : Service() {
     private val _pendingQuickTranscript = MutableStateFlow<String?>(null)
     private val _sendGraceRemainingMs = MutableStateFlow<Long?>(null)
     private val _isOrganizingDraft = MutableStateFlow(false)
+    private val _isStandalonePlayback = MutableStateFlow(false)
 
     val state: StateFlow<PttState> = stateMachine.state
     val statusText: StateFlow<String> = _statusText.asStateFlow()
@@ -130,6 +136,7 @@ class PttForegroundService : Service() {
     val pendingQuickTranscript: StateFlow<String?> = _pendingQuickTranscript.asStateFlow()
     val sendGraceRemainingMs: StateFlow<Long?> = _sendGraceRemainingMs.asStateFlow()
     val isOrganizingDraft: StateFlow<Boolean> = _isOrganizingDraft.asStateFlow()
+    val isStandalonePlayback: StateFlow<Boolean> = _isStandalonePlayback.asStateFlow()
     val transitions: SharedFlow<PttTransition> = _transitions.asSharedFlow()
     val responseFeed: StateFlow<ResponseFeedState>
         get() = sessionResponseController.feedState
@@ -164,6 +171,7 @@ class PttForegroundService : Service() {
     private lateinit var agentTurnRunner: AgentTurnRunner
 
     private var sendGraceJob: Job? = null
+    private var seekDebounceJob: Job? = null
     private var loadedSessionKey: String? = null
 
     @Volatile
@@ -171,6 +179,20 @@ class PttForegroundService : Service() {
 
     @Volatile
     private var playbackFocusGranted: Boolean = false
+
+    @Volatile
+    private var wasPlayingBeforeTransientLoss: Boolean = false
+
+    @Volatile
+    private var reusePlaybackFocusOnResume: Boolean = false
+
+    @Volatile
+    private var lastPlaybackProgress: TtsPlaybackProgress? = null
+
+    private val pendingSkipTargetItem = AtomicReference<AssistantResponseItem?>(null)
+
+    @Volatile
+    private var lastNotificationProgressAtMs: Long = 0L
 
     @Volatile
     private var lastTtsStopElapsedMs: Long = 0L
@@ -403,6 +425,9 @@ class PttForegroundService : Service() {
                     )
                 }
             },
+            onPlaybackProgress = { progress ->
+                handleTtsPlaybackProgress(progress)
+            },
         )
 
         vocalCuePackWarmer = VocalCuePackWarmer(
@@ -485,6 +510,7 @@ class PttForegroundService : Service() {
                 (::agentTurnRunner.isInitialized && agentTurnRunner.isPlaybackActive) ||
                     ttsPlayer.isSpeaking ||
                     stateMachine.currentState == PttState.SPEAKING_TTS ||
+                    stateMachine.currentState == PttState.PAUSED_TTS ||
                     stateMachine.currentState == PttState.STAGED_DRAFT_SPEAKING
             },
             onTriggerAutoSpeak = { dispatch(PttEvent.PlayQueuedReply) },
@@ -514,6 +540,7 @@ class PttForegroundService : Service() {
 
         var lastEffectiveServerId = tokenStore.getActiveServer()?.id
         var lastEffectiveInputMode = tokenStore.getEffectiveTtsInputMode(lastEffectiveServerId)
+        var lastEffectivePlaybackMode = tokenStore.getEffectiveTtsPlaybackMode(lastEffectiveServerId)
         var lastEffectiveDetailLevel = tokenStore.getEffectiveSpokenDetailLevel(lastEffectiveServerId)
         var lastEffectiveCueMode = tokenStore.getEffectiveAudioCueMode(lastEffectiveServerId)
         var lastEffectivePipeline = tokenStore.getEffectiveTtsPipeline(lastEffectiveServerId)
@@ -524,6 +551,7 @@ class PttForegroundService : Service() {
             tokenStore.changes.collect {
                 val curServerId = tokenStore.getActiveServer()?.id
                 val curMode = tokenStore.getEffectiveTtsInputMode(curServerId)
+                val curPlaybackMode = tokenStore.getEffectiveTtsPlaybackMode(curServerId)
                 val curDetail = tokenStore.getEffectiveSpokenDetailLevel(curServerId)
                 val curCueMode = tokenStore.getEffectiveAudioCueMode(curServerId)
                 val curPipeline = tokenStore.getEffectiveTtsPipeline(curServerId)
@@ -534,6 +562,7 @@ class PttForegroundService : Service() {
                 val summaryConfigChanged = serverChanged ||
                     curMode != lastEffectiveInputMode ||
                     curDetail != lastEffectiveDetailLevel
+                val playbackModeChanged = serverChanged || curPlaybackMode != lastEffectivePlaybackMode
                 val cueConfigChanged = serverChanged ||
                     curCueMode != lastEffectiveCueMode ||
                     curPipeline != lastEffectivePipeline ||
@@ -544,6 +573,7 @@ class PttForegroundService : Service() {
 
                 lastEffectiveServerId = curServerId
                 lastEffectiveInputMode = curMode
+                lastEffectivePlaybackMode = curPlaybackMode
                 lastEffectiveDetailLevel = curDetail
                 lastEffectiveCueMode = curCueMode
                 lastEffectivePipeline = curPipeline
@@ -560,7 +590,7 @@ class PttForegroundService : Service() {
                 if (cueConfigChanged) {
                     vocalCuePackWarmer.ensureWarmedAsync()
                 }
-                if (controlConfigChanged) {
+                if (controlConfigChanged || playbackModeChanged) {
                     synchronized(dispatchLock) {
                         syncMediaSessionAndVolumeControlsLocked(stateMachine.currentState)
                     }
@@ -609,6 +639,17 @@ class PttForegroundService : Service() {
                     },
                 )
             },
+            resumeTtsBookmark = { bookmark ->
+                ttsPlayer.resumeBookmark(
+                    bookmark = bookmark,
+                    onAudibleStart = { msgId, durMs ->
+                        sessionResponseController.notifySpeechPlaybackStarted(msgId, durMs)
+                    },
+                    onAudibleReset = { msgId ->
+                        sessionResponseController.resetSpeechProgressToPreparing(msgId)
+                    },
+                )
+            },
             stopTts = {
                 if (::ttsPlayer.isInitialized) {
                     ttsPlayer.stop()
@@ -616,6 +657,7 @@ class PttForegroundService : Service() {
             },
             withStandalonePlaybackFocus = { block ->
                 val focusGen = bluetoothAudioRouter.acquirePlaybackFocus(
+                    focusMode = PlaybackFocusMode.TRANSIENT_MAY_DUCK,
                     onAudioFocusChange = ::handlePlaybackAudioFocusChange,
                 )
                 if (focusGen != null) {
@@ -669,6 +711,7 @@ class PttForegroundService : Service() {
             nextAutoSpeakItem = sessionResponseController::nextItemToAutoSpeak,
             nextUnreadItem = sessionResponseController::nextUnreadItem,
             itemsForManualReadAloud = sessionResponseController::itemsForManualReadAloud,
+            findResponseById = sessionResponseController::findResponseById,
             markItemHeard = sessionResponseController::markItemHeard,
             setSpeakingMessage = sessionResponseController::setSpeakingMessage,
             onPlayCue = { cue ->
@@ -721,7 +764,13 @@ class PttForegroundService : Service() {
                     ),
                 )
                 when (gesture) {
-                    MediaGesture.SINGLE_TAP -> onSingleTap()
+                    MediaGesture.SINGLE_TAP -> {
+                        if (stateMachine.currentState == PttState.SPEAKING_TTS && isMediaPlayerModeActive()) {
+                            pausePlayback(byTransientFocusLoss = false)
+                        } else {
+                            onSingleTap()
+                        }
+                    }
                     MediaGesture.DOUBLE_TAP -> onDoubleTap()
                     MediaGesture.TRIPLE_TAP -> onTripleTap()
                     MediaGesture.DISARM -> disarm()
@@ -749,7 +798,16 @@ class PttForegroundService : Service() {
             currentState = { stateMachine.currentState },
             currentGroupingMode = ::currentGroupingMode,
             isAvrcpTrackControlsEnabled = ::isAvrcpTrackControlsEnabled,
+            isMediaPlayerModeActive = ::isMediaPlayerModeActive,
+            isStandalonePlaybackActive = { stateMachine.isStandalonePlayback },
             onRawInput = { rawInput, mode -> gestureDetector.onInput(rawInput, mode) },
+            onMediaPlay = { resumePlayback() },
+            onMediaPause = { pausePlayback(byTransientFocusLoss = false) },
+            onMediaStop = { stopPlayback() },
+            onMediaSeekTo = { posMs -> scheduleDebouncedSeek(posMs) },
+            onMediaSeekRelative = { deltaMs -> seekPlaybackRelative(deltaMs) },
+            onMediaSkipPrevious = { skipPlaybackRelative(-1) },
+            onMediaSkipNext = { skipPlaybackRelative(1) },
         )
         volumeKeyActionController = VolumeKeyActionController(
             mediaSession = mediaSessionController.mediaSession,
@@ -795,11 +853,20 @@ class PttForegroundService : Service() {
             buffer = AudioDebugRegistry.shared,
             onAudioBecomingNoisy = {
                 stopVoicePreview()
-                dispatchInternal(
-                    PttEvent.PlaybackInterruptedByTransport,
-                    requiredStates = setOf(PttState.SPEAKING_TTS, PttState.STAGED_DRAFT_SPEAKING),
-                    requiredPinGeneration = null,
-                )
+                wasPlayingBeforeTransientLoss = false
+                if (stateMachine.currentState == PttState.SPEAKING_TTS) {
+                    dispatchInternal(
+                        PttEvent.PausePlayback(byTransientFocusLoss = false),
+                        requiredStates = setOf(PttState.SPEAKING_TTS),
+                        requiredPinGeneration = null,
+                    )
+                } else {
+                    dispatchInternal(
+                        PttEvent.PlaybackInterruptedByTransport,
+                        requiredStates = setOf(PttState.STAGED_DRAFT_SPEAKING),
+                        requiredPinGeneration = null,
+                    )
+                }
             },
         )
         audioDiagnosticMonitor.start()
@@ -870,9 +937,60 @@ class PttForegroundService : Service() {
                     disarm()
                     stopForegroundAndSelf()
                 }
+                ACTION_RESUME_PLAYBACK,
+                ACTION_MEDIA_PLAY,
+                -> {
+                    startForegroundWithState(stateMachine.currentState)
+                    resumePlayback()
+                    if (stateMachine.currentState == PttState.DISARMED) {
+                        stopForegroundAndSelf()
+                    }
+                }
+                ACTION_MEDIA_PAUSE -> {
+                    startForegroundWithState(stateMachine.currentState)
+                    pausePlayback(byTransientFocusLoss = false)
+                    if (stateMachine.currentState == PttState.DISARMED) {
+                        stopForegroundAndSelf()
+                    }
+                }
+                ACTION_STOP_PLAYBACK -> {
+                    startForegroundWithState(stateMachine.currentState)
+                    stopPlayback()
+                    if (stateMachine.currentState == PttState.DISARMED) {
+                        stopForegroundAndSelf()
+                    }
+                }
+                ACTION_MEDIA_REWIND_15S -> {
+                    startForegroundWithState(stateMachine.currentState)
+                    seekPlaybackRelative(-PttMediaSessionController.SEEK_STEP_MS)
+                    if (stateMachine.currentState == PttState.DISARMED) {
+                        stopForegroundAndSelf()
+                    }
+                }
+                ACTION_MEDIA_FORWARD_15S -> {
+                    startForegroundWithState(stateMachine.currentState)
+                    seekPlaybackRelative(PttMediaSessionController.SEEK_STEP_MS)
+                    if (stateMachine.currentState == PttState.DISARMED) {
+                        stopForegroundAndSelf()
+                    }
+                }
+                ACTION_MEDIA_PREV -> {
+                    startForegroundWithState(stateMachine.currentState)
+                    skipPlaybackRelative(-1)
+                    if (stateMachine.currentState == PttState.DISARMED) {
+                        stopForegroundAndSelf()
+                    }
+                }
+                ACTION_MEDIA_NEXT -> {
+                    startForegroundWithState(stateMachine.currentState)
+                    skipPlaybackRelative(1)
+                    if (stateMachine.currentState == PttState.DISARMED) {
+                        stopForegroundAndSelf()
+                    }
+                }
                 ACTION_ENSURE_MEDIA_FOREGROUND -> {
                     val cur = stateMachine.currentState
-                    if (cur == PttState.SPEAKING_TTS || cur == PttState.STAGED_DRAFT_SPEAKING) {
+                    if (cur == PttState.SPEAKING_TTS || cur == PttState.PAUSED_TTS || cur == PttState.STAGED_DRAFT_SPEAKING) {
                         startForegroundWithState(
                             pttState = cur,
                             serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
@@ -1196,10 +1314,10 @@ class PttForegroundService : Service() {
         voiceId: String?,
         kokoroSpeakerId: Int = TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
     ) {
-        if (stateMachine.currentState.isBusyWithTurn) {
+        if (stateMachine.currentState.isBusyWithTurn || stateMachine.currentState == PttState.PAUSED_TTS) {
             Toast.makeText(
                 applicationContext,
-                "Voice preview unavailable while a turn is active",
+                "Voice preview unavailable while playback or a turn is active",
                 Toast.LENGTH_SHORT,
             ).show()
             return
@@ -1264,8 +1382,12 @@ class PttForegroundService : Service() {
         stopVoicePreview()
         gestureDetector.cancelPending()
         agentTurnRunner.cancelOrganize()
+        lastPlaybackProgress = null
+        pendingSkipTargetItem.set(null)
         val currentState = stateMachine.currentState
-        if (currentState.isBusyWithTurn) {
+        if (currentState == PttState.PAUSED_TTS) {
+            stopPlayback()
+        } else if (currentState.isBusyWithTurn) {
             disarm()
         }
         val bound = resolveBoundSession()
@@ -1342,9 +1464,44 @@ class PttForegroundService : Service() {
 
     fun readPreviousMessage() {
         val current = stateMachine.currentState
-        if (current == PttState.SPEAKING_TTS || current == PttState.STAGED_DRAFT_SPEAKING) {
+        if (current == PttState.SPEAKING_TTS) {
+            if (isMediaPlayerModeActive()) {
+                pausePlayback(byTransientFocusLoss = false)
+            } else {
+                onSingleTap()
+            }
+            return
+        }
+        if (current == PttState.STAGED_DRAFT_SPEAKING) {
             onSingleTap()
             return
+        }
+        if (current == PttState.PAUSED_TTS) {
+            val focusedId = if (::sessionResponseController.isInitialized) {
+                sessionResponseController.feedState.value.focusedResponse?.messageId
+            } else {
+                null
+            }
+            val bookmarkId = if (::ttsPlayer.isInitialized) {
+                ttsPlayer.currentBookmark()?.messageId
+            } else {
+                null
+            }
+            if (focusedId == null || bookmarkId == null || focusedId == bookmarkId) {
+                resumePlayback()
+                return
+            }
+            val focusedItem = if (::sessionResponseController.isInitialized) {
+                sessionResponseController.findResponseById(focusedId)
+            } else {
+                null
+            }
+            if (focusedItem != null) {
+                pendingSkipTargetItem.set(focusedItem)
+                resumePlayback()
+                return
+            }
+            stopPlayback()
         }
         stopVoicePreview()
         val bound = resolveBoundSession()
@@ -1373,6 +1530,153 @@ class PttForegroundService : Service() {
                     isStandalonePlayback = transition.isStandalonePlayback,
                 )
             }
+        }
+    }
+
+    fun pausePlayback(byTransientFocusLoss: Boolean = false) {
+        gestureDetector.cancelPending()
+        if (!byTransientFocusLoss) {
+            wasPlayingBeforeTransientLoss = false
+        }
+        dispatchInternal(
+            PttEvent.PausePlayback(byTransientFocusLoss = byTransientFocusLoss),
+            requiredStates = setOf(PttState.SPEAKING_TTS),
+            requiredPinGeneration = null,
+        )
+    }
+
+    fun resumePlayback() {
+        gestureDetector.cancelPending()
+        wasPlayingBeforeTransientLoss = false
+        val current = stateMachine.currentState
+        if (current == PttState.PAUSED_TTS) {
+            val tr = dispatchInternal(
+                PttEvent.ResumePlayback,
+                requiredStates = setOf(PttState.PAUSED_TTS),
+                requiredPinGeneration = null,
+            )
+            if (tr != null && tr.isStandalonePlayback && tr.current == PttState.SPEAKING_TTS) {
+                runCatching {
+                    val fgIntent = Intent(this, PttForegroundService::class.java).apply {
+                        action = ACTION_ENSURE_MEDIA_FOREGROUND
+                    }
+                    ContextCompat.startForegroundService(this, fgIntent)
+                }
+            }
+        } else if (current == PttState.DISARMED || current == PttState.ARMED_IDLE || current == PttState.STAGED_DRAFT) {
+            readPreviousMessage()
+        }
+    }
+
+    fun stopPlayback() {
+        gestureDetector.cancelPending()
+        wasPlayingBeforeTransientLoss = false
+        seekDebounceJob?.cancel()
+        val tr = dispatchInternal(
+            PttEvent.StopPlayback,
+            requiredStates = setOf(PttState.SPEAKING_TTS, PttState.PAUSED_TTS),
+            requiredPinGeneration = null,
+        )
+        if (tr != null && tr.current == PttState.DISARMED) {
+            stopForegroundAndSelf()
+        }
+    }
+
+    fun seekPlaybackRelative(deltaMs: Long) {
+        val current = stateMachine.currentState
+        if (current != PttState.SPEAKING_TTS && current != PttState.PAUSED_TTS) return
+        val curPos = if (::ttsPlayer.isInitialized) ttsPlayer.currentAudiblePositionMs() else 0L
+        seekPlaybackTo((curPos + deltaMs).coerceAtLeast(0L))
+    }
+
+    private fun scheduleDebouncedSeek(targetPositionMs: Long) {
+        seekDebounceJob?.cancel()
+        seekDebounceJob = serviceScope.launch {
+            delay(SEEK_DEBOUNCE_MS)
+            seekPlaybackTo(targetPositionMs)
+        }
+    }
+
+    fun seekPlaybackTo(targetPositionMs: Long) {
+        val current = stateMachine.currentState
+        if (current == PttState.PAUSED_TTS) {
+            if (!::ttsPlayer.isInitialized) return
+            val existing = ttsPlayer.currentBookmark()
+            if (existing == null || !existing.isSeekable) return
+            val updated = ttsPlayer.updatePausedBookmarkSeek(targetPositionMs) ?: return
+            synchronized(dispatchLock) {
+                syncMediaSessionAndVolumeControlsLocked(PttState.PAUSED_TTS)
+                updateForegroundNotification(PttState.PAUSED_TTS)
+            }
+            return
+        }
+        if (current != PttState.SPEAKING_TTS || !::ttsPlayer.isInitialized) return
+        if (!ttsPlayer.hasSeekableActiveSession()) return
+        val pausedBookmark = agentTurnRunner.pauseSpeech { ttsPlayer.pause() }
+        if (pausedBookmark == null) {
+            if (stateMachine.currentState == PttState.SPEAKING_TTS &&
+                !agentTurnRunner.isPlaybackActive &&
+                !ttsPlayer.isSpeaking
+            ) {
+                dispatchInternal(
+                    PttEvent.TtsFinished,
+                    requiredStates = setOf(PttState.SPEAKING_TTS),
+                    requiredPinGeneration = null,
+                )
+            }
+            return
+        }
+        val updated = ttsPlayer.updatePausedBookmarkSeek(targetPositionMs) ?: pausedBookmark
+        agentTurnRunner.resumeBookmark(updated)
+    }
+
+    fun skipPlaybackRelative(delta: Int) {
+        val current = stateMachine.currentState
+        if (current != PttState.SPEAKING_TTS && current != PttState.PAUSED_TTS) return
+        if (!::sessionResponseController.isInitialized) return
+        val feed = sessionResponseController.feedState.value
+        val inspectable = feed.inspectableResponses
+        if (inspectable.isEmpty()) return
+
+        val curId = if (::ttsPlayer.isInitialized) {
+            ttsPlayer.currentBookmark()?.messageId ?: feed.speakingMessageId ?: feed.focusedMessageId
+        } else {
+            feed.speakingMessageId ?: feed.focusedMessageId
+        }
+        val curIdx = curId?.let { id -> inspectable.indexOfFirst { it.messageId == id } }?.takeIf { it >= 0 }
+            ?: inspectable.lastIndex
+
+        if (delta < 0) {
+            val posMs = if (::ttsPlayer.isInitialized) ttsPlayer.currentAudiblePositionMs() else 0L
+            if (posMs > RESTART_THRESHOLD_MS || curIdx <= 0) {
+                seekPlaybackTo(0L)
+                if (current == PttState.PAUSED_TTS) {
+                    resumePlayback()
+                }
+                return
+            }
+        }
+
+        val targetIdx = (curIdx + delta).coerceIn(0, inspectable.lastIndex)
+        if (targetIdx == curIdx) return
+        val targetItem = inspectable[targetIdx]
+        if (delta > 0 && curId != null) {
+            sessionResponseController.markItemHeardById(curId)
+        }
+        sessionResponseController.selectResponse(targetItem.messageId)
+        seekDebounceJob?.cancel()
+        if (current == PttState.PAUSED_TTS) {
+            pendingSkipTargetItem.set(targetItem)
+            val tr = dispatchInternal(
+                PttEvent.ResumePlayback,
+                requiredStates = setOf(PttState.PAUSED_TTS),
+                requiredPinGeneration = null,
+            )
+            if (tr == null || tr.current != PttState.SPEAKING_TTS) {
+                pendingSkipTargetItem.compareAndSet(targetItem, null)
+            }
+        } else if (current == PttState.SPEAKING_TTS && playbackFocusGranted) {
+            agentTurnRunner.playExplicitItem(targetItem)
         }
     }
 
@@ -1549,6 +1853,11 @@ class PttForegroundService : Service() {
             _lastError.value = smError
         }
 
+        _isStandalonePlayback.value = transition.isStandalonePlayback
+        if (!transition.current.isTtsActiveOrPaused) {
+            lastPlaybackProgress = null
+        }
+
         if (transition.changed && transition.previous == PttState.PERMISSION_BLOCKED) {
             notificationBuilder.cancelPermissionAlertNotification()
         }
@@ -1657,7 +1966,13 @@ class PttForegroundService : Service() {
                 }
                 PttEffect.AcquirePlaybackFocus -> {
                     stopVoicePreview()
+                    wasPlayingBeforeTransientLoss = false
+                    val reuseActive = reusePlaybackFocusOnResume
+                    reusePlaybackFocusOnResume = false
+                    val focusMode = playbackFocusModeFor(transition.current)
                     val focusGen = bluetoothAudioRouter.acquirePlaybackFocus(
+                        focusMode = focusMode,
+                        reuseIfHeld = reuseActive,
                         onAudioFocusChange = ::handlePlaybackAudioFocusChange,
                     )
                     playbackFocusGranted = focusGen != null
@@ -1673,6 +1988,7 @@ class PttForegroundService : Service() {
                     }
                 }
                 PttEffect.ReleasePlaybackFocus -> {
+                    reusePlaybackFocusOnResume = false
                     playbackFocusGranted = false
                     bluetoothAudioRouter.releasePlaybackFocus()
                 }
@@ -1687,11 +2003,91 @@ class PttForegroundService : Service() {
                 }
                 PttEffect.StopRecording -> audioBurstRecorder.requestStop()
                 PttEffect.DiscardRecording -> cancelBurstRecording()
+                is PttEffect.PauseTts -> {
+                    if (!effect.keepFocusForTransientLoss) {
+                        wasPlayingBeforeTransientLoss = false
+                    }
+                    val bookmark = if (::agentTurnRunner.isInitialized && ::ttsPlayer.isInitialized) {
+                        agentTurnRunner.pauseSpeech { ttsPlayer.pause() }
+                    } else {
+                        null
+                    }
+                    if (bookmark != null) {
+                        lastPlaybackProgress = TtsPlaybackProgress(
+                            messageId = bookmark.messageId,
+                            spokenText = bookmark.spokenText,
+                            engine = bookmark.engine,
+                            voiceId = bookmark.voiceId,
+                            positionMs = bookmark.positionMs,
+                            durationMs = bookmark.durationMs,
+                            isBuffering = false,
+                            isExactDuration = bookmark.cachedWav != null,
+                            isSeekable = bookmark.isSeekable,
+                        )
+                    }
+                }
+                PttEffect.ResumeTts -> {
+                    stopVoicePreview()
+                    wasPlayingBeforeTransientLoss = false
+                    val skipItem = pendingSkipTargetItem.getAndSet(null)
+                    if (!playbackFocusDenied && ::agentTurnRunner.isInitialized) {
+                        if (skipItem != null) {
+                            if (::ttsPlayer.isInitialized) {
+                                ttsPlayer.clearBookmark()
+                            }
+                            lastPlaybackProgress = null
+                            agentTurnRunner.playExplicitItem(skipItem)
+                        } else {
+                            val bookmark = if (::ttsPlayer.isInitialized) ttsPlayer.currentBookmark() else null
+                            if (bookmark != null) {
+                                agentTurnRunner.resumeBookmark(bookmark)
+                            } else {
+                                agentTurnRunner.readLastReply()
+                            }
+                        }
+                    }
+                }
+                PttEffect.ClearPausedTts -> {
+                    wasPlayingBeforeTransientLoss = false
+                    reusePlaybackFocusOnResume = false
+                    pendingSkipTargetItem.set(null)
+                    seekDebounceJob?.cancel()
+                    lastPlaybackProgress = null
+                    val audibleMs = if (::ttsPlayer.isInitialized) ttsPlayer.currentAudibleElapsedMsOrNull() else null
+                    if (transition.previous == PttState.PAUSED_TTS && ::sessionResponseController.isInitialized) {
+                        when (transition.event) {
+                            is PttEvent.SingleTap,
+                            PttEvent.StopPlayback,
+                            -> sessionResponseController.onUserBargeIn(audibleMsOverride = audibleMs)
+                            is PttEvent.PlaybackInterruptedByTransport ->
+                                sessionResponseController.onSpeechInterruptedByTransport()
+                            else -> sessionResponseController.setSpeakingMessage(null)
+                        }
+                    }
+                    if (::agentTurnRunner.isInitialized) {
+                        agentTurnRunner.clearPausedContinuation()
+                    }
+                    if (::ttsPlayer.isInitialized) {
+                        ttsPlayer.clearBookmark()
+                    }
+                    if (::sessionResponseController.isInitialized) {
+                        sessionResponseController.setSpeakingMessage(null)
+                    }
+                }
                 PttEffect.StopTts -> {
+                    wasPlayingBeforeTransientLoss = false
+                    reusePlaybackFocusOnResume = false
+                    pendingSkipTargetItem.set(null)
+                    seekDebounceJob?.cancel()
+                    lastPlaybackProgress = null
+                    val audibleMs = if (::ttsPlayer.isInitialized) ttsPlayer.currentAudibleElapsedMsOrNull() else null
                     if (transition.previous == PttState.SPEAKING_TTS && ::sessionResponseController.isInitialized) {
                         when (transition.event) {
-                            is PttEvent.SingleTap -> sessionResponseController.onUserBargeIn()
-                            is PttEvent.PlaybackInterruptedByTransport -> sessionResponseController.onSpeechInterruptedByTransport()
+                            is PttEvent.SingleTap,
+                            PttEvent.StopPlayback,
+                            -> sessionResponseController.onUserBargeIn(audibleMsOverride = audibleMs)
+                            is PttEvent.PlaybackInterruptedByTransport ->
+                                sessionResponseController.onSpeechInterruptedByTransport()
                             else -> Unit
                         }
                     }
@@ -1954,23 +2350,78 @@ class PttForegroundService : Service() {
             pttState = current.name,
             details = mapOf("focusChange" to focusChangeName(focusChange)),
         )
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
-            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-        ) {
-            if (stateMachine.currentState == PttState.PERMISSION_BLOCKED) {
-                if (::agentTurnRunner.isInitialized) {
-                    agentTurnRunner.cancelSpeechJobs()
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (current == PttState.SPEAKING_TTS) {
+                    wasPlayingBeforeTransientLoss = true
+                    dispatchInternal(
+                        PttEvent.PausePlayback(byTransientFocusLoss = true),
+                        requiredStates = setOf(PttState.SPEAKING_TTS),
+                        requiredPinGeneration = null,
+                    )
+                } else if (current == PttState.PERMISSION_BLOCKED) {
+                    if (::agentTurnRunner.isInitialized) {
+                        agentTurnRunner.cancelSpeechJobs()
+                    }
+                    stopTtsWithBargeInCooldown()
+                } else {
+                    if (!current.isBusyWithTurn) {
+                        stopVoicePreview()
+                    }
+                    dispatchInternal(
+                        PttEvent.PlaybackInterruptedByTransport,
+                        requiredStates = setOf(PttState.STAGED_DRAFT_SPEAKING),
+                        requiredPinGeneration = null,
+                    )
                 }
-                stopTtsWithBargeInCooldown()
-            } else {
-                if (!stateMachine.currentState.isBusyWithTurn) {
-                    stopVoicePreview()
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (current == PttState.SPEAKING_TTS && isMediaPlayerModeActive()) {
+                    wasPlayingBeforeTransientLoss = true
+                    dispatchInternal(
+                        PttEvent.PausePlayback(byTransientFocusLoss = true),
+                        requiredStates = setOf(PttState.SPEAKING_TTS),
+                        requiredPinGeneration = null,
+                    )
                 }
-                dispatchInternal(
-                    PttEvent.PlaybackInterruptedByTransport,
-                    requiredStates = setOf(PttState.SPEAKING_TTS, PttState.STAGED_DRAFT_SPEAKING),
-                    requiredPinGeneration = null,
-                )
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                wasPlayingBeforeTransientLoss = false
+                if (current == PttState.SPEAKING_TTS) {
+                    dispatchInternal(
+                        PttEvent.PausePlayback(byTransientFocusLoss = false),
+                        requiredStates = setOf(PttState.SPEAKING_TTS),
+                        requiredPinGeneration = null,
+                    )
+                } else if (current == PttState.PERMISSION_BLOCKED) {
+                    if (::agentTurnRunner.isInitialized) {
+                        agentTurnRunner.cancelSpeechJobs()
+                    }
+                    stopTtsWithBargeInCooldown()
+                } else {
+                    if (!current.isBusyWithTurn) {
+                        stopVoicePreview()
+                    }
+                    dispatchInternal(
+                        PttEvent.PlaybackInterruptedByTransport,
+                        requiredStates = setOf(PttState.STAGED_DRAFT_SPEAKING),
+                        requiredPinGeneration = null,
+                    )
+                }
+            }
+
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (wasPlayingBeforeTransientLoss) {
+                    wasPlayingBeforeTransientLoss = false
+                    reusePlaybackFocusOnResume = true
+                    dispatchInternal(
+                        PttEvent.ResumePlayback,
+                        requiredStates = setOf(PttState.PAUSED_TTS),
+                        requiredPinGeneration = null,
+                    )
+                }
             }
         }
     }
@@ -2160,23 +2611,142 @@ class PttForegroundService : Service() {
     private fun isScreenOffNow(): Boolean =
         if (::powerManager.isInitialized) !powerManager.isInteractive else false
 
+    private fun currentPlaybackMode(): TtsPlaybackMode =
+        if (::tokenStore.isInitialized) tokenStore.getEffectiveTtsPlaybackMode() else TtsPlaybackMode.DEFAULT
+
+    private fun isMediaPlayerModeActive(): Boolean =
+        currentPlaybackMode() == TtsPlaybackMode.MEDIA_PLAYER
+
+    private fun playbackFocusModeFor(state: PttState): PlaybackFocusMode =
+        if (state == PttState.SPEAKING_TTS && isMediaPlayerModeActive()) {
+            PlaybackFocusMode.EXCLUSIVE_GAIN
+        } else {
+            PlaybackFocusMode.TRANSIENT_MAY_DUCK
+        }
+
     private fun currentGroupingMode(): TapGroupingMode =
         MediaButtonGestureDetector.groupingModeFor(
             state = stateMachine.currentState,
             tapMode = if (::tokenStore.isInitialized) tokenStore.getHeadsetTapMode() else HeadsetTapMode.MULTI_TAP,
+            isStandalonePlayback = stateMachine.isStandalonePlayback,
         )
 
     private fun isAvrcpTrackControlsEnabled(): Boolean =
         !::tokenStore.isInitialized || tokenStore.getAvrcpTrackControlsEnabled()
 
+    private fun handleTtsPlaybackProgress(progress: TtsPlaybackProgress) {
+        if (!isMediaPlayerModeActive()) return
+        val cur = stateMachine.currentState
+        if (cur != PttState.SPEAKING_TTS && cur != PttState.PAUSED_TTS) return
+        val prev = lastPlaybackProgress
+        lastPlaybackProgress = progress
+
+        val now = SystemClock.elapsedRealtime()
+        val bufferingChanged = (prev == null) ||
+            prev.isBuffering != progress.isBuffering ||
+            prev.messageId != progress.messageId ||
+            prev.isSeekable != progress.isSeekable
+        val shouldRefreshNotif = bufferingChanged || (now - lastNotificationProgressAtMs) >= 1_000L
+        if (shouldRefreshNotif) {
+            lastNotificationProgressAtMs = now
+        }
+        if (::serviceScope.isInitialized) {
+            serviceScope.launch(Dispatchers.Main.immediate) {
+                val activeState = stateMachine.currentState
+                if (activeState != PttState.SPEAKING_TTS && activeState != PttState.PAUSED_TTS) return@launch
+                synchronized(dispatchLock) {
+                    syncMediaSessionAndVolumeControlsLocked(activeState)
+                }
+                if (shouldRefreshNotif) {
+                    updateForegroundNotification(activeState)
+                }
+            }
+        }
+    }
+
+    private data class ResolvedMediaPresentation(
+        val title: String,
+        val subtitle: String,
+        val subText: String,
+        val positionMs: Long,
+        val durationMs: Long,
+        val isBuffering: Boolean,
+        val isSeekable: Boolean,
+    )
+
+    private fun resolveMediaPresentation(pttState: PttState): ResolvedMediaPresentation? {
+        if (!isMediaPlayerModeActive() || (pttState != PttState.SPEAKING_TTS && pttState != PttState.PAUSED_TTS)) {
+            return null
+        }
+        val progress = lastPlaybackProgress
+        val bookmark = if (::ttsPlayer.isInitialized) ttsPlayer.currentBookmark() else null
+        val feed = if (::sessionResponseController.isInitialized) sessionResponseController.feedState.value else null
+        val inspectable = feed?.inspectableResponses.orEmpty()
+        val activeId = progress?.messageId ?: bookmark?.messageId ?: feed?.speakingMessageId ?: feed?.focusedMessageId
+        val activeIdx = activeId?.let { id -> inspectable.indexOfFirst { it.messageId == id } }?.takeIf { it >= 0 }
+        val focusedItem = activeId?.let { id -> inspectable.firstOrNull { it.messageId == id } } ?: feed?.focusedResponse
+        val sessionTitle = if (::tokenStore.isInitialized) {
+            tokenStore.getPinnedSession()?.let(::formatSpeechSessionLabel)
+        } else {
+            null
+        } ?: "OpenChamber PTT"
+
+        val snippetSource = progress?.spokenText?.takeIf { it.isNotBlank() }
+            ?: bookmark?.spokenText?.takeIf { it.isNotBlank() }
+            ?: _lastSpokenSummary.value?.takeIf { it.isNotBlank() }
+            ?: focusedItem?.assistantText?.takeIf { it.isNotBlank() }
+            ?: _lastReply.value?.takeIf { it.isNotBlank() }
+        val title = snippetSource
+            ?.replace('\n', ' ')
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.take(72)
+            ?.ifBlank { null }
+            ?: sessionTitle
+
+        val engineTitle = progress?.engine?.shortTitle ?: bookmark?.engine?.shortTitle
+        val countPart = if (activeIdx != null && inspectable.size > 1) {
+            "Response ${activeIdx + 1}/${inspectable.size}"
+        } else {
+            null
+        }
+        val subtitle = listOfNotNull(sessionTitle, countPart, engineTitle).joinToString(" · ")
+        val durMs = (progress?.durationMs ?: bookmark?.durationMs ?: 1_000L).coerceAtLeast(1L)
+        val posMs = (progress?.positionMs ?: bookmark?.positionMs ?: 0L).coerceIn(0L, durMs)
+        val isBuffering = pttState == PttState.SPEAKING_TTS && (progress?.isBuffering ?: false)
+        val isSeekable = progress?.isSeekable ?: bookmark?.isSeekable ?: false
+        val timeText = "${formatElapsedClock(posMs)} / ${formatElapsedClock(durMs)}"
+        val subText = when {
+            pttState == PttState.PAUSED_TTS -> "Paused · $timeText"
+            isBuffering -> "Synthesizing…"
+            else -> timeText
+        }
+        return ResolvedMediaPresentation(
+            title = title,
+            subtitle = subtitle,
+            subText = subText,
+            positionMs = posMs,
+            durationMs = durMs,
+            isBuffering = isBuffering,
+            isSeekable = isSeekable,
+        )
+    }
+
     private fun syncMediaSessionAndVolumeControlsLocked(pttState: PttState) {
         val screenOff = isScreenOffNow()
         val draftVolumeEnabled = ::tokenStore.isInitialized && tokenStore.getVolumeKeyDraftMode().isEnabled
+        val presentation = resolveMediaPresentation(pttState)
         if (::mediaSessionController.isInitialized) {
             mediaSessionController.updatePlaybackState(
                 pttState = pttState,
                 isScreenOff = screenOff,
                 draftVolumeEnabled = draftVolumeEnabled,
+                mediaTitle = presentation?.title,
+                mediaSubtitle = presentation?.subtitle,
+                mediaPositionMs = presentation?.positionMs ?: 0L,
+                mediaDurationMs = presentation?.durationMs ?: 0L,
+                isMediaBuffering = presentation?.isBuffering ?: false,
+                isMediaSeekable = presentation?.isSeekable ?: false,
             )
         }
         if (::volumeKeyActionController.isInitialized && ::tokenStore.isInitialized) {
@@ -2332,6 +2902,22 @@ class PttForegroundService : Service() {
         }
     }
 
+    private fun buildMediaNotificationConfig(
+        pttState: PttState,
+        isStandalonePlayback: Boolean,
+    ): MediaPlaybackNotificationConfig? {
+        if (!::mediaSessionController.isInitialized) return null
+        val presentation = resolveMediaPresentation(pttState) ?: return null
+        return MediaPlaybackNotificationConfig(
+            sessionToken = mediaSessionController.sessionToken,
+            title = presentation.title,
+            subtitle = presentation.subtitle,
+            subText = presentation.subText,
+            isPlaying = pttState == PttState.SPEAKING_TTS,
+            isStandalonePlayback = isStandalonePlayback,
+        )
+    }
+
     private fun startForegroundWithState(
         pttState: PttState,
         serviceType: Int = resolveForegroundServiceType(pttState),
@@ -2342,7 +2928,13 @@ class PttForegroundService : Service() {
         } else {
             null
         }
-        val notification = notificationBuilder.buildNotification(pttState, isStandalonePlayback, statusOverride)
+        val mediaPlayback = buildMediaNotificationConfig(pttState, isStandalonePlayback)
+        val notification = notificationBuilder.buildNotification(
+            pttState = pttState,
+            isStandalonePlayback = isStandalonePlayback,
+            statusTextOverride = statusOverride,
+            mediaPlayback = mediaPlayback,
+        )
         ServiceCompat.startForeground(this, PttNotificationBuilder.NOTIFICATION_ID, notification, serviceType)
     }
 
@@ -2358,8 +2950,14 @@ class PttForegroundService : Service() {
         } else {
             null
         }
+        val mediaPlayback = buildMediaNotificationConfig(pttState, isStandalonePlayback)
         if (pttState == PttState.RECORDING && hasRecordAudioPermission()) {
-            val notification = notificationBuilder.buildNotification(pttState, isStandalonePlayback, statusOverride)
+            val notification = notificationBuilder.buildNotification(
+                pttState = pttState,
+                isStandalonePlayback = isStandalonePlayback,
+                statusTextOverride = statusOverride,
+                mediaPlayback = mediaPlayback,
+            )
             ServiceCompat.startForeground(
                 this,
                 PttNotificationBuilder.NOTIFICATION_ID,
@@ -2367,7 +2965,12 @@ class PttForegroundService : Service() {
                 resolveForegroundServiceType(pttState, isStandalonePlayback),
             )
         } else {
-            notificationBuilder.notifyServiceState(pttState, isStandalonePlayback, statusOverride)
+            notificationBuilder.notifyServiceState(
+                pttState = pttState,
+                isStandalonePlayback = isStandalonePlayback,
+                statusTextOverride = statusOverride,
+                mediaPlayback = mediaPlayback,
+            )
         }
     }
 
@@ -2412,6 +3015,17 @@ class PttForegroundService : Service() {
         const val ACTION_PULL_BACK_DRAFT = "com.openchamber.ptt.action.PULL_BACK_DRAFT"
         const val ACTION_STOP_SERVICE = "com.openchamber.ptt.action.STOP_SERVICE"
         const val ACTION_ENSURE_MEDIA_FOREGROUND = "com.openchamber.ptt.action.ENSURE_MEDIA_FOREGROUND"
+        const val ACTION_RESUME_PLAYBACK = "com.openchamber.ptt.action.RESUME_PLAYBACK"
+        const val ACTION_STOP_PLAYBACK = "com.openchamber.ptt.action.STOP_PLAYBACK"
+        const val ACTION_MEDIA_PLAY = "com.openchamber.ptt.action.MEDIA_PLAY"
+        const val ACTION_MEDIA_PAUSE = "com.openchamber.ptt.action.MEDIA_PAUSE"
+        const val ACTION_MEDIA_REWIND_15S = "com.openchamber.ptt.action.MEDIA_REWIND_15S"
+        const val ACTION_MEDIA_FORWARD_15S = "com.openchamber.ptt.action.MEDIA_FORWARD_15S"
+        const val ACTION_MEDIA_PREV = "com.openchamber.ptt.action.MEDIA_PREV"
+        const val ACTION_MEDIA_NEXT = "com.openchamber.ptt.action.MEDIA_NEXT"
+
+        private const val SEEK_DEBOUNCE_MS = 200L
+        private const val RESTART_THRESHOLD_MS = 3_000L
 
         const val SAMPLE_RATE_HZ = 16_000
         const val CHUNK_DURATION_MS = 200
@@ -2468,7 +3082,9 @@ class PttForegroundService : Service() {
                 PlaybackStateCompat.STATE_PAUSED
             }
 
-            PttState.ARMED_IDLE -> PlaybackStateCompat.STATE_PAUSED
+            PttState.ARMED_IDLE,
+            PttState.PAUSED_TTS,
+            -> PlaybackStateCompat.STATE_PAUSED
 
             PttState.PERMISSION_BLOCKED,
             PttState.ERROR,
@@ -2481,7 +3097,8 @@ class PttForegroundService : Service() {
                 return false
             }
             return (transition.previous == PttState.PERMISSION_BLOCKED && transition.event is PttEvent.Arm) ||
-                (transition.previous == PttState.SPEAKING_TTS && transition.event is PttEvent.SingleTap)
+                ((transition.previous == PttState.SPEAKING_TTS || transition.previous == PttState.PAUSED_TTS) &&
+                    (transition.event is PttEvent.SingleTap || transition.event is PttEvent.StopPlayback))
         }
 
         @SuppressLint("InlinedApi")
@@ -2505,7 +3122,9 @@ class PttForegroundService : Service() {
             if (transition.current != PttState.ARMED_IDLE && transition.current != PttState.STAGED_DRAFT) {
                 return false
             }
-            if (transition.previous == PttState.SPEAKING_TTS && transition.event is PttEvent.SingleTap) {
+            if ((transition.previous == PttState.SPEAKING_TTS || transition.previous == PttState.PAUSED_TTS) &&
+                (transition.event is PttEvent.SingleTap || transition.event is PttEvent.StopPlayback)
+            ) {
                 return false
             }
             if (transition.event is PttEvent.PlaybackInterruptedByTransport) {
@@ -2565,6 +3184,7 @@ class PttForegroundService : Service() {
                 return when (state) {
                     PttState.RECORDING,
                     PttState.SPEAKING_TTS,
+                    PttState.PAUSED_TTS,
                     PttState.STAGED_DRAFT_SPEAKING,
                     -> ScoDropAction.RELEASE_ONLY
                     else -> ScoDropAction.IGNORE
@@ -2576,10 +3196,18 @@ class PttForegroundService : Service() {
             return when (state) {
                 PttState.RECORDING -> ScoDropAction.TRIGGER_STOP_SEND
                 PttState.SPEAKING_TTS,
+                PttState.PAUSED_TTS,
                 PttState.STAGED_DRAFT_SPEAKING,
                 -> ScoDropAction.RELEASE_ONLY
                 else -> ScoDropAction.RELEASE_ONLY
             }
+        }
+
+        internal fun formatElapsedClock(ms: Long): String {
+            val totalSecs = (ms / 1000L).coerceAtLeast(0L)
+            val mins = totalSecs / 60L
+            val secs = totalSecs % 60L
+            return "$mins:${secs.toString().padStart(2, '0')}"
         }
 
         internal fun remainingBargeInCooldownMs(

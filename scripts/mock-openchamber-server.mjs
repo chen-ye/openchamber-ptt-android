@@ -392,6 +392,40 @@ function recordLine(line) {
   }
 }
 
+function buildMockToneWav(durationSec = 22, sampleRate = 24_000) {
+  const numSamples = durationSec * sampleRate;
+  const dataSize = numSamples * 2;
+  const buf = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buf);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  view.setUint32(8, 0, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataSize, true);
+  for (let i = 0; i < numSamples; i += 1) {
+    const env = (i % sampleRate) < sampleRate * 0.7 ? 0.12 : 0.02;
+    const sample = Math.round(Math.sin((2 * Math.PI * 220 * i) / sampleRate) * 32767 * env);
+    view.setInt16(44 + i * 2, sample, true);
+  }
+  return new Uint8Array(buf);
+}
+
+const mockSpeechWav = buildMockToneWav(22, 24_000);
+
 const servers = ports.map((port, idx) => {
   const label = `srv${idx + 1}`;
   const sessions = idx === 0 ? buildPrimarySessions() : buildSecondarySessions(idx + 1);
@@ -781,6 +815,29 @@ const servers = ports.map((port, idx) => {
           }, 300);
 
           return Response.json({ ok: true, id: userMsgId });
+        }
+
+        if (url.pathname === "/api/tts/speak" || url.pathname === "/api/dictation/tts/speak") {
+          return new Response(mockSpeechWav, {
+            status: 200,
+            headers: { "Content-Type": "audio/wav" },
+          });
+        }
+
+        if (url.pathname === "/api/small-model/generate" && req.method === "POST") {
+          const body = await req.json().catch(() => ({}));
+          const rawPrompt = typeof body?.prompt === "string" ? body.prompt : "";
+          const replyText = rawPrompt
+            .replace(/^[\s\S]*?Assistant reply:\s*/i, "")
+            .replace(/[`*_#]/g, "")
+            .trim() || "Build succeeded cleanly.";
+          return Response.json({ text: replyText });
+        }
+
+        if (url.pathname === "/api/text/summarize" && req.method === "POST") {
+          const body = await req.json().catch(() => ({}));
+          const rawText = typeof body?.text === "string" ? body.text : "";
+          return Response.json({ summary: rawText.replace(/[`*_#]/g, "").trim() || "Summary ready." });
         }
 
         if (url.pathname === "/api/guests/gemini-tts-bridge/service/request") {

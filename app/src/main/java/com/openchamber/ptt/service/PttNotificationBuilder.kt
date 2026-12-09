@@ -6,11 +6,22 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.support.v4.media.session.MediaSessionCompat
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
+import androidx.media.app.NotificationCompat.MediaStyle
 import com.openchamber.ptt.MainActivity
 import com.openchamber.ptt.R
+
+internal data class MediaPlaybackNotificationConfig(
+    val sessionToken: MediaSessionCompat.Token,
+    val title: String,
+    val subtitle: String,
+    val subText: String? = null,
+    val isPlaying: Boolean,
+    val isStandalonePlayback: Boolean,
+)
 
 internal data class PttNotificationActionSpec(
     @StringRes val labelRes: Int?,
@@ -85,7 +96,11 @@ internal class PttNotificationBuilder(
         pttState: PttState,
         isStandalonePlayback: Boolean,
         statusTextOverride: String? = null,
+        mediaPlayback: MediaPlaybackNotificationConfig? = null,
     ): Notification {
+        if (mediaPlayback != null && (pttState == PttState.SPEAKING_TTS || pttState == PttState.PAUSED_TTS)) {
+            return buildMediaPlaybackNotification(mediaPlayback)
+        }
         val status = statusTextOverride?.takeIf { it.isNotBlank() } ?: statusTextForState(pttState)
         val builder = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_ptt_mic)
@@ -110,14 +125,74 @@ internal class PttNotificationBuilder(
         return builder.build()
     }
 
+    private fun buildMediaPlaybackNotification(config: MediaPlaybackNotificationConfig): Notification {
+        val playPauseAction = if (config.isPlaying) {
+            NotificationCompat.Action.Builder(
+                R.drawable.ic_pause,
+                context.getString(R.string.ptt_action_pause),
+                serviceActionPendingIntent(PttForegroundService.ACTION_MEDIA_PAUSE, REQUEST_CODE_MEDIA_PAUSE),
+            ).build()
+        } else {
+            NotificationCompat.Action.Builder(
+                R.drawable.ic_play,
+                context.getString(R.string.ptt_action_resume),
+                serviceActionPendingIntent(PttForegroundService.ACTION_MEDIA_PLAY, REQUEST_CODE_MEDIA_PLAY),
+            ).build()
+        }
+        val builder = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_ptt_mic)
+            .setContentTitle(config.title)
+            .setContentText(config.subtitle)
+            .setSubText(config.subText)
+            .setContentIntent(mainActivityPendingIntent())
+            .setOngoing(config.isPlaying)
+            .setDeleteIntent(
+                serviceActionPendingIntent(
+                    PttForegroundService.ACTION_STOP_PLAYBACK,
+                    REQUEST_CODE_STOP_PLAYBACK,
+                ),
+            )
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(
+                R.drawable.ic_replay_15,
+                "-15s",
+                serviceActionPendingIntent(PttForegroundService.ACTION_MEDIA_REWIND_15S, REQUEST_CODE_MEDIA_REWIND),
+            )
+            .addAction(
+                R.drawable.ic_skip_previous,
+                "Previous",
+                serviceActionPendingIntent(PttForegroundService.ACTION_MEDIA_PREV, REQUEST_CODE_MEDIA_PREV),
+            )
+            .addAction(playPauseAction)
+            .addAction(
+                R.drawable.ic_skip_next,
+                "Next",
+                serviceActionPendingIntent(PttForegroundService.ACTION_MEDIA_NEXT, REQUEST_CODE_MEDIA_NEXT),
+            )
+            .addAction(
+                R.drawable.ic_forward_15,
+                "+15s",
+                serviceActionPendingIntent(PttForegroundService.ACTION_MEDIA_FORWARD_15S, REQUEST_CODE_MEDIA_FORWARD),
+            )
+            .setStyle(
+                MediaStyle()
+                    .setMediaSession(config.sessionToken)
+                    .setShowActionsInCompactView(1, 2, 3),
+            )
+        return builder.build()
+    }
+
     fun notifyServiceState(
         pttState: PttState,
         isStandalonePlayback: Boolean,
         statusTextOverride: String? = null,
+        mediaPlayback: MediaPlaybackNotificationConfig? = null,
     ) {
         notificationManager.notify(
             NOTIFICATION_ID,
-            buildNotification(pttState, isStandalonePlayback, statusTextOverride),
+            buildNotification(pttState, isStandalonePlayback, statusTextOverride, mediaPlayback),
         )
     }
 
@@ -228,6 +303,14 @@ internal class PttNotificationBuilder(
         const val REQUEST_CODE_COMMIT_DRAFT = 2006
         const val REQUEST_CODE_PULL_BACK = 2007
         const val REQUEST_CODE_STOP_RECORDING_MIRROR = 2008
+        const val REQUEST_CODE_RESUME_PLAYBACK = 2009
+        const val REQUEST_CODE_STOP_PLAYBACK = 2010
+        const val REQUEST_CODE_MEDIA_PLAY = 2011
+        const val REQUEST_CODE_MEDIA_PAUSE = 2012
+        const val REQUEST_CODE_MEDIA_REWIND = 2013
+        const val REQUEST_CODE_MEDIA_FORWARD = 2014
+        const val REQUEST_CODE_MEDIA_PREV = 2015
+        const val REQUEST_CODE_MEDIA_NEXT = 2016
 
         internal fun recordingMirrorSpec(): RecordingMirrorNotificationSpec =
             RecordingMirrorNotificationSpec()
@@ -244,6 +327,7 @@ internal class PttNotificationBuilder(
             PttState.STAGED_DRAFT_SPEAKING -> R.string.ptt_status_staged_draft_speaking
             PttState.WAITING_AGENT -> R.string.ptt_status_waiting_agent
             PttState.SPEAKING_TTS -> R.string.ptt_status_speaking_tts
+            PttState.PAUSED_TTS -> R.string.ptt_status_paused_tts
             PttState.PERMISSION_BLOCKED -> R.string.ptt_status_permission_blocked
             PttState.ERROR -> R.string.ptt_status_error
         }
@@ -354,6 +438,35 @@ internal class PttNotificationBuilder(
                         labelText = "Stop",
                         action = PttForegroundService.ACTION_TOGGLE_PTT,
                         requestCode = REQUEST_CODE_TOGGLE,
+                    ),
+                )
+                if (!isStandalonePlayback) {
+                    add(
+                        PttNotificationActionSpec(
+                            labelRes = R.string.ptt_action_disarm,
+                            labelText = null,
+                            action = PttForegroundService.ACTION_DISARM,
+                            requestCode = REQUEST_CODE_DISARM,
+                        ),
+                    )
+                }
+            }
+
+            PttState.PAUSED_TTS -> buildList {
+                add(
+                    PttNotificationActionSpec(
+                        labelRes = R.string.ptt_action_resume,
+                        labelText = null,
+                        action = PttForegroundService.ACTION_RESUME_PLAYBACK,
+                        requestCode = REQUEST_CODE_RESUME_PLAYBACK,
+                    ),
+                )
+                add(
+                    PttNotificationActionSpec(
+                        labelRes = R.string.ptt_action_stop_playback,
+                        labelText = null,
+                        action = PttForegroundService.ACTION_STOP_PLAYBACK,
+                        requestCode = REQUEST_CODE_STOP_PLAYBACK,
                     ),
                 )
                 if (!isStandalonePlayback) {

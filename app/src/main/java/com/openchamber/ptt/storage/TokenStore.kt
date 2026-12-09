@@ -20,6 +20,7 @@ import com.openchamber.ptt.tts.SttEngine
 import com.openchamber.ptt.tts.TtsEngine
 import com.openchamber.ptt.tts.TtsEngineOption
 import com.openchamber.ptt.tts.TtsInputMode
+import com.openchamber.ptt.tts.TtsPlaybackMode
 import com.openchamber.ptt.tts.VoicePipelineDefaults
 import com.openchamber.ptt.tts.VoiceRole
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,6 +71,7 @@ data class ServerRoleCloudOverride(
 data class ServerVoiceOverride(
     val ttsPipeline: List<TtsEngineOption>? = null,
     val ttsInputMode: TtsInputMode? = null,
+    val ttsPlaybackMode: TtsPlaybackMode? = null,
     val spokenDetailLevel: SpokenDetailLevel? = null,
     val sttEngine: SttEngine? = null,
     val sttFallbackToParakeet: Boolean? = null,
@@ -134,6 +136,7 @@ class TokenStore(
         val rawRoleProfiles: RoleVoiceProfileMap,
         val ttsPipeline: List<TtsEngineOption>,
         val ttsInputMode: TtsInputMode,
+        val ttsPlaybackMode: TtsPlaybackMode,
         val spokenDetailLevel: SpokenDetailLevel,
         val sttEngine: SttEngine,
         val sttFallbackToParakeet: Boolean,
@@ -239,6 +242,10 @@ class TokenStore(
                 ?.takeIf { it.isNotBlank() }
                 ?.let { raw -> runCatching { TtsInputMode.valueOf(raw) }.getOrDefault(TtsInputMode.SUMMARIZED) }
                 ?: TtsInputMode.SUMMARIZED,
+            ttsPlaybackMode = prefs.getString(KEY_TTS_PLAYBACK_MODE, null)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { raw -> runCatching { TtsPlaybackMode.valueOf(raw) }.getOrDefault(TtsPlaybackMode.DEFAULT) }
+                ?: TtsPlaybackMode.DEFAULT,
             spokenDetailLevel = prefs.getString(KEY_SPOKEN_DETAIL_LEVEL, null)
                 ?.takeIf { it.isNotBlank() }
                 ?.let { raw -> runCatching { SpokenDetailLevel.valueOf(raw) }.getOrDefault(SpokenDetailLevel.BALANCED) }
@@ -816,6 +823,29 @@ class TokenStore(
             overrideUpdate = { it.copy(ttsInputMode = mode) },
         )
 
+    fun getTtsPlaybackMode(): TtsPlaybackMode = snapshot.globalVoice.ttsPlaybackMode
+
+    fun setTtsPlaybackMode(mode: TtsPlaybackMode) {
+        mutateLocked { current ->
+            prefs.edit().putString(KEY_TTS_PLAYBACK_MODE, mode.name).apply()
+            current.copy(globalVoice = current.globalVoice.copy(ttsPlaybackMode = mode)) to Unit
+        }
+    }
+
+    fun getEffectiveTtsPlaybackMode(serverId: String? = getActiveServer()?.id): TtsPlaybackMode =
+        effectiveSetting(
+            serverId = serverId,
+            overridePick = { it.ttsPlaybackMode },
+            globalPick = { it.ttsPlaybackMode },
+        )
+
+    fun saveTtsPlaybackMode(mode: TtsPlaybackMode, customServerId: String? = null) =
+        updateSetting(
+            customServerId = customServerId,
+            globalSave = { setTtsPlaybackMode(mode) },
+            overrideUpdate = { it.copy(ttsPlaybackMode = mode) },
+        )
+
     fun getSpokenDetailLevel(): SpokenDetailLevel = snapshot.globalVoice.spokenDetailLevel
 
     fun setSpokenDetailLevel(level: SpokenDetailLevel) {
@@ -1265,6 +1295,7 @@ class TokenStore(
         private const val KEY_SYSTEM_TTS_VOICE = "system_tts_voice"
         private const val KEY_TTS_PIPELINE = "tts_pipeline"
         private const val KEY_TTS_INPUT_MODE = "tts_input_mode"
+        private const val KEY_TTS_PLAYBACK_MODE = "tts_playback_mode"
         private const val KEY_SPOKEN_DETAIL_LEVEL = "spoken_detail_level"
         private const val KEY_STT_ENGINE = "stt_engine"
         private const val KEY_STT_FALLBACK_PARAKEET = "stt_fallback_parakeet"

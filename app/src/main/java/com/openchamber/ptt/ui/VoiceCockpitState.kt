@@ -60,6 +60,7 @@ import com.openchamber.ptt.tts.TtsEngine
 import com.openchamber.ptt.tts.TtsEngineOption
 import com.openchamber.ptt.tts.TtsException
 import com.openchamber.ptt.tts.TtsInputMode
+import com.openchamber.ptt.tts.TtsPlaybackMode
 import com.openchamber.ptt.tts.TtsPlayer
 import com.openchamber.ptt.tts.TtsVoice
 import com.openchamber.ptt.tts.VoicePipelineDefaults
@@ -100,6 +101,7 @@ internal class VoiceCockpitState(
     private val pendingQuickTranscriptState: State<String?>,
     private val sendGraceRemainingMsState: State<Long?>,
     private val isOrganizingDraftState: State<Boolean>,
+    private val isStandalonePlaybackState: State<Boolean>,
     private val responseFeedState: State<ResponseFeedState>,
     private val cuePackWarmStateState: State<CuePackWarmState>,
     showSessionPickerState: MutableState<Boolean>,
@@ -157,6 +159,8 @@ internal class VoiceCockpitState(
     var ttsPipeline by mutableStateOf(tokenStore.getEffectiveTtsPipeline())
         private set
     var ttsInputMode by mutableStateOf(tokenStore.getEffectiveTtsInputMode())
+        private set
+    var ttsPlaybackMode by mutableStateOf(tokenStore.getEffectiveTtsPlaybackMode())
         private set
     var spokenDetailLevel by mutableStateOf(tokenStore.getEffectiveSpokenDetailLevel())
         private set
@@ -242,6 +246,8 @@ internal class VoiceCockpitState(
         get() = sendGraceRemainingMsState.value
     val isOrganizingDraft: Boolean
         get() = isOrganizingDraftState.value
+    val isStandalonePlayback: Boolean
+        get() = isStandalonePlaybackState.value
     val responseFeed: ResponseFeedState
         get() = responseFeedState.value
     val cuePackWarmState: CuePackWarmState
@@ -271,7 +277,8 @@ internal class VoiceCockpitState(
             (pttState == PttState.DISARMED ||
                 pttState == PttState.ARMED_IDLE ||
                 pttState == PttState.STAGED_DRAFT ||
-                pttState == PttState.SPEAKING_TTS)
+                pttState == PttState.SPEAKING_TTS ||
+                pttState == PttState.PAUSED_TTS)
 
     val selectedSystemVoiceLabel: String?
         get() = selectedSystemVoice?.let { id ->
@@ -317,6 +324,7 @@ internal class VoiceCockpitState(
         selectedSystemVoice = tokenStore.getSystemTtsVoice()
         ttsPipeline = tokenStore.getEffectiveTtsPipeline(serverId)
         ttsInputMode = tokenStore.getEffectiveTtsInputMode(serverId)
+        ttsPlaybackMode = tokenStore.getEffectiveTtsPlaybackMode(serverId)
         spokenDetailLevel = tokenStore.getEffectiveSpokenDetailLevel(serverId)
         sttEngine = tokenStore.getEffectiveSttEngine(serverId)
         sttFallbackToParakeet = tokenStore.getEffectiveSttFallbackToParakeet(serverId)
@@ -671,6 +679,7 @@ internal class VoiceCockpitState(
                 ServerVoiceOverride(
                     ttsPipeline = ttsPipeline,
                     ttsInputMode = ttsInputMode,
+                    ttsPlaybackMode = ttsPlaybackMode,
                     spokenDetailLevel = spokenDetailLevel,
                     sttEngine = sttEngine,
                     sttFallbackToParakeet = sttFallbackToParakeet,
@@ -697,6 +706,12 @@ internal class VoiceCockpitState(
     fun selectTtsInputMode(mode: TtsInputMode) {
         ttsInputMode = mode
         tokenStore.saveTtsInputMode(mode, customServerId)
+        syncServerStateFromStore()
+    }
+
+    fun selectTtsPlaybackMode(mode: TtsPlaybackMode) {
+        ttsPlaybackMode = mode
+        tokenStore.saveTtsPlaybackMode(mode, customServerId)
         syncServerStateFromStore()
     }
 
@@ -907,6 +922,14 @@ internal class VoiceCockpitState(
         boundService?.readPreviousMessage()
     }
 
+    fun resumePlayback() {
+        boundService?.resumePlayback()
+    }
+
+    fun stopPlayback() {
+        boundService?.stopPlayback()
+    }
+
     fun selectResponse(messageId: String) {
         boundService?.selectResponse(messageId)
     }
@@ -978,6 +1001,7 @@ internal fun rememberVoiceCockpitState(
     val pendingQuickTranscriptState = rememberUpdatedState(boundService?.pendingQuickTranscript?.collectAsState()?.value)
     val sendGraceRemainingMsState = rememberUpdatedState(boundService?.sendGraceRemainingMs?.collectAsState()?.value)
     val isOrganizingDraftState = rememberUpdatedState(boundService?.isOrganizingDraft?.collectAsState()?.value ?: false)
+    val isStandalonePlaybackState = rememberUpdatedState(boundService?.isStandalonePlayback?.collectAsState()?.value ?: false)
     val responseFeedState = rememberUpdatedState(
         boundService?.responseFeed?.collectAsState()?.value ?: ResponseFeedState(),
     )
@@ -1009,6 +1033,7 @@ internal fun rememberVoiceCockpitState(
             pendingQuickTranscriptState = pendingQuickTranscriptState,
             sendGraceRemainingMsState = sendGraceRemainingMsState,
             isOrganizingDraftState = isOrganizingDraftState,
+            isStandalonePlaybackState = isStandalonePlaybackState,
             responseFeedState = responseFeedState,
             cuePackWarmStateState = cuePackWarmStateState,
             showSessionPickerState = showSessionPickerState,

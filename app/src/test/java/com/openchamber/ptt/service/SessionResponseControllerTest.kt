@@ -12,6 +12,7 @@ import com.openchamber.ptt.voice.AssistantResponseItem
 import com.openchamber.ptt.voice.DirectVoiceAnswer
 import com.openchamber.ptt.voice.EventStreamClient
 import com.openchamber.ptt.voice.PromptTurnSettlement
+import com.openchamber.ptt.voice.ResponseFeedState
 import com.openchamber.ptt.voice.SessionClient
 import com.openchamber.ptt.voice.SessionTurnProjection
 import com.openchamber.ptt.voice.TurnEvent
@@ -111,6 +112,7 @@ class SessionResponseControllerTest {
         stateProvider: () -> PttState,
         playbackProvider: () -> Boolean = { false },
         onAutoSpeak: () -> Unit = {},
+        onFeedUpdated: (ResponseFeedState) -> Unit = {},
         lookupCachedSpokenSummary: ((String) -> String?)? = null,
         clockElapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
         onUnauthorized: ((serverId: String) -> Unit)? = null,
@@ -137,6 +139,7 @@ class SessionResponseControllerTest {
             currentState = stateProvider,
             isPlaybackActive = playbackProvider,
             onTriggerAutoSpeak = onAutoSpeak,
+            onFeedUpdated = onFeedUpdated,
             lookupCachedSpokenSummary = lookupCachedSpokenSummary,
             clockElapsedMs = clockElapsedMs,
             onUnauthorized = onUnauthorized,
@@ -2174,6 +2177,78 @@ class SessionResponseControllerTest {
                 assertEquals("tok_other", store.getServer(otherServer.id)?.token)
                 assertEquals(1, wsAttempts.get())
                 assertTrue(scope.isActive)
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `markItemHeardById reprojects unreadQueue and invokes onFeedUpdated while audibleMsOverride governs barge-in`() =
+        runBlocking {
+            val messagesPath = "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}"
+            val body = """
+                {
+                  "data": [
+                    {"id":"idle_2","type":"idle","outcome":"succeeded","time":{"created":500}},
+                    {"id":"a2","type":"assistant","finish":"stop","time":{"created":450,"completed":480},"content":[{"type":"text","text":"Second item"}]},
+                    {"id":"u2","type":"user","time":{"created":400},"text":"Two"},
+                    {"id":"idle_1","type":"idle","outcome":"succeeded","time":{"created":300}},
+                    {"id":"a1","type":"assistant","finish":"stop","time":{"created":200,"completed":250},"content":[{"type":"text","text":"First item"}]},
+                    {"id":"u1","type":"user","time":{"created":100},"text":"One"}
+                  ],
+                  "cursor":{}
+                }
+            """.trimIndent()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    messagesPath -> MockResponse().setResponseCode(200).setBody(body)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                var nowElapsedMs = 1_000L
+                val feedUpdates = CopyOnWriteArrayList<ResponseFeedState>()
+                val (store, session, controller) = createController(
+                    scope = scope,
+                    baseUrl = baseUrl,
+                    stateProvider = { PttState.ARMED_IDLE },
+                    onFeedUpdated = { feedUpdates.add(it) },
+                    clockElapsedMs = { nowElapsedMs },
+                )
+
+                store.saveReplyCursor(
+                    session.sessionKey,
+                    SessionReplyCursor(armedBaselineMessageId = SessionTurnProjection.SESSION_START_BASELINE, updatedAtMs = 1L),
+                )
+                controller.setArmed(true)
+                controller.ensureAutoSpeakAnchorBeforeTurn(SessionTurnProjection.SESSION_START_BASELINE)
+                controller.syncSessionTurns("init")
+                assertEquals(listOf("a1", "a2"), controller.feedState.value.unreadQueue.map { it.messageId })
+
+                // Even if wall-clock jumped +5_000ms (e.g. while paused), audibleMsOverride = 300ms does NOT mark a1 heard
+                controller.setSpeakingMessage("a1")
+                controller.notifySpeechPlaybackStarted("a1", estimatedDurationMs = 10_000L)
+                nowElapsedMs += 5_000L
+                controller.onUserBargeIn(audibleMsOverride = 300L)
+                assertNull(store.getReplyCursor(session.sessionKey)?.lastHeardMessageId)
+                assertEquals(listOf("a1", "a2"), controller.feedState.value.unreadQueue.map { it.messageId })
+
+                // Explicit markItemHeardById("a1") updates cursor, reprojects unreadQueue, AND fires onFeedUpdated
+                feedUpdates.clear()
+                controller.markItemHeardById("a1")
+                assertEquals("a1", store.getReplyCursor(session.sessionKey)?.lastHeardMessageId)
+                assertEquals(listOf("a2"), controller.feedState.value.unreadQueue.map { it.messageId })
+                assertEquals(listOf("a2"), feedUpdates.last().unreadQueue.map { it.messageId })
+
+                // audibleMsOverride >= 1_500ms commits a2 on barge-in
+                controller.setSpeakingMessage("a2")
+                controller.notifySpeechPlaybackStarted("a2", estimatedDurationMs = 10_000L)
+                controller.onUserBargeIn(audibleMsOverride = 1_600L)
+                assertEquals("a2", store.getReplyCursor(session.sessionKey)?.lastHeardMessageId)
+                assertTrue(controller.feedState.value.unreadQueue.isEmpty())
             } finally {
                 scope.cancel()
             }

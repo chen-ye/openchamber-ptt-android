@@ -224,6 +224,24 @@ class MlKitTtsSpeaker(
         useCommunicationUsage: Boolean,
         onPlaybackStarted: (() -> Unit)?,
     ) {
+        speakFromChunk(
+            text = text,
+            preferredVoiceName = preferredVoiceName,
+            useCommunicationUsage = useCommunicationUsage,
+            startChunkIndex = 0,
+            onPlaybackStarted = onPlaybackStarted,
+            onChunkStarted = null,
+        )
+    }
+
+    override suspend fun speakFromChunk(
+        text: String,
+        preferredVoiceName: String?,
+        useCommunicationUsage: Boolean,
+        startChunkIndex: Int,
+        onPlaybackStarted: (() -> Unit)?,
+        onChunkStarted: ((chunkIndex: Int, totalChunks: Int) -> Unit)?,
+    ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
@@ -254,9 +272,10 @@ class MlKitTtsSpeaker(
 
             val maxLen = runCatching { TextToSpeech.getMaxSpeechInputLength() }
                 .getOrDefault(3_900)
-                .coerceAtLeast(200)
+                .coerceIn(200, MLKIT_CHUNK_MAX_CHARS)
             val chunks = splitTextForSpeech(trimmed, maxLen)
             if (chunks.isEmpty()) return
+            val clampedStart = startChunkIndex.coerceIn(0, chunks.lastIndex)
 
             synchronized(clientLock) {
                 if (closed) {
@@ -279,12 +298,13 @@ class MlKitTtsSpeaker(
                     }
                     try {
                         withContext(Dispatchers.IO) {
-                            for ((index, chunk) in chunks.withIndex()) {
+                            for (index in clampedStart until chunks.size) {
+                                val chunk = chunks[index]
                                 val stillOwner = synchronized(clientLock) { !closed && activeSpeakToken == myToken }
                                 if (!stillOwner) {
                                     throw CancellationException("ML Kit GenAI TTS stopped")
                                 }
-                                val queueMode = if (index == 0) {
+                                val queueMode = if (index == clampedStart) {
                                     SpeechSynthesizerRequest.QueueMode.QUEUE_FLUSH
                                 } else {
                                     SpeechSynthesizerRequest.QueueMode.QUEUE_ADD
@@ -294,7 +314,8 @@ class MlKitTtsSpeaker(
                                     audioAttributes = attributes,
                                     queueMode = queueMode,
                                 )
-                                if (index == 0) {
+                                onChunkStarted?.invoke(index, chunks.size)
+                                if (index == clampedStart) {
                                     onPlaybackStarted?.invoke()
                                 }
                                 var errorMessage: String? = null
@@ -373,5 +394,9 @@ class MlKitTtsSpeaker(
             voices.firstOrNull { it.name.equals(preferredName, ignoreCase = true) }?.let { return it }
         }
         return voices.firstOrNull()
+    }
+
+    companion object {
+        private const val MLKIT_CHUNK_MAX_CHARS = 240
     }
 }

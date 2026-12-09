@@ -81,6 +81,7 @@ import com.openchamber.ptt.tts.SttEngine
 import com.openchamber.ptt.tts.TtsCacheStats
 import com.openchamber.ptt.tts.TtsEngineOption
 import com.openchamber.ptt.tts.TtsInputMode
+import com.openchamber.ptt.tts.TtsPlaybackMode
 import com.openchamber.ptt.tts.VoiceRole
 import com.openchamber.ptt.voice.MlKitAvailability
 import com.openchamber.ptt.voice.MlKitStatusReport
@@ -321,6 +322,8 @@ internal fun SettingsScreen(
     onUpdateTtsPipeline: (List<TtsEngineOption>) -> Unit,
     ttsInputMode: TtsInputMode,
     onSelectTtsInputMode: (TtsInputMode) -> Unit,
+    ttsPlaybackMode: TtsPlaybackMode,
+    onSelectTtsPlaybackMode: (TtsPlaybackMode) -> Unit,
     spokenDetailLevel: SpokenDetailLevel,
     onSelectSpokenDetailLevel: (SpokenDetailLevel) -> Unit,
     audioCueMode: AudioCueMode,
@@ -532,6 +535,8 @@ internal fun SettingsScreen(
                                 onToggleReorderingTts = { isReorderingTts = !isReorderingTts },
                                 ttsInputMode = ttsInputMode,
                                 onSelectTtsInputMode = onSelectTtsInputMode,
+                                ttsPlaybackMode = ttsPlaybackMode,
+                                onSelectTtsPlaybackMode = onSelectTtsPlaybackMode,
                                 spokenDetailLevel = spokenDetailLevel,
                                 onSelectSpokenDetailLevel = onSelectSpokenDetailLevel,
                                 audioCueMode = audioCueMode,

@@ -14,8 +14,29 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
     private val stopped = AtomicBoolean(false)
     private val trackLock = Any()
     private var audioTrack: AudioTrack? = null
+    private var activeSampleRate: Int = 0
+    private var activePrerollFrames: Int = 0
+    private var activeStartSpeechFrame: Int = 0
+    private var activeSpeechFramesInBuffer: Int = 0
+    private var capturedSpeechFrameValue: Int? = null
 
     override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) {
+        playFromOffset(
+            wav = wav,
+            prerollFrames = 0,
+            startSpeechFrame = 0,
+            useCommunicationUsage = useCommunicationUsage,
+            onProgress = null,
+        )
+    }
+
+    override suspend fun playFromOffset(
+        wav: WavAudio,
+        prerollFrames: Int,
+        startSpeechFrame: Int,
+        useCommunicationUsage: Boolean,
+        onProgress: ((positionMs: Long, durationMs: Long) -> Unit)?,
+    ) {
         if (stopped.get() || wav.pcmData.isEmpty()) return
 
         val channelMask = when (wav.channels) {
@@ -27,6 +48,16 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
         val encoding = resolveAudioEncoding(wav)
         val bytesPerSample = wav.bitsPerSample / 8
         val frameSize = (wav.channels * bytesPerSample).coerceAtLeast(1)
+        val totalWavFrames = wav.pcmData.size / frameSize
+        val safePrerollFrames = prerollFrames.coerceIn(0, totalWavFrames)
+        val safeStartSpeechFrame = startSpeechFrame.coerceAtLeast(0)
+        val speechFramesInBuffer = (totalWavFrames - safePrerollFrames).coerceAtLeast(0)
+        val fullSpeechFrames = safeStartSpeechFrame + speechFramesInBuffer
+        val fullDurationMs = if (wav.sampleRate > 0) {
+            ((fullSpeechFrames.toLong() * 1000L) / wav.sampleRate.toLong()).coerceAtLeast(1L)
+        } else {
+            1L
+        }
 
         val minBufferSize = AudioTrack.getMinBufferSize(wav.sampleRate, channelMask, encoding)
         if (minBufferSize <= 0) {
@@ -73,10 +104,23 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
                 throw CancellationException("TTS stopped")
             }
             audioTrack = track
+            activeSampleRate = wav.sampleRate
+            activePrerollFrames = safePrerollFrames
+            activeStartSpeechFrame = safeStartSpeechFrame
+            activeSpeechFramesInBuffer = speechFramesInBuffer
+            capturedSpeechFrameValue = safeStartSpeechFrame
         }
 
         try {
             track.play()
+            var lastReportedPosMs = -1L
+            val initialPosMs = positionMsForSpeechFrame(
+                speechFrame = safeStartSpeechFrame,
+                sampleRate = wav.sampleRate,
+                fullDurationMs = fullDurationMs,
+            )
+            onProgress?.invoke(initialPosMs, fullDurationMs)
+            lastReportedPosMs = initialPosMs
 
             val pcm = wav.pcmData
             val alignedChunkSize = ((WRITE_CHUNK_BYTES / frameSize).coerceAtLeast(1)) * frameSize
@@ -85,10 +129,10 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
             while (offset < pcm.size && !stopped.get() && currentCoroutineContext().isActive) {
                 val length = minOf(alignedChunkSize, pcm.size - offset)
                 val written = track.write(pcm, offset, length, AudioTrack.WRITE_BLOCKING)
+                if (stopped.get() || !currentCoroutineContext().isActive) {
+                    throw CancellationException("TTS stopped")
+                }
                 if (written < 0) {
-                    if (stopped.get()) {
-                        throw CancellationException("TTS stopped")
-                    }
                     throw IllegalStateException("AudioTrack.write failed with code $written")
                 }
                 if (written == 0) {
@@ -96,16 +140,57 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
                 } else {
                     offset += written
                 }
+                val currentSpeechFrame = sampleCurrentSpeechFrame(
+                    track = track,
+                    prerollFrames = safePrerollFrames,
+                    startSpeechFrame = safeStartSpeechFrame,
+                    speechFramesInBuffer = speechFramesInBuffer,
+                )
+                synchronized(trackLock) {
+                    if (!stopped.get()) {
+                        capturedSpeechFrameValue = maxOf(capturedSpeechFrameValue ?: 0, currentSpeechFrame)
+                    }
+                }
+                val posMs = positionMsForSpeechFrame(currentSpeechFrame, wav.sampleRate, fullDurationMs)
+                if (posMs - lastReportedPosMs >= PROGRESS_EMIT_STEP_MS) {
+                    lastReportedPosMs = posMs
+                    onProgress?.invoke(posMs, fullDurationMs)
+                }
             }
 
             if (stopped.get() || !currentCoroutineContext().isActive) {
                 throw CancellationException("TTS stopped")
             }
 
-            waitForDrain(track, totalFrames = pcm.size / frameSize, sampleRate = wav.sampleRate)
+            waitForDrain(
+                track = track,
+                totalFrames = totalWavFrames,
+                sampleRate = wav.sampleRate,
+                prerollFrames = safePrerollFrames,
+                startSpeechFrame = safeStartSpeechFrame,
+                speechFramesInBuffer = speechFramesInBuffer,
+                fullDurationMs = fullDurationMs,
+                lastReportedPosMs = lastReportedPosMs,
+                onProgress = onProgress,
+            )
+            if (!stopped.get() && currentCoroutineContext().isActive) {
+                synchronized(trackLock) {
+                    capturedSpeechFrameValue = fullSpeechFrames
+                }
+                onProgress?.invoke(fullDurationMs, fullDurationMs)
+            }
         } finally {
             synchronized(trackLock) {
                 if (audioTrack === track) {
+                    if (!stopped.get() && track.state == AudioTrack.STATE_INITIALIZED) {
+                        val finalFrame = sampleCurrentSpeechFrame(
+                            track = track,
+                            prerollFrames = safePrerollFrames,
+                            startSpeechFrame = safeStartSpeechFrame,
+                            speechFramesInBuffer = speechFramesInBuffer,
+                        )
+                        capturedSpeechFrameValue = maxOf(capturedSpeechFrameValue ?: 0, finalFrame)
+                    }
                     audioTrack = null
                 }
             }
@@ -120,9 +205,23 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
         }
     }
 
+    override fun capturedSpeechFrame(): Int? = synchronized(trackLock) { capturedSpeechFrameValue }
+
     override fun stopNow() {
         stopped.set(true)
-        val track = synchronized(trackLock) { audioTrack }
+        val track = synchronized(trackLock) {
+            val active = audioTrack
+            if (active != null && active.state == AudioTrack.STATE_INITIALIZED) {
+                val frame = sampleCurrentSpeechFrame(
+                    track = active,
+                    prerollFrames = activePrerollFrames,
+                    startSpeechFrame = activeStartSpeechFrame,
+                    speechFramesInBuffer = activeSpeechFramesInBuffer,
+                )
+                capturedSpeechFrameValue = maxOf(capturedSpeechFrameValue ?: 0, frame)
+            }
+            active
+        }
         track?.let {
             runCatching { it.pause() }
             runCatching { it.flush() }
@@ -134,6 +233,12 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
         track: AudioTrack,
         totalFrames: Int,
         sampleRate: Int,
+        prerollFrames: Int,
+        startSpeechFrame: Int,
+        speechFramesInBuffer: Int,
+        fullDurationMs: Long,
+        lastReportedPosMs: Long,
+        onProgress: ((positionMs: Long, durationMs: Long) -> Unit)?,
     ) {
         if (totalFrames <= 0) return
 
@@ -141,9 +246,24 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
             .coerceAtLeast(0L)
         val expectedDrainMs = if (sampleRate > 0) (remainingFrames * 1000L) / sampleRate else 0L
         val deadlineMs = System.currentTimeMillis() + maxOf(MIN_DRAIN_WAIT_MS, expectedDrainMs + DRAIN_GRACE_MS)
+        var lastEmit = lastReportedPosMs
 
         while (!stopped.get() && currentCoroutineContext().isActive) {
             val headPosition = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            val speechFrame = sampleCurrentSpeechFrameFromHead(
+                headPosition = headPosition,
+                prerollFrames = prerollFrames,
+                startSpeechFrame = startSpeechFrame,
+                speechFramesInBuffer = speechFramesInBuffer,
+            )
+            synchronized(trackLock) {
+                capturedSpeechFrameValue = maxOf(capturedSpeechFrameValue ?: 0, speechFrame)
+            }
+            val posMs = positionMsForSpeechFrame(speechFrame, sampleRate, fullDurationMs)
+            if (posMs - lastEmit >= PROGRESS_EMIT_STEP_MS) {
+                lastEmit = posMs
+                onProgress?.invoke(posMs, fullDurationMs)
+            }
             if (headPosition >= totalFrames.toLong()) {
                 break
             }
@@ -155,6 +275,36 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
             }
             delay(DRAIN_POLL_INTERVAL_MS)
         }
+    }
+
+    private fun sampleCurrentSpeechFrame(
+        track: AudioTrack,
+        prerollFrames: Int,
+        startSpeechFrame: Int,
+        speechFramesInBuffer: Int,
+    ): Int {
+        val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+        return sampleCurrentSpeechFrameFromHead(head, prerollFrames, startSpeechFrame, speechFramesInBuffer)
+    }
+
+    private fun sampleCurrentSpeechFrameFromHead(
+        headPosition: Long,
+        prerollFrames: Int,
+        startSpeechFrame: Int,
+        speechFramesInBuffer: Int,
+    ): Int {
+        val playedSpeechFrames = (headPosition - prerollFrames.toLong())
+            .coerceIn(0L, speechFramesInBuffer.toLong())
+        return startSpeechFrame + playedSpeechFrames.toInt()
+    }
+
+    private fun positionMsForSpeechFrame(
+        speechFrame: Int,
+        sampleRate: Int,
+        fullDurationMs: Long,
+    ): Long {
+        if (sampleRate <= 0) return 0L
+        return ((speechFrame.toLong() * 1000L) / sampleRate.toLong()).coerceIn(0L, fullDurationMs)
     }
 
     private fun resolveAudioEncoding(wav: WavAudio): Int {
@@ -186,5 +336,6 @@ internal class AndroidAudioTrackPlayer : PcmTrackPlayer {
         private const val DRAIN_POLL_INTERVAL_MS = 20L
         private const val MIN_DRAIN_WAIT_MS = 1_500L
         private const val DRAIN_GRACE_MS = 1_500L
+        private const val PROGRESS_EMIT_STEP_MS = 250L
     }
 }

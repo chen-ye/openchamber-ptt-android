@@ -270,6 +270,7 @@ private fun BubbleCockpitScreen(
                 pendingQuickTranscript = cockpit.pendingQuickTranscript,
                 controlScheme = cockpit.controlSchemeConfig,
                 hasDraft = cockpit.activeDraft != null,
+                isStandalonePlayback = cockpit.isStandalonePlayback,
             )
 
             FlowRow(
@@ -349,8 +350,11 @@ private fun BubbleCockpitScreen(
                 responseFeed = cockpit.responseFeed,
                 showQueueStrip = false,
                 isSpeaking = cockpit.pttState == PttState.SPEAKING_TTS,
+                isPaused = cockpit.pttState == PttState.PAUSED_TTS,
+                playbackMode = cockpit.ttsPlaybackMode,
                 canReadAloud = cockpit.canReadAloud,
                 onReadAloudClick = { cockpit.readPreviousMessage() },
+                onStopPlaybackClick = { cockpit.stopPlayback() },
                 onStepResponse = { delta -> cockpit.stepResponse(delta) },
                 onSelectResponse = { messageId -> cockpit.selectResponse(messageId) },
                 onMarkAllRead = { cockpit.markAllResponsesRead() },

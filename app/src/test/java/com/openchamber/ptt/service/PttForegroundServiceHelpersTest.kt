@@ -363,5 +363,40 @@ class PttForegroundServiceHelpersTest {
                 draftVolumeEnabled = true,
             ),
         )
+        assertEquals(
+            PlaybackStateCompat.STATE_PAUSED,
+            PttForegroundService.resolveMediaSessionPlaybackState(
+                pttState = PttState.PAUSED_TTS,
+                isScreenOff = true,
+                draftVolumeEnabled = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `standalone PAUSED_TTS preserves MEDIA_PLAYBACK-only FGS type and StopPlayback suppresses auto-speak`() {
+        val sm = PttStateMachine()
+        sm.dispatch(PttEvent.PlayLastReply)
+        val paused = sm.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+        assertEquals(PttState.PAUSED_TTS, paused.current)
+        assertTrue(paused.isStandalonePlayback)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            PttForegroundService.resolveForegroundServiceType(
+                state = sm.currentState,
+                isStandalonePlayback = sm.isStandalonePlayback,
+                hasRecordAudioPermission = true,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            ),
+        )
+
+        val stopTransition = PttTransition(
+            previous = PttState.PAUSED_TTS,
+            current = PttState.ARMED_IDLE,
+            event = PttEvent.StopPlayback,
+            effects = emptyList(),
+        )
+        assertTrue(PttForegroundService.shouldCancelTurnOnIdleReturn(stopTransition))
+        assertFalse(PttForegroundService.shouldCheckAutoSpeakAfterIdleReturn(stopTransition))
     }
 }

@@ -14,6 +14,7 @@
     <string name="ptt_status_staged_draft_speaking">Reading organized draft…</string>
     <string name="ptt_status_waiting_agent">Waiting for agent…</string>
     <string name="ptt_status_speaking_tts">Speaking response…</string>
+    <string name="ptt_status_paused_tts">Playback paused</string>
     <string name="ptt_status_permission_blocked">Permission required in OpenChamber</string>
     <string name="ptt_status_error">Error — tap Arm to recover</string>
     <string name="ptt_action_arm">Arm</string>
@@ -24,6 +25,9 @@
     <string name="ptt_action_undo">Undo</string>
     <string name="ptt_action_append">Append</string>
     <string name="ptt_action_discard">Discard</string>
+    <string name="ptt_action_resume">Resume</string>
+    <string name="ptt_action_pause">Pause</string>
+    <string name="ptt_action_stop_playback">Stop</string>
     <string name="ptt_alert_channel_name">Permission Alerts</string>
     <string name="ptt_alert_channel_description">High-priority alerts when OpenChamber needs tool permission on screen</string>
     <string name="ptt_alert_permission_title">Tool Permission Needed</string>

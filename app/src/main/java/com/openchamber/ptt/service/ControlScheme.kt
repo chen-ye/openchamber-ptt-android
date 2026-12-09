@@ -223,6 +223,7 @@ object ControlHintFormatter {
         statusText: String,
         pendingQuickTranscript: String?,
         canArm: Boolean,
+        isStandalonePlayback: Boolean = false,
     ): String = when (pttState) {
         PttState.DISARMED -> if (canArm) {
             "Starts foreground audio for screen-off & headset PTT"
@@ -238,6 +239,11 @@ object ControlHintFormatter {
         PttState.STAGED_DRAFT -> formatStagedDraftHint(config, speaking = false)
         PttState.STAGED_DRAFT_SPEAKING -> formatStagedDraftHint(config, speaking = true)
         PttState.SPEAKING_TTS -> "Tap anytime to barge in and interrupt speech"
+        PttState.PAUSED_TTS -> if (isStandalonePlayback) {
+            "Playback paused — tap to resume"
+        } else {
+            "Playback paused — resume from lock screen or tap to talk"
+        }
         PttState.PERMISSION_BLOCKED -> statusText
         PttState.ERROR -> statusText
     }

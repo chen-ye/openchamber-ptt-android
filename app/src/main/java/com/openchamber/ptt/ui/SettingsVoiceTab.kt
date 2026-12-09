@@ -49,6 +49,7 @@ import com.openchamber.ptt.tts.TtsCacheStats
 import com.openchamber.ptt.tts.TtsEngine
 import com.openchamber.ptt.tts.TtsEngineOption
 import com.openchamber.ptt.tts.TtsInputMode
+import com.openchamber.ptt.tts.TtsPlaybackMode
 import com.openchamber.ptt.tts.VoiceRole
 import com.openchamber.ptt.tts.VoiceRoleResolver
 import com.openchamber.ptt.voice.MlKitAvailability
@@ -68,6 +69,8 @@ internal fun VoiceSettingsTab(
     onToggleReorderingTts: () -> Unit,
     ttsInputMode: TtsInputMode,
     onSelectTtsInputMode: (TtsInputMode) -> Unit,
+    ttsPlaybackMode: TtsPlaybackMode,
+    onSelectTtsPlaybackMode: (TtsPlaybackMode) -> Unit,
     spokenDetailLevel: SpokenDetailLevel,
     onSelectSpokenDetailLevel: (SpokenDetailLevel) -> Unit,
     audioCueMode: AudioCueMode,
@@ -279,6 +282,18 @@ internal fun VoiceSettingsTab(
         SettingsSectionHeading(title = "Reply Readback & Routing")
 
         SettingsGroupCard {
+            SettingsChoiceGroup(
+                label = "Playback & audio focus",
+                options = TtsPlaybackMode.entries.map {
+                    SettingsChoiceOption(it, it.title)
+                },
+                selectedValue = ttsPlaybackMode,
+                onSelect = onSelectTtsPlaybackMode,
+                helperText = ttsPlaybackMode.subtitle,
+            )
+
+            SettingsGroupDivider()
+
             SettingsChoiceGroup(
                 label = "Spoken formatting",
                 options = TtsInputMode.entries.map {

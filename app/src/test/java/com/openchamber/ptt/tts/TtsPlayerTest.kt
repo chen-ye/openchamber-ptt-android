@@ -2046,4 +2046,264 @@ class TtsPlayerTest {
             assertEquals(1, warmCalls.get())
             assertEquals(listOf("en-us-local-b", "en-us-local-a", "en-us-local-c"), spokenVoices)
         }
+
+    @Test
+    fun `pause captures bookmark with exact position and resumeBookmark plays remaining slice with zero HTTP calls`() = runTest {
+        // 24kHz mono PCM16 = 48_000 bytes/sec -> 48_000 bytes = 1_000ms
+        val speechPcm = ByteArray(48_000) { ((it / 2) and 0x7F).toByte() }
+        val wavBytes = WavParserTest.buildStandardWav(
+            sampleRate = 24_000,
+            channels = 1,
+            bitsPerSample = 16,
+            pcm = speechPcm,
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "audio/wav")
+                .setBody(Buffer().write(wavBytes)),
+        )
+
+        val playEntered = CompletableDeferred<Unit>()
+        val playGate = CompletableDeferred<Unit>()
+        val recordedStarts = CopyOnWriteArrayList<Pair<Int, Int>>() // startSpeechFrame to pcmSize
+        val progressEvents = CopyOnWriteArrayList<TtsPlaybackProgress>()
+        val callIndex = AtomicInteger(0)
+
+        val trackFactory: () -> PcmTrackPlayer = {
+            val idx = callIndex.getAndIncrement()
+            object : PcmTrackPlayer {
+                private var capturedFrame: Int? = null
+                override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
+                override suspend fun playFromOffset(
+                    wav: WavAudio,
+                    prerollFrames: Int,
+                    startSpeechFrame: Int,
+                    useCommunicationUsage: Boolean,
+                    onProgress: ((positionMs: Long, durationMs: Long) -> Unit)?,
+                ) {
+                    recordedStarts += startSpeechFrame to wav.pcmData.size
+                    if (idx == 0) {
+                        capturedFrame = 12_000 // exact 500ms at 24kHz
+                        onProgress?.invoke(500L, 1_000L)
+                        playEntered.complete(Unit)
+                        playGate.await()
+                    } else {
+                        onProgress?.invoke(1_000L, 1_000L)
+                    }
+                }
+                override fun capturedSpeechFrame(): Int? = capturedFrame
+                override fun stopNow() {
+                    if (idx == 0) {
+                        playGate.cancel(CancellationException("Paused"))
+                    }
+                }
+            }
+        }
+        val fakeSystem = object : SystemTtsSpeaker {
+            override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) = Unit
+            override fun stop() = Unit
+            override fun shutdown() = Unit
+        }
+        val player = TtsPlayer(
+            ttsClient = TtsClient(OpenChamberHttp.createClient()),
+            pcmPlayerFactory = trackFactory,
+            systemTtsSpeaker = fakeSystem,
+            ioDispatcher = Dispatchers.IO,
+            pipelineProvider = { listOf(TtsEngineOption(TtsEngine.GEMINI_BRIDGE, enabled = true)) },
+            inputModeProvider = { TtsInputMode.RAW },
+            onPlaybackProgress = { progressEvents += it },
+        )
+
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val speakJob = async {
+            player.speakWithResult(baseUrl, "First half. Second half.", messageId = "msg-pause")
+        }
+        playEntered.await()
+
+        val bookmark = player.pause()
+        assertEquals(TtsPlaybackResult.PAUSED, speakJob.await())
+        assertTrue(bookmark != null)
+        assertEquals("msg-pause", bookmark!!.messageId)
+        assertEquals(500L, bookmark.positionMs)
+        assertEquals(1_000L, bookmark.durationMs)
+        assertEquals(1, server.requestCount)
+
+        // Seeking while paused updates bookmark cleanly
+        val sought = player.updatePausedBookmarkSeek(750L)
+        assertEquals(750L, sought?.positionMs)
+        assertEquals(750L, player.currentAudiblePositionMs())
+
+        // Resuming from bookmark skips HTTP synthesis and starts at frame 18_000 (750ms)
+        val resumeRes = player.resumeBookmark(sought!!)
+        assertEquals(TtsPlaybackResult.COMPLETED, resumeRes)
+        assertEquals(1, server.requestCount)
+        assertEquals(0, recordedStarts[0].first)
+        assertEquals(18_000, recordedStarts[1].first)
+        // Remaining PCM slice = 250ms = 12_000 bytes (plus 0ms preroll since warm)
+        assertEquals(12_000, recordedStarts[1].second)
+    }
+
+    @Test
+    fun `ANDROID_SYSTEM uses synthesizeToWav for buffered seekable playback when supported`() = runTest {
+        val sysPcm = ByteArray(24_000) { 0x10 } // 500ms at 24kHz
+        val sysWav = WavAudio(sampleRate = 24_000, channels = 1, bitsPerSample = 16, pcmData = sysPcm)
+        val playedFrames = CopyOnWriteArrayList<Int>()
+        var fallbackSpeakCalled = false
+
+        val synthSpeaker = object : SystemTtsSpeaker {
+            override suspend fun synthesizeToWav(text: String, preferredVoiceName: String?): WavAudio = sysWav
+            override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) {
+                fallbackSpeakCalled = true
+            }
+            override fun stop() = Unit
+            override fun shutdown() = Unit
+        }
+        val fakeTrack = object : PcmTrackPlayer {
+            override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
+            override suspend fun playFromOffset(
+                wav: WavAudio,
+                prerollFrames: Int,
+                startSpeechFrame: Int,
+                useCommunicationUsage: Boolean,
+                onProgress: ((positionMs: Long, durationMs: Long) -> Unit)?,
+            ) {
+                playedFrames += wav.totalFrames
+            }
+            override fun stopNow() = Unit
+        }
+        val player = TtsPlayer(
+            ttsClient = TtsClient(OpenChamberHttp.createClient()),
+            pcmPlayerFactory = { fakeTrack },
+            systemTtsSpeaker = synthSpeaker,
+            ioDispatcher = Dispatchers.Unconfined,
+            pipelineProvider = { listOf(TtsEngineOption(TtsEngine.ANDROID_SYSTEM, enabled = true)) },
+            inputModeProvider = { TtsInputMode.RAW },
+        )
+
+        val res = player.speakWithResult("http://localhost:4096", "Local buffered utterance", messageId = "m-local")
+        assertEquals(TtsPlaybackResult.COMPLETED, res)
+        assertFalse(fallbackSpeakCalled)
+        assertTrue(playedFrames.single() >= 12_000)
+    }
+
+    @Test
+    fun `cumulative audible tracking stays unaffected by seeks and returns null for 1-chunk on-device engines`() = runTest {
+        // 1. 24kHz mono PCM16, 10s = 480_000 bytes
+        val speechPcm = ByteArray(480_000) { ((it / 2) and 0x7F).toByte() }
+        val wavBytes = WavParserTest.buildStandardWav(24_000, 1, 16, speechPcm)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "audio/wav")
+                .setBody(Buffer().write(wavBytes)),
+        )
+
+        val playEntered = CompletableDeferred<Unit>()
+        val playGate = CompletableDeferred<Unit>()
+        val callIdx = AtomicInteger(0)
+        val trackFactory: () -> PcmTrackPlayer = {
+            val idx = callIdx.getAndIncrement()
+            object : PcmTrackPlayer {
+                private var frame: Int? = null
+                override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
+                override suspend fun playFromOffset(
+                    wav: WavAudio,
+                    prerollFrames: Int,
+                    startSpeechFrame: Int,
+                    useCommunicationUsage: Boolean,
+                    onProgress: ((positionMs: Long, durationMs: Long) -> Unit)?,
+                ) {
+                    if (idx == 0) {
+                        frame = 12_000 // 500ms audible out of 10_000ms
+                        playEntered.complete(Unit)
+                        playGate.await()
+                    }
+                }
+                override fun capturedSpeechFrame(): Int? = frame
+                override fun stopNow() {
+                    if (idx == 0) playGate.cancel(CancellationException("Paused"))
+                }
+            }
+        }
+        val noopSystem = object : SystemTtsSpeaker {
+            override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) = Unit
+            override fun stop() = Unit
+            override fun shutdown() = Unit
+        }
+        val player = TtsPlayer(
+            ttsClient = TtsClient(OpenChamberHttp.createClient()),
+            pcmPlayerFactory = trackFactory,
+            systemTtsSpeaker = noopSystem,
+            ioDispatcher = Dispatchers.IO,
+            pipelineProvider = { listOf(TtsEngineOption(TtsEngine.GEMINI_BRIDGE, enabled = true)) },
+            inputModeProvider = { TtsInputMode.RAW },
+        )
+
+        val job = async {
+            player.speakWithResult(server.url("/").toString().trimEnd('/'), "Long cloud reply", messageId = "m-seek")
+        }
+        playEntered.await()
+        assertTrue(player.hasSeekableActiveSession())
+
+        val bookmark = player.pause()!!
+        assertEquals(TtsPlaybackResult.PAUSED, job.await())
+        assertEquals(500L, bookmark.positionMs)
+        assertEquals(500L, player.currentAudibleElapsedMsOrNull())
+
+        // Scrubbing forward to 9_000ms must NOT inflate cumulative audible time (remains 500ms)
+        val sought = player.updatePausedBookmarkSeek(9_000L)!!
+        assertEquals(9_000L, sought.positionMs)
+        assertEquals(500L, player.currentAudibleElapsedMsOrNull())
+
+        // 2. 1-chunk on-device MLKit returns null from currentAudibleElapsedMsOrNull and ignores pause seeks
+        val mlStarted = CompletableDeferred<Unit>()
+        val mlGate = CompletableDeferred<Unit>()
+        val mlKit = object : SystemTtsSpeaker {
+            override suspend fun speak(text: String, preferredVoiceName: String?, useCommunicationUsage: Boolean) = Unit
+            override suspend fun speakFromChunk(
+                text: String,
+                preferredVoiceName: String?,
+                useCommunicationUsage: Boolean,
+                startChunkIndex: Int,
+                onPlaybackStarted: (() -> Unit)?,
+                onChunkStarted: ((chunkIndex: Int, totalChunks: Int) -> Unit)?,
+            ) {
+                onChunkStarted?.invoke(0, 1)
+                onPlaybackStarted?.invoke()
+                mlStarted.complete(Unit)
+                mlGate.await()
+            }
+            override fun stop() {
+                mlGate.cancel(CancellationException("Paused"))
+            }
+            override fun shutdown() = Unit
+        }
+        val mlPlayer = TtsPlayer(
+            ttsClient = TtsClient(OpenChamberHttp.createClient()),
+            pcmPlayerFactory = {
+                object : PcmTrackPlayer {
+                    override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
+                    override fun stopNow() = Unit
+                }
+            },
+            systemTtsSpeaker = noopSystem,
+            mlKitTtsSpeaker = mlKit,
+            ioDispatcher = Dispatchers.IO,
+            pipelineProvider = { listOf(TtsEngineOption(TtsEngine.MLKIT_GENAI, enabled = true)) },
+            inputModeProvider = { TtsInputMode.RAW },
+        )
+        val mlJob = async {
+            mlPlayer.speakWithResult("http://localhost:4096", "Short on-device clip", messageId = "m-ml")
+        }
+        mlStarted.await()
+        assertFalse(mlPlayer.hasSeekableActiveSession())
+        assertEquals(null, mlPlayer.currentAudibleElapsedMsOrNull())
+        val mlBookmark = mlPlayer.pause()!!
+        assertEquals(TtsPlaybackResult.PAUSED, mlJob.await())
+        assertFalse(mlBookmark.isSeekable)
+        assertEquals(null, mlPlayer.currentAudibleElapsedMsOrNull())
+        val mlSeekIgnored = mlPlayer.updatePausedBookmarkSeek(500L)!!
+        assertEquals(0L, mlSeekIgnored.positionMs)
+    }
 }

@@ -9,6 +9,41 @@ data class WavAudio(
     val pcmData: ByteArray,
     val audioFormat: Int = FORMAT_PCM,
 ) {
+    val frameSizeBytes: Int
+        get() = (channels * (bitsPerSample / 8)).coerceAtLeast(1)
+
+    val totalFrames: Int
+        get() = pcmData.size / frameSizeBytes
+
+    val durationMs: Long
+        get() = if (sampleRate > 0) {
+            ((totalFrames.toLong() * 1000L) / sampleRate.toLong()).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
+    fun frameForPositionMs(positionMs: Long): Int {
+        if (sampleRate <= 0 || totalFrames <= 0) return 0
+        val clampedMs = positionMs.coerceAtLeast(0L)
+        val rawFrame = ((clampedMs * sampleRate.toLong()) / 1000L)
+            .coerceIn(0L, totalFrames.toLong())
+            .toInt()
+        return rawFrame
+    }
+
+    fun positionMsForFrame(frame: Int): Long {
+        if (sampleRate <= 0 || totalFrames <= 0) return 0L
+        val clamped = frame.coerceIn(0, totalFrames)
+        return ((clamped.toLong() * 1000L) / sampleRate.toLong()).coerceAtLeast(0L)
+    }
+
+    fun sliceFromFrame(startFrame: Int): WavAudio {
+        val clampedFrame = startFrame.coerceIn(0, totalFrames)
+        if (clampedFrame == 0) return this
+        val startByte = (clampedFrame * frameSizeBytes).coerceIn(0, pcmData.size)
+        return copy(pcmData = pcmData.copyOfRange(startByte, pcmData.size))
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is WavAudio) return false

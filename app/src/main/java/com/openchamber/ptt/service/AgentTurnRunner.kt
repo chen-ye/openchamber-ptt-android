@@ -7,6 +7,7 @@ import com.openchamber.ptt.storage.PinnedSession
 import com.openchamber.ptt.storage.StagedDraft
 import com.openchamber.ptt.storage.TokenStore
 import com.openchamber.ptt.tts.TtsPlaybackResult
+import com.openchamber.ptt.tts.TtsResumeBookmark
 import com.openchamber.ptt.voice.AssistantResponseItem
 import com.openchamber.ptt.voice.DirectVoiceAnswer
 import com.openchamber.ptt.voice.EventStreamClient
@@ -43,6 +44,7 @@ internal class AgentTurnRunner(
     private val voiceControlPlane: VoiceControlPlane,
     private val voiceUxLogger: VoiceUxLogger,
     private val speakTts: suspend (TtsSpeakRequest) -> TtsPlaybackResult,
+    private val resumeTtsBookmark: (suspend (TtsResumeBookmark) -> TtsPlaybackResult)? = null,
     private val stopTts: () -> Unit = {},
     private val withStandalonePlaybackFocus: suspend (suspend () -> Unit) -> Unit = { it() },
     private val currentState: () -> PttState,
@@ -90,6 +92,7 @@ internal class AgentTurnRunner(
     private val nextAutoSpeakItem: () -> AssistantResponseItem? = { null },
     private val nextUnreadItem: () -> AssistantResponseItem? = { null },
     private val itemsForManualReadAloud: () -> List<AssistantResponseItem> = { emptyList() },
+    private val findResponseById: (String) -> AssistantResponseItem? = { null },
     private val markItemHeard: (AssistantResponseItem) -> Unit = {},
     private val setSpeakingMessage: (String?) -> Unit = {},
     private val onSpeechAudibleStart: (messageId: String?, estimatedDurationMs: Long?) -> Unit = { _, _ -> },
@@ -113,6 +116,7 @@ internal class AgentTurnRunner(
         sessionClient = sessionClient,
         voiceUxLogger = voiceUxLogger,
         speakTts = speakTts,
+        resumeTtsBookmark = resumeTtsBookmark,
         speakPreview = speakPreview,
         stopTts = stopTts,
         withStandalonePlaybackFocus = withStandalonePlaybackFocus,
@@ -130,6 +134,7 @@ internal class AgentTurnRunner(
         nextAutoSpeakItem = nextAutoSpeakItem,
         nextUnreadItem = nextUnreadItem,
         itemsForManualReadAloud = itemsForManualReadAloud,
+        findResponseById = findResponseById,
         markItemHeard = markItemHeard,
         setSpeakingMessage = setSpeakingMessage,
         onSpeechAudibleStart = onSpeechAudibleStart,
@@ -739,6 +744,48 @@ internal class AgentTurnRunner(
             serverUrl = activeServer.serverUrl,
             pinnedSession = pinnedSession,
             drainTrailingAutoItems = (onSyncForManualReadAloud != null),
+        )
+    }
+
+    fun pauseSpeech(pauseTts: () -> TtsResumeBookmark?): TtsResumeBookmark? =
+        speechCoordinator.pauseSpeech(pauseTts)
+
+    fun clearPausedContinuation() {
+        speechCoordinator.clearPausedContinuation()
+    }
+
+    fun resumeBookmark(bookmark: TtsResumeBookmark) {
+        if (!isPlaybackFocusGranted()) return
+        val activeServer = tokenStore.getActiveServer()
+        val pinnedSession = activeServer?.lastPinnedSession
+        if (activeServer == null || pinnedSession == null) {
+            onError("Server connection or pinned session is missing", false)
+            return
+        }
+        speechCoordinator.preemptWithResume(
+            serverId = activeServer.id,
+            serverUrl = activeServer.serverUrl,
+            pinnedSession = pinnedSession,
+            bookmark = bookmark,
+            defaultDrainTrailingAutoItems = (onSyncForManualReadAloud != null),
+        )
+    }
+
+    fun playExplicitItem(item: AssistantResponseItem) {
+        if (!isPlaybackFocusGranted()) return
+        val activeServer = tokenStore.getActiveServer()
+        val pinnedSession = activeServer?.lastPinnedSession
+        if (activeServer == null || pinnedSession == null) {
+            onError("Server connection or pinned session is missing", false)
+            return
+        }
+        speechCoordinator.preemptWithExplicitItem(
+            serverId = activeServer.id,
+            serverUrl = activeServer.serverUrl,
+            pinnedSession = pinnedSession,
+            item = item,
+            drainTrailingAutoItems = (onSyncForManualReadAloud != null),
+            isManualRead = true,
         )
     }
 

@@ -8,6 +8,7 @@ import com.openchamber.ptt.tts.TtsClient
 import com.openchamber.ptt.tts.TtsEngine
 import com.openchamber.ptt.tts.TtsInputMode
 import com.openchamber.ptt.tts.TtsPlaybackResult
+import com.openchamber.ptt.tts.TtsResumeBookmark
 import com.openchamber.ptt.tts.VoiceRole
 import com.openchamber.ptt.voice.AssistantResponseItem
 import com.openchamber.ptt.voice.SessionClient
@@ -79,6 +80,7 @@ internal class SpeechCoordinator(
     private val sessionClient: SessionClient,
     private val voiceUxLogger: VoiceUxLogger,
     private val speakTts: suspend (TtsSpeakRequest) -> TtsPlaybackResult,
+    private val resumeTtsBookmark: (suspend (TtsResumeBookmark) -> TtsPlaybackResult)? = null,
     private val speakPreview: (suspend (VoicePreviewRequest) -> Unit)? = null,
     private val stopTts: () -> Unit = {},
     private val withStandalonePlaybackFocus: suspend (suspend () -> Unit) -> Unit = { it() },
@@ -96,6 +98,7 @@ internal class SpeechCoordinator(
     private val nextAutoSpeakItem: () -> AssistantResponseItem? = { null },
     private val nextUnreadItem: () -> AssistantResponseItem? = { null },
     private val itemsForManualReadAloud: () -> List<AssistantResponseItem> = { emptyList() },
+    private val findResponseById: (String) -> AssistantResponseItem? = { null },
     private val markItemHeard: (AssistantResponseItem) -> Unit = {},
     private val setSpeakingMessage: (String?) -> Unit = {},
     private val onSpeechAudibleStart: (messageId: String?, estimatedDurationMs: Long?) -> Unit = { _, _ -> },
@@ -108,14 +111,23 @@ internal class SpeechCoordinator(
         MANUAL_READ,
         DRAFT_PREVIEW,
         EXPLICIT_ITEMS,
+        RESUME_BOOKMARK,
         VOICE_PREVIEW,
     }
 
     private enum class IntentOutcome {
         COMPLETED,
+        PAUSED,
         ABORTED,
         ERROR,
     }
+
+    private data class PausedContinuation(
+        val messageId: String?,
+        val remainingExplicitItems: List<AssistantResponseItem>,
+        val drainTrailingAutoItems: Boolean,
+        val isManualRead: Boolean,
+    )
 
     private sealed interface SpeechIntent {
         val epoch: Long
@@ -181,9 +193,24 @@ internal class SpeechCoordinator(
             val serverUrl: String,
             val pinnedSession: PinnedSession,
             val items: List<AssistantResponseItem>,
+            val drainTrailingAutoItems: Boolean = false,
+            val isManualRead: Boolean = false,
             val waiters: MutableList<CompletableDeferred<Unit>> = mutableListOf(),
         ) : SpeechIntent {
             override val kind: ActiveSpeechKind = ActiveSpeechKind.EXPLICIT_ITEMS
+        }
+
+        data class ResumeBookmark(
+            override val epoch: Long,
+            val serverId: String,
+            val serverUrl: String,
+            val pinnedSession: PinnedSession,
+            val bookmark: TtsResumeBookmark,
+            val remainingExplicitItems: List<AssistantResponseItem>,
+            val drainTrailingAutoItems: Boolean,
+            val isManualRead: Boolean,
+        ) : SpeechIntent {
+            override val kind: ActiveSpeechKind = ActiveSpeechKind.RESUME_BOOKMARK
         }
 
         data class VoicePreview(
@@ -208,6 +235,11 @@ internal class SpeechCoordinator(
     private var activeIntent: SpeechIntent? = null
     private var drainRecheckRequested: Boolean = false
     private val activeDrainWaiters = mutableListOf<CompletableDeferred<Unit>>()
+    private var pausedContinuation: PausedContinuation? = null
+    private var activeCurrentMessageId: String? = null
+    private var activeRemainingExplicitItems: List<AssistantResponseItem> = emptyList()
+    private var activeDrainTrailing: Boolean = false
+    private var activeIsManualRead: Boolean = false
 
     val isPlaybackActive: Boolean
         get() = playbackActiveFlag.get()
@@ -387,6 +419,9 @@ internal class SpeechCoordinator(
         pinnedSession: PinnedSession,
         drainTrailingAutoItems: Boolean,
     ) {
+        synchronized(lock) {
+            pausedContinuation = null
+        }
         preemptTwoPhase(cancelReason = "Preempted by manual read") { targetEpoch, _ ->
             SpeechIntent.ManualRead(
                 epoch = targetEpoch,
@@ -395,6 +430,104 @@ internal class SpeechCoordinator(
                 pinnedSession = pinnedSession,
                 drainTrailingAutoItems = drainTrailingAutoItems,
             )
+        }
+    }
+
+    fun preemptWithExplicitItem(
+        serverId: String,
+        serverUrl: String,
+        pinnedSession: PinnedSession,
+        item: AssistantResponseItem,
+        drainTrailingAutoItems: Boolean = false,
+        isManualRead: Boolean = true,
+    ) {
+        synchronized(lock) {
+            pausedContinuation = null
+        }
+        preemptTwoPhase(cancelReason = "Preempted by explicit response") { targetEpoch, _ ->
+            SpeechIntent.ExplicitItems(
+                epoch = targetEpoch,
+                serverId = serverId,
+                serverUrl = serverUrl,
+                pinnedSession = pinnedSession,
+                items = listOf(item),
+                drainTrailingAutoItems = drainTrailingAutoItems,
+                isManualRead = isManualRead,
+            )
+        }
+    }
+
+    fun preemptWithResume(
+        serverId: String,
+        serverUrl: String,
+        pinnedSession: PinnedSession,
+        bookmark: TtsResumeBookmark,
+        defaultDrainTrailingAutoItems: Boolean,
+    ) {
+        val cont = synchronized(lock) {
+            val existing = pausedContinuation
+            if (existing != null && existing.messageId == bookmark.messageId) {
+                pausedContinuation = null
+                existing
+            } else {
+                pausedContinuation = null
+                null
+            }
+        }
+        preemptTwoPhase(
+            cancelReason = "Preempted by playback resume",
+            stopHardware = false,
+        ) { targetEpoch, _ ->
+            SpeechIntent.ResumeBookmark(
+                epoch = targetEpoch,
+                serverId = serverId,
+                serverUrl = serverUrl,
+                pinnedSession = pinnedSession,
+                bookmark = bookmark,
+                remainingExplicitItems = cont?.remainingExplicitItems.orEmpty(),
+                drainTrailingAutoItems = cont?.drainTrailingAutoItems ?: defaultDrainTrailingAutoItems,
+                isManualRead = cont?.isManualRead ?: bookmark.isManualRead,
+            )
+        }
+    }
+
+    fun pauseSpeech(pauseTts: () -> TtsResumeBookmark?): TtsResumeBookmark? {
+        val waitersToRelease: List<CompletableDeferred<Unit>>
+        val jobToCancel: Job?
+        synchronized(lock) {
+            epoch += 1L
+            permissionEpoch += 1L
+            previewEpoch += 1L
+            val curActive = activeIntent
+            val trailing = drainRecheckRequested ||
+                activeDrainTrailing ||
+                curActive is SpeechIntent.DrainAutoReplies ||
+                (curActive is SpeechIntent.ManualRead && curActive.drainTrailingAutoItems) ||
+                (curActive is SpeechIntent.ExplicitItems && curActive.drainTrailingAutoItems) ||
+                (curActive is SpeechIntent.ResumeBookmark && curActive.drainTrailingAutoItems)
+            pausedContinuation = PausedContinuation(
+                messageId = activeCurrentMessageId,
+                remainingExplicitItems = activeRemainingExplicitItems,
+                drainTrailingAutoItems = trailing,
+                isManualRead = activeIsManualRead ||
+                    curActive is SpeechIntent.ManualRead ||
+                    (curActive is SpeechIntent.ResumeBookmark && curActive.isManualRead),
+            )
+            drainRecheckRequested = false
+            waitersToRelease = collectAndClearAllWaitersLocked()
+            queue.clear()
+            jobToCancel = activeIntentJob
+            playbackActiveFlag.set(false)
+        }
+        val bookmark = pauseTts()
+        jobToCancel?.cancel(CancellationException("Speech paused"))
+        waitersToRelease.forEach { it.complete(Unit) }
+        return bookmark
+    }
+
+    fun clearPausedContinuation() {
+        synchronized(lock) {
+            pausedContinuation = null
         }
     }
 
@@ -418,13 +551,14 @@ internal class SpeechCoordinator(
         request: VoicePreviewRequest,
         onPreviewFailed: ((Throwable) -> Unit)? = null,
     ) {
-        if (currentState().isBusyWithTurn) return
+        if (currentState().isBusyWithTurn || currentState() == PttState.PAUSED_TTS) return
         preemptTwoPhase(
             cancelReason = "Preempted by voice preview",
             shouldProceedPhase2Locked = { targetEpoch, targetPreviewEpoch ->
                 epoch == targetEpoch &&
                     previewEpoch == targetPreviewEpoch &&
-                    !currentState().isBusyWithTurn
+                    !currentState().isBusyWithTurn &&
+                    currentState() != PttState.PAUSED_TTS
             },
         ) { targetEpoch, targetPreviewEpoch ->
             SpeechIntent.VoicePreview(
@@ -460,6 +594,11 @@ internal class SpeechCoordinator(
             permissionEpoch += 1L
             previewEpoch += 1L
             drainRecheckRequested = false
+            pausedContinuation = null
+            activeCurrentMessageId = null
+            activeRemainingExplicitItems = emptyList()
+            activeDrainTrailing = false
+            activeIsManualRead = false
             waitersToRelease = collectAndClearAllWaitersLocked()
             queue.clear()
             targetEpoch = epoch
@@ -476,6 +615,7 @@ internal class SpeechCoordinator(
 
     private inline fun preemptTwoPhase(
         cancelReason: String,
+        stopHardware: Boolean = true,
         crossinline shouldProceedPhase2Locked: (targetEpoch: Long, targetPreviewEpoch: Long) -> Boolean = { targetEpoch, _ ->
             epoch == targetEpoch
         },
@@ -496,7 +636,7 @@ internal class SpeechCoordinator(
             targetPreviewEpoch = previewEpoch
             jobToCancel = activeIntentJob
         }
-        if (isEpochActive(targetEpoch)) {
+        if (stopHardware && isEpochActive(targetEpoch)) {
             setSpeakingMessage(null)
             stopTts()
         }
@@ -666,6 +806,7 @@ internal class SpeechCoordinator(
         ActiveSpeechKind.OPERATOR_SPEECH,
         ActiveSpeechKind.MANUAL_READ,
         ActiveSpeechKind.EXPLICIT_ITEMS,
+        ActiveSpeechKind.RESUME_BOOKMARK,
         -> state == PttState.SPEAKING_TTS
     }
 
@@ -708,6 +849,9 @@ internal class SpeechCoordinator(
                         notifySpokenSummary = false,
                     ),
                 )
+                if (result == TtsPlaybackResult.PAUSED) {
+                    return IntentOutcome.PAUSED
+                }
                 if (result != TtsPlaybackResult.COMPLETED ||
                     !isEpochActive(intent.epoch) ||
                     currentState() != PttState.SPEAKING_TTS ||
@@ -831,8 +975,8 @@ internal class SpeechCoordinator(
                     serverUrl = intent.serverUrl,
                     pinnedSession = intent.pinnedSession,
                     initialItems = intent.items,
-                    drainTrailingAutoItems = false,
-                    isManualRead = false,
+                    drainTrailingAutoItems = intent.drainTrailingAutoItems,
+                    isManualRead = intent.isManualRead,
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -847,6 +991,8 @@ internal class SpeechCoordinator(
             }
         }
 
+        is SpeechIntent.ResumeBookmark -> executeResumeBookmark(intent)
+
         is SpeechIntent.VoicePreview -> executeVoicePreview(intent)
     }
 
@@ -856,6 +1002,7 @@ internal class SpeechCoordinator(
             if (!isEpochActive(intent.epoch) ||
                 !isPreviewEpochActive(intent.previewEpoch) ||
                 currentState().isBusyWithTurn ||
+                currentState() == PttState.PAUSED_TTS ||
                 !currentCoroutineContext().isActive
             ) {
                 return IntentOutcome.ABORTED
@@ -865,6 +1012,7 @@ internal class SpeechCoordinator(
                 if (!isEpochActive(intent.epoch) ||
                     !isPreviewEpochActive(intent.previewEpoch) ||
                     currentState().isBusyWithTurn ||
+                    currentState() == PttState.PAUSED_TTS ||
                     !currentCoroutineContext().isActive
                 ) {
                     return@withStandalonePlaybackFocus
@@ -1063,6 +1211,12 @@ internal class SpeechCoordinator(
                 markItemHeard(nextItem)
                 continue
             }
+            synchronized(lock) {
+                activeCurrentMessageId = nextItem.messageId
+                activeRemainingExplicitItems = emptyList()
+                activeDrainTrailing = true
+                activeIsManualRead = false
+            }
             setSpeakingMessage(nextItem.messageId)
             val result = speakTts(
                 TtsSpeakRequest(
@@ -1076,6 +1230,9 @@ internal class SpeechCoordinator(
                     onAudibleStart = onSpeechAudibleStart,
                 ),
             )
+            if (result == TtsPlaybackResult.PAUSED) {
+                return IntentOutcome.PAUSED
+            }
             if (result != TtsPlaybackResult.COMPLETED ||
                 !isEpochActive(myEpoch) ||
                 currentState() != PttState.SPEAKING_TTS ||
@@ -1083,6 +1240,11 @@ internal class SpeechCoordinator(
             ) {
                 setSpeakingMessage(null)
                 return IntentOutcome.ABORTED
+            }
+            synchronized(lock) {
+                if (activeCurrentMessageId == nextItem.messageId) {
+                    activeCurrentMessageId = null
+                }
             }
             markItemHeard(nextItem)
             setSpeakingMessage(null)
@@ -1115,7 +1277,7 @@ internal class SpeechCoordinator(
         val sessionLabel = PttForegroundService.formatSpeechSessionLabel(pinnedSession)
         val attemptedIds = HashSet<String>()
 
-        for (item in initialItems) {
+        for ((index, item) in initialItems.withIndex()) {
             if (!isEpochActive(myEpoch) ||
                 currentState() != PttState.SPEAKING_TTS ||
                 !currentCoroutineContext().isActive
@@ -1127,6 +1289,12 @@ internal class SpeechCoordinator(
             if (item.assistantText.isBlank()) {
                 markItemHeard(item)
                 continue
+            }
+            synchronized(lock) {
+                activeCurrentMessageId = item.messageId
+                activeRemainingExplicitItems = initialItems.drop(index + 1)
+                activeDrainTrailing = drainTrailingAutoItems
+                activeIsManualRead = isManualRead
             }
             setSpeakingMessage(item.messageId)
             if (standaloneFallbackMode) {
@@ -1149,6 +1317,9 @@ internal class SpeechCoordinator(
                     onAudibleStart = onSpeechAudibleStart,
                 ),
             )
+            if (result == TtsPlaybackResult.PAUSED) {
+                return IntentOutcome.PAUSED
+            }
             if (result != TtsPlaybackResult.COMPLETED ||
                 !isEpochActive(myEpoch) ||
                 currentState() != PttState.SPEAKING_TTS ||
@@ -1156,6 +1327,12 @@ internal class SpeechCoordinator(
             ) {
                 setSpeakingMessage(null)
                 return IntentOutcome.ABORTED
+            }
+            synchronized(lock) {
+                if (activeCurrentMessageId == item.messageId) {
+                    activeCurrentMessageId = null
+                    activeRemainingExplicitItems = emptyList()
+                }
             }
             markItemHeard(item)
             setSpeakingMessage(null)
@@ -1166,11 +1343,17 @@ internal class SpeechCoordinator(
                 isEpochActive(myEpoch) &&
                 currentState() == PttState.SPEAKING_TTS
             ) {
-                val trailing = nextUnreadItem() ?: break
+                val trailing = (if (isManualRead) nextUnreadItem() else nextAutoSpeakItem()) ?: break
                 if (!attemptedIds.add(trailing.messageId)) break
                 if (trailing.assistantText.isBlank()) {
                     markItemHeard(trailing)
                     continue
+                }
+                synchronized(lock) {
+                    activeCurrentMessageId = trailing.messageId
+                    activeRemainingExplicitItems = emptyList()
+                    activeDrainTrailing = true
+                    activeIsManualRead = isManualRead
                 }
                 setSpeakingMessage(trailing.messageId)
                 val result = speakTts(
@@ -1185,6 +1368,9 @@ internal class SpeechCoordinator(
                         onAudibleStart = onSpeechAudibleStart,
                     ),
                 )
+                if (result == TtsPlaybackResult.PAUSED) {
+                    return IntentOutcome.PAUSED
+                }
                 if (result != TtsPlaybackResult.COMPLETED ||
                     !isEpochActive(myEpoch) ||
                     currentState() != PttState.SPEAKING_TTS ||
@@ -1192,6 +1378,11 @@ internal class SpeechCoordinator(
                 ) {
                     setSpeakingMessage(null)
                     return IntentOutcome.ABORTED
+                }
+                synchronized(lock) {
+                    if (activeCurrentMessageId == trailing.messageId) {
+                        activeCurrentMessageId = null
+                    }
                 }
                 markItemHeard(trailing)
                 setSpeakingMessage(null)
@@ -1206,6 +1397,82 @@ internal class SpeechCoordinator(
             IntentOutcome.COMPLETED
         } else {
             IntentOutcome.ABORTED
+        }
+    }
+
+    private suspend fun executeResumeBookmark(intent: SpeechIntent.ResumeBookmark): IntentOutcome {
+        val resumeRunner = resumeTtsBookmark ?: return IntentOutcome.ABORTED
+        return try {
+            if (!isEpochActive(intent.epoch) ||
+                currentState() != PttState.SPEAKING_TTS ||
+                !currentCoroutineContext().isActive
+            ) {
+                return IntentOutcome.ABORTED
+            }
+            synchronized(lock) {
+                activeCurrentMessageId = intent.bookmark.messageId
+                activeRemainingExplicitItems = intent.remainingExplicitItems
+                activeDrainTrailing = intent.drainTrailingAutoItems
+                activeIsManualRead = intent.isManualRead
+            }
+            setSpeakingMessage(intent.bookmark.messageId)
+            val result = resumeRunner(intent.bookmark)
+            if (result == TtsPlaybackResult.PAUSED) {
+                return IntentOutcome.PAUSED
+            }
+            if (result != TtsPlaybackResult.COMPLETED ||
+                !isEpochActive(intent.epoch) ||
+                currentState() != PttState.SPEAKING_TTS ||
+                !currentCoroutineContext().isActive
+            ) {
+                setSpeakingMessage(null)
+                return IntentOutcome.ABORTED
+            }
+            intent.bookmark.messageId?.let { id ->
+                findResponseById(id)?.let(markItemHeard)
+            }
+            synchronized(lock) {
+                activeCurrentMessageId = null
+                activeRemainingExplicitItems = emptyList()
+            }
+            setSpeakingMessage(null)
+            if (intent.remainingExplicitItems.isNotEmpty()) {
+                speakExplicitItemsLoop(
+                    myEpoch = intent.epoch,
+                    serverUrl = intent.serverUrl,
+                    pinnedSession = intent.pinnedSession,
+                    initialItems = intent.remainingExplicitItems,
+                    drainTrailingAutoItems = intent.drainTrailingAutoItems,
+                    isManualRead = intent.isManualRead,
+                )
+            } else if (intent.drainTrailingAutoItems && !intent.isManualRead) {
+                speakQueuedAutoItemsLoop(
+                    myEpoch = intent.epoch,
+                    serverUrl = intent.serverUrl,
+                    pinnedSession = intent.pinnedSession,
+                )
+            } else if (intent.drainTrailingAutoItems) {
+                speakExplicitItemsLoop(
+                    myEpoch = intent.epoch,
+                    serverUrl = intent.serverUrl,
+                    pinnedSession = intent.pinnedSession,
+                    initialItems = emptyList(),
+                    drainTrailingAutoItems = true,
+                    isManualRead = true,
+                )
+            } else {
+                IntentOutcome.COMPLETED
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            setSpeakingMessage(null)
+            handleUnauthorizedIfNeeded(intent.serverId, t)
+            onError(
+                t.message?.takeIf { it.isNotBlank() } ?: "TTS resume failed",
+                PttForegroundService.isUnauthorizedError(t),
+            )
+            IntentOutcome.ERROR
         }
     }
 
@@ -1231,6 +1498,7 @@ internal class SpeechCoordinator(
         is SpeechIntent.PermissionAlert,
         is SpeechIntent.ManualRead,
         is SpeechIntent.DraftPreview,
+        is SpeechIntent.ResumeBookmark,
         is SpeechIntent.VoicePreview,
         -> emptyList()
     }

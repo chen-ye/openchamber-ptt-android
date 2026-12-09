@@ -668,6 +668,7 @@ private fun OpenChamberPttScreen(
                                 pendingQuickTranscript = cockpit.pendingQuickTranscript,
                                 controlScheme = cockpit.controlSchemeConfig,
                                 hasDraft = cockpit.activeDraft != null,
+                                isStandalonePlayback = cockpit.isStandalonePlayback,
                             )
 
                             FlowRow(
@@ -765,8 +766,11 @@ private fun OpenChamberPttScreen(
                                 responseFeed = cockpit.responseFeed,
                                 showQueueStrip = true,
                                 isSpeaking = cockpit.pttState == PttState.SPEAKING_TTS,
+                                isPaused = cockpit.pttState == PttState.PAUSED_TTS,
+                                playbackMode = cockpit.ttsPlaybackMode,
                                 canReadAloud = cockpit.canReadAloud,
                                 onReadAloudClick = { cockpit.readPreviousMessage() },
+                                onStopPlaybackClick = { cockpit.stopPlayback() },
                                 onStepResponse = { delta -> cockpit.stepResponse(delta) },
                                 onSelectResponse = { messageId -> cockpit.selectResponse(messageId) },
                                 onMarkAllRead = { cockpit.markAllResponsesRead() },
@@ -904,6 +908,10 @@ private fun OpenChamberPttScreen(
                     ttsInputMode = cockpit.ttsInputMode,
                     onSelectTtsInputMode = { mode ->
                         cockpit.selectTtsInputMode(mode)
+                    },
+                    ttsPlaybackMode = cockpit.ttsPlaybackMode,
+                    onSelectTtsPlaybackMode = { mode ->
+                        cockpit.selectTtsPlaybackMode(mode)
                     },
                     spokenDetailLevel = cockpit.spokenDetailLevel,
                     onSelectSpokenDetailLevel = { level ->

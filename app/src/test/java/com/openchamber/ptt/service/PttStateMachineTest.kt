@@ -544,6 +544,7 @@ class PttStateMachineTest {
             PttState.STAGED_DRAFT_SPEAKING,
             PttState.WAITING_AGENT,
             PttState.SPEAKING_TTS,
+            PttState.PAUSED_TTS,
             PttState.PERMISSION_BLOCKED,
             PttState.ERROR,
         )
@@ -792,9 +793,9 @@ class PttStateMachineTest {
             interruptedDraft.effects,
         )
 
-        // No-op in all non-speaking states
+        // No-op in all non-speaking/non-paused-TTS states
         val nonSpeakingStates = PttState.entries.filter {
-            it != PttState.SPEAKING_TTS && it != PttState.STAGED_DRAFT_SPEAKING
+            it != PttState.SPEAKING_TTS && it != PttState.PAUSED_TTS && it != PttState.STAGED_DRAFT_SPEAKING
         }
         for (state in nonSpeakingStates) {
             val sm = PttStateMachine(initialState = state)
@@ -998,5 +999,87 @@ class PttStateMachineTest {
         val rejected = armedSm.dispatch(PttEvent.Arm(hasPersistedDraft = true))
         assertFalse(rejected.changed)
         assertFalse(armedSm.hasDraft)
+    }
+
+    @Test
+    fun `PAUSED_TTS preserves standalone playback across PausePlayback and ResumePlayback and clears cleanly on StopPlayback or Arm`() {
+        // 1. Standalone playback: DISARMED -> SPEAKING_TTS <-> PAUSED_TTS -> DISARMED
+        val standalone = PttStateMachine()
+        val start = standalone.dispatch(PttEvent.PlayLastReply)
+        assertEquals(PttState.SPEAKING_TTS, start.current)
+        assertTrue(start.isStandalonePlayback)
+
+        val transientPause = standalone.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = true))
+        assertEquals(PttState.PAUSED_TTS, transientPause.current)
+        assertTrue(transientPause.isStandalonePlayback)
+        assertTrue(standalone.isStandalonePlayback)
+        assertEquals(
+            listOf(
+                PttEffect.PauseTts(keepFocusForTransientLoss = true),
+                PttEffect.ReleaseWakeAndWifiLocks,
+            ),
+            transientPause.effects,
+        )
+        assertFalse(transientPause.effects.contains(PttEffect.ReleasePlaybackFocus))
+        assertFalse(transientPause.effects.contains(PttEffect.StopStandaloneForeground))
+
+        val resumed = standalone.dispatch(PttEvent.ResumePlayback)
+        assertEquals(PttState.SPEAKING_TTS, resumed.current)
+        assertTrue(resumed.isStandalonePlayback)
+        assertEquals(
+            listOf(
+                PttEffect.AcquirePlaybackFocus,
+                PttEffect.AcquireWakeAndWifiLocks,
+                PttEffect.ResumeTts,
+            ),
+            resumed.effects,
+        )
+
+        val manualPause = standalone.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+        assertEquals(PttState.PAUSED_TTS, manualPause.current)
+        assertTrue(manualPause.effects.contains(PttEffect.ReleasePlaybackFocus))
+
+        // Standalone SingleTap while paused resumes playback
+        val tapResume = standalone.dispatch(PttEvent.SingleTap)
+        assertEquals(PttState.SPEAKING_TTS, tapResume.current)
+        assertTrue(tapResume.isStandalonePlayback)
+        assertTrue(tapResume.effects.contains(PttEffect.ResumeTts))
+
+        // Pause again then StopPlayback exits standalone foreground cleanly
+        standalone.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+        val stopped = standalone.dispatch(PttEvent.StopPlayback)
+        assertEquals(PttState.DISARMED, stopped.current)
+        assertFalse(stopped.isStandalonePlayback)
+        assertTrue(stopped.effects.contains(PttEffect.ClearPausedTts))
+        assertTrue(stopped.effects.contains(PttEffect.StopStandaloneForeground))
+
+        // 2. Armed while standalone paused clears standalone playback and enters ARMED_IDLE / STAGED_DRAFT
+        val standaloneArm = PttStateMachine()
+        standaloneArm.dispatch(PttEvent.PlayLastReply)
+        standaloneArm.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+        val armedFromPause = standaloneArm.dispatch(PttEvent.Arm(hasPersistedDraft = true))
+        assertEquals(PttState.STAGED_DRAFT, armedFromPause.current)
+        assertFalse(armedFromPause.isStandalonePlayback)
+        assertTrue(armedFromPause.effects.contains(PttEffect.ClearPausedTts))
+        assertTrue(armedFromPause.effects.contains(PttEffect.ReleasePlaybackFocus))
+
+        // 3. Armed playback: SingleTap while PAUSED_TTS starts RECORDING, DoubleTap resumes SPEAKING_TTS
+        val armed = PttStateMachine()
+        armed.dispatch(PttEvent.Arm(hasPersistedDraft = true))
+        armed.dispatch(PttEvent.PlayLastReply)
+        armed.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+        assertEquals(PttState.PAUSED_TTS, armed.currentState)
+        assertFalse(armed.isStandalonePlayback)
+
+        val doubleTapResume = armed.dispatch(PttEvent.DoubleTap)
+        assertEquals(PttState.SPEAKING_TTS, doubleTapResume.current)
+        assertTrue(doubleTapResume.effects.contains(PttEffect.ResumeTts))
+
+        armed.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+        val tapRecord = armed.dispatch(PttEvent.SingleTap)
+        assertEquals(PttState.RECORDING, tapRecord.current)
+        assertTrue(tapRecord.effects.contains(PttEffect.ClearPausedTts))
+        assertTrue(tapRecord.effects.contains(PttEffect.AcquireCaptureAudio))
+        assertTrue(tapRecord.effects.contains(PttEffect.StartRecording))
     }
 }

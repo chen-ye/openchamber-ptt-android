@@ -16,12 +16,16 @@ enum class PttState {
     STAGED_DRAFT_SPEAKING,
     WAITING_AGENT,
     SPEAKING_TTS,
+    PAUSED_TTS,
     PERMISSION_BLOCKED,
     ERROR,
     ;
 
     val isTranscribing: Boolean
         get() = this == TRANSCRIBING_SEND || this == TRANSCRIBING_STAGE
+
+    val isTtsActiveOrPaused: Boolean
+        get() = this == SPEAKING_TTS || this == STAGED_DRAFT_SPEAKING || this == PAUSED_TTS
 
     val isBusyWithTurn: Boolean
         get() = this == RECORDING ||
@@ -55,6 +59,9 @@ sealed interface PttEvent {
     data object PermissionResolved : PttEvent
     data object PlayLastReply : PttEvent
     data object PlayQueuedReply : PttEvent
+    data class PausePlayback(val byTransientFocusLoss: Boolean = false) : PttEvent
+    data object ResumePlayback : PttEvent
+    data object StopPlayback : PttEvent
     data object TtsFinished : PttEvent
     data object PlaybackInterruptedByTransport : PttEvent
     data class Error(val message: String? = null, val isAuthExpired: Boolean = false) : PttEvent
@@ -72,6 +79,9 @@ sealed interface PttEffect {
     data object StopRecording : PttEffect
     data object DiscardRecording : PttEffect
     data object StopTts : PttEffect
+    data class PauseTts(val keepFocusForTransientLoss: Boolean = false) : PttEffect
+    data object ResumeTts : PttEffect
+    data object ClearPausedTts : PttEffect
     data object StopStandaloneForeground : PttEffect
     data object StartSendGraceTimer : PttEffect
     data object CancelSendGraceTimer : PttEffect
@@ -96,9 +106,10 @@ data class PttTransition(
  * Single-writer finite state machine for OpenChamber push-to-talk turns, draft staging,
  * capture/playback audio bracketing, and standalone Read-Aloud playback lifecycle.
  *
- * [isStandalonePlayback] is `true` only while in [PttState.SPEAKING_TTS] entered directly
- * from [PttState.DISARMED] via [PttEvent.PlayLastReply]; every exit from standalone playback
- * back to [PttState.DISARMED] clears the flag and emits [PttEffect.StopStandaloneForeground].
+ * [isStandalonePlayback] is `true` while in [PttState.SPEAKING_TTS] or [PttState.PAUSED_TTS]
+ * entered directly from [PttState.DISARMED] via [PttEvent.PlayLastReply]; every exit from
+ * standalone playback back to [PttState.DISARMED] or armed idle clears the flag and emits
+ * [PttEffect.StopStandaloneForeground] when tearing down standalone foreground service execution.
  */
 class PttStateMachine(
     initialState: PttState = PttState.DISARMED,
@@ -151,7 +162,7 @@ class PttStateMachine(
 
             when (event) {
                 is PttEvent.Error -> {
-                    if (next == PttState.ERROR || (previous == PttState.SPEAKING_TTS && standalonePlaybackActive)) {
+                    if (next == PttState.ERROR || ((previous == PttState.SPEAKING_TTS || previous == PttState.PAUSED_TTS) && standalonePlaybackActive)) {
                         _lastError.value = event.message
                     }
                     standalonePlaybackActive = false
@@ -178,7 +189,10 @@ class PttStateMachine(
                 PttEvent.SingleTap -> {
                     if (previous == PttState.SEND_GRACE && next == PttState.STAGED_DRAFT) {
                         _hasDraft = true
-                    } else if (previous == PttState.SPEAKING_TTS && next != previous) {
+                    } else if ((previous == PttState.SPEAKING_TTS || previous == PttState.PAUSED_TTS) &&
+                        next != PttState.SPEAKING_TTS &&
+                        next != PttState.PAUSED_TTS
+                    ) {
                         standalonePlaybackActive = false
                     }
                 }
@@ -234,7 +248,7 @@ class PttStateMachine(
                     }
                 }
                 PttEvent.PlayLastReply -> {
-                    if (next == PttState.SPEAKING_TTS) {
+                    if (next == PttState.SPEAKING_TTS && previous != PttState.PAUSED_TTS) {
                         standalonePlaybackActive = previous == PttState.DISARMED
                     }
                 }
@@ -243,17 +257,21 @@ class PttStateMachine(
                         standalonePlaybackActive = false
                     }
                 }
+                is PttEvent.PausePlayback,
+                PttEvent.ResumePlayback,
+                -> Unit
+                PttEvent.StopPlayback,
                 PttEvent.TtsFinished,
                 PttEvent.PlaybackInterruptedByTransport,
                 -> {
-                    if (previous == PttState.SPEAKING_TTS) {
+                    if (previous == PttState.SPEAKING_TTS || previous == PttState.PAUSED_TTS) {
                         standalonePlaybackActive = false
                     }
                 }
                 else -> Unit
             }
 
-            if (next != PttState.SPEAKING_TTS) {
+            if (next != PttState.SPEAKING_TTS && next != PttState.PAUSED_TTS) {
                 standalonePlaybackActive = false
             }
 
@@ -286,6 +304,18 @@ class PttStateMachine(
                 )
             }
 
+            PttState.PAUSED_TTS -> if (standalonePlaybackActive) {
+                val target = if (event.hasPersistedDraft) PttState.STAGED_DRAFT else PttState.ARMED_IDLE
+                target to listOf(
+                    PttEffect.ClearPausedTts,
+                    PttEffect.ReleasePlaybackFocus,
+                    PttEffect.ReleaseWakeAndWifiLocks,
+                    PttEffect.PlayCue(if (event.hasPersistedDraft) CueEvent.ARMED_WITH_DRAFT else CueEvent.ARMED),
+                )
+            } else {
+                current to emptyList()
+            }
+
             else -> current to emptyList()
         }
 
@@ -298,6 +328,10 @@ class PttStateMachine(
                 }
                 if (current == PttState.SPEAKING_TTS || current == PttState.STAGED_DRAFT_SPEAKING) {
                     add(PttEffect.StopTts)
+                    add(PttEffect.ReleasePlaybackFocus)
+                }
+                if (current == PttState.PAUSED_TTS) {
+                    add(PttEffect.ClearPausedTts)
                     add(PttEffect.ReleasePlaybackFocus)
                 }
                 if (current == PttState.SEND_GRACE) add(PttEffect.CancelSendGraceTimer)
@@ -318,6 +352,23 @@ class PttStateMachine(
                 PttEffect.PlayCue(CueEvent.REC_START),
                 PttEffect.StartRecording,
             )
+
+            PttState.PAUSED_TTS -> if (standalonePlaybackActive) {
+                PttState.SPEAKING_TTS to listOf(
+                    PttEffect.AcquirePlaybackFocus,
+                    PttEffect.AcquireWakeAndWifiLocks,
+                    PttEffect.ResumeTts,
+                )
+            } else {
+                PttState.RECORDING to listOf(
+                    PttEffect.ClearPausedTts,
+                    PttEffect.ReleasePlaybackFocus,
+                    PttEffect.AcquireCaptureAudio,
+                    PttEffect.AcquireWakeAndWifiLocks,
+                    PttEffect.PlayCue(CueEvent.REC_START),
+                    PttEffect.StartRecording,
+                )
+            }
 
             PttState.RECORDING -> if (_hasDraft) {
                 PttState.TRANSCRIBING_STAGE to listOf(
@@ -395,6 +446,16 @@ class PttStateMachine(
                 PttEffect.PlayCue(CueEvent.PROMPT_SENT),
                 PttEffect.DispatchPrompt(fromStagedDraft = true),
             )
+
+            PttState.PAUSED_TTS -> if (!standalonePlaybackActive) {
+                PttState.SPEAKING_TTS to listOf(
+                    PttEffect.AcquirePlaybackFocus,
+                    PttEffect.AcquireWakeAndWifiLocks,
+                    PttEffect.ResumeTts,
+                )
+            } else {
+                current to emptyList()
+            }
 
             else -> current to emptyList()
         }
@@ -607,6 +668,17 @@ class PttStateMachine(
                 )
             }
 
+            PttState.PAUSED_TTS -> if (standalonePlaybackActive) {
+                current to emptyList()
+            } else {
+                PttState.PERMISSION_BLOCKED to listOf(
+                    PttEffect.ClearPausedTts,
+                    PttEffect.ReleasePlaybackFocus,
+                    PttEffect.ReleaseWakeAndWifiLocks,
+                    PttEffect.PlayCue(CueEvent.PERMISSION_NEEDED),
+                )
+            }
+
             PttState.ARMED_IDLE,
             PttState.STAGED_DRAFT,
             PttState.RECORDING,
@@ -651,6 +723,11 @@ class PttStateMachine(
                 PttEffect.AcquireWakeAndWifiLocks,
                 PttEffect.ReadLastReply,
             )
+            PttState.PAUSED_TTS -> PttState.SPEAKING_TTS to listOf(
+                PttEffect.AcquirePlaybackFocus,
+                PttEffect.AcquireWakeAndWifiLocks,
+                PttEffect.ResumeTts,
+            )
             else -> current to emptyList()
         }
 
@@ -663,6 +740,46 @@ class PttStateMachine(
                 PttEffect.PlayCue(CueEvent.TURN_COMPLETE),
                 PttEffect.SpeakPendingReplies,
             )
+            else -> current to emptyList()
+        }
+
+        is PttEvent.PausePlayback -> when (current) {
+            PttState.SPEAKING_TTS -> PttState.PAUSED_TTS to buildList {
+                add(PttEffect.PauseTts(keepFocusForTransientLoss = event.byTransientFocusLoss))
+                if (!event.byTransientFocusLoss) {
+                    add(PttEffect.ReleasePlaybackFocus)
+                }
+                add(PttEffect.ReleaseWakeAndWifiLocks)
+            }
+            else -> current to emptyList()
+        }
+
+        PttEvent.ResumePlayback -> when (current) {
+            PttState.PAUSED_TTS -> PttState.SPEAKING_TTS to listOf(
+                PttEffect.AcquirePlaybackFocus,
+                PttEffect.AcquireWakeAndWifiLocks,
+                PttEffect.ResumeTts,
+            )
+            else -> current to emptyList()
+        }
+
+        PttEvent.StopPlayback -> when (current) {
+            PttState.SPEAKING_TTS -> postTtsState() to buildList {
+                add(PttEffect.StopTts)
+                add(PttEffect.ReleasePlaybackFocus)
+                add(PttEffect.ReleaseWakeAndWifiLocks)
+                if (standalonePlaybackActive) {
+                    add(PttEffect.StopStandaloneForeground)
+                }
+            }
+            PttState.PAUSED_TTS -> postTtsState() to buildList {
+                add(PttEffect.ClearPausedTts)
+                add(PttEffect.ReleasePlaybackFocus)
+                add(PttEffect.ReleaseWakeAndWifiLocks)
+                if (standalonePlaybackActive) {
+                    add(PttEffect.StopStandaloneForeground)
+                }
+            }
             else -> current to emptyList()
         }
 
@@ -690,6 +807,14 @@ class PttStateMachine(
                     add(PttEffect.StopStandaloneForeground)
                 }
             }
+            PttState.PAUSED_TTS -> postTtsState() to buildList {
+                add(PttEffect.ClearPausedTts)
+                add(PttEffect.ReleasePlaybackFocus)
+                add(PttEffect.ReleaseWakeAndWifiLocks)
+                if (standalonePlaybackActive) {
+                    add(PttEffect.StopStandaloneForeground)
+                }
+            }
             PttState.STAGED_DRAFT_SPEAKING -> PttState.STAGED_DRAFT to listOf(
                 PttEffect.StopTts,
                 PttEffect.ReleasePlaybackFocus,
@@ -700,10 +825,12 @@ class PttStateMachine(
 
         is PttEvent.Error -> when (current) {
             PttState.DISARMED -> PttState.DISARMED to emptyList()
-            PttState.SPEAKING_TTS -> {
+            PttState.SPEAKING_TTS,
+            PttState.PAUSED_TTS,
+            -> {
                 val targetState = if (standalonePlaybackActive) PttState.DISARMED else PttState.ERROR
                 targetState to buildList {
-                    add(PttEffect.StopTts)
+                    add(if (current == PttState.SPEAKING_TTS) PttEffect.StopTts else PttEffect.ClearPausedTts)
                     add(PttEffect.ReleasePlaybackFocus)
                     add(PttEffect.ReleaseWakeAndWifiLocks)
                     add(PttEffect.PlayCue(if (event.isAuthExpired) CueEvent.AUTH_EXPIRED else CueEvent.ERROR))

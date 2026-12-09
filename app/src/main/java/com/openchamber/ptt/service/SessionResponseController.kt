@@ -556,7 +556,23 @@ internal class SessionResponseController(
         }
     }
 
-    fun onUserBargeIn(nowElapsedMs: Long = clockElapsedMs()) {
+    fun findResponseById(messageId: String): AssistantResponseItem? = synchronized(stateLock) {
+        val cleaned = messageId.trim().takeIf { it.isNotEmpty() } ?: return@synchronized null
+        val cur = _feedState.value
+        cur.allResponses.firstOrNull { it.messageId == cleaned }
+            ?: cur.unreadQueue.firstOrNull { it.messageId == cleaned }
+            ?: cur.inspectableResponses.firstOrNull { it.messageId == cleaned }
+    }
+
+    fun markItemHeardById(messageId: String?) {
+        val item = messageId?.let(::findResponseById) ?: return
+        markItemHeard(item)
+    }
+
+    fun onUserBargeIn(
+        nowElapsedMs: Long = clockElapsedMs(),
+        audibleMsOverride: Long? = null,
+    ) {
         var notifyFeed: ResponseFeedState? = null
         synchronized(stateLock) {
             val session = boundSession
@@ -566,10 +582,16 @@ internal class SessionResponseController(
             activeSpeechProgress = null
             if (speakingId != null) {
                 lastInterruptedMessageId = speakingId
+                val effectiveAudibleMs = audibleMsOverride?.coerceAtLeast(0L)
+                    ?: if (progress is ActiveSpeechProgress.Audible && progress.messageId == speakingId) {
+                        (nowElapsedMs - progress.startedAtElapsedMs).coerceAtLeast(0L)
+                    } else {
+                        0L
+                    }
                 val shouldCommitHeard = progress is ActiveSpeechProgress.Audible &&
                     progress.messageId == speakingId &&
                     SessionTurnProjection.isAudibleCommitThresholdReached(
-                        audibleMs = (nowElapsedMs - progress.startedAtElapsedMs).coerceAtLeast(0L),
+                        audibleMs = effectiveAudibleMs,
                         estimatedDurationMs = progress.estimatedDurationMs,
                     )
                 if (shouldCommitHeard && session != null) {

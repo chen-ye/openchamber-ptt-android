@@ -23,6 +23,7 @@ class PttNotificationBuilderTest {
         assertEquals(R.string.ptt_status_staged_draft_speaking, mapped[PttState.STAGED_DRAFT_SPEAKING])
         assertEquals(R.string.ptt_status_waiting_agent, mapped[PttState.WAITING_AGENT])
         assertEquals(R.string.ptt_status_speaking_tts, mapped[PttState.SPEAKING_TTS])
+        assertEquals(R.string.ptt_status_paused_tts, mapped[PttState.PAUSED_TTS])
         assertEquals(R.string.ptt_status_permission_blocked, mapped[PttState.PERMISSION_BLOCKED])
         assertEquals(R.string.ptt_status_error, mapped[PttState.ERROR])
         assertEquals(PttState.entries.size, mapped.values.toSet().size)
@@ -117,6 +118,26 @@ class PttNotificationBuilderTest {
         assertEquals(listOf(PttForegroundService.ACTION_TOGGLE_PTT), speakingStandalone.map { it.action })
         assertFalse(speakingStandalone.any { it.action == PttForegroundService.ACTION_DISARM })
 
+        val pausedNormal = PttNotificationBuilder.actionsForState(PttState.PAUSED_TTS, isStandalonePlayback = false)
+        assertEquals(
+            listOf(
+                PttForegroundService.ACTION_RESUME_PLAYBACK,
+                PttForegroundService.ACTION_STOP_PLAYBACK,
+                PttForegroundService.ACTION_DISARM,
+            ),
+            pausedNormal.map { it.action },
+        )
+
+        val pausedStandalone = PttNotificationBuilder.actionsForState(PttState.PAUSED_TTS, isStandalonePlayback = true)
+        assertEquals(
+            listOf(
+                PttForegroundService.ACTION_RESUME_PLAYBACK,
+                PttForegroundService.ACTION_STOP_PLAYBACK,
+            ),
+            pausedStandalone.map { it.action },
+        )
+        assertFalse(pausedStandalone.any { it.action == PttForegroundService.ACTION_DISARM })
+
         for (recoverableState in listOf(PttState.PERMISSION_BLOCKED, PttState.ERROR)) {
             val actions = PttNotificationBuilder.actionsForState(recoverableState, isStandalonePlayback = false)
             assertEquals(
@@ -135,11 +156,14 @@ class PttNotificationBuilderTest {
     }
 
     @Test
-    fun `every notification action across all 12 PttStates produces a real PttStateMachine transition`() {
-        assertEquals(12, PttState.entries.size)
+    fun `every notification action across all 13 PttStates produces a real PttStateMachine transition`() {
+        assertEquals(13, PttState.entries.size)
 
         val cases: List<Pair<PttState, Boolean>> = PttState.entries.map { it to false } +
-            (PttState.SPEAKING_TTS to true)
+            listOf(
+                PttState.SPEAKING_TTS to true,
+                PttState.PAUSED_TTS to true,
+            )
 
         for ((state, isStandalonePlayback) in cases) {
             val actions = PttNotificationBuilder.actionsForState(state, isStandalonePlayback = isStandalonePlayback)
@@ -170,7 +194,10 @@ class PttNotificationBuilderTest {
                     "Dead notification button ${spec.action} did not transition $state (standalone=$isStandalonePlayback)",
                     transition.changed,
                 )
-                if (state == PttState.SPEAKING_TTS && isStandalonePlayback) {
+                if ((state == PttState.SPEAKING_TTS || state == PttState.PAUSED_TTS) &&
+                    isStandalonePlayback &&
+                    spec.action != PttForegroundService.ACTION_RESUME_PLAYBACK
+                ) {
                     assertEquals(PttState.DISARMED, transition.current)
                     assertTrue(transition.effects.contains(PttEffect.StopStandaloneForeground))
                 }
@@ -267,6 +294,15 @@ class PttNotificationBuilderTest {
                     sm.dispatch(PttEvent.PlayLastReply)
                 }
             }
+            PttState.PAUSED_TTS -> {
+                if (isStandalonePlayback) {
+                    sm.dispatch(PttEvent.PlayLastReply)
+                } else {
+                    sm.dispatch(PttEvent.Arm())
+                    sm.dispatch(PttEvent.PlayLastReply)
+                }
+                sm.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+            }
             PttState.PERMISSION_BLOCKED -> {
                 sm.dispatch(PttEvent.Arm())
                 sm.dispatch(PttEvent.PermissionAsked("bash"))
@@ -287,6 +323,8 @@ class PttNotificationBuilderTest {
         PttForegroundService.ACTION_DISCARD_CAPTURE -> PttEvent.DiscardCapture
         PttForegroundService.ACTION_COMMIT_DRAFT -> PttEvent.CommitDraft
         PttForegroundService.ACTION_PULL_BACK_DRAFT -> PttEvent.PullBackToDraft
+        PttForegroundService.ACTION_RESUME_PLAYBACK -> PttEvent.ResumePlayback
+        PttForegroundService.ACTION_STOP_PLAYBACK -> PttEvent.StopPlayback
         else -> error("Unmapped notification action: $action")
     }
 }

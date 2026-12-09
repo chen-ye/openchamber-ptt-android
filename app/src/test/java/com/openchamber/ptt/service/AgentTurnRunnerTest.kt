@@ -19,6 +19,7 @@ import com.openchamber.ptt.tts.TtsException
 import com.openchamber.ptt.tts.TtsInputMode
 import com.openchamber.ptt.tts.TtsPlaybackResult
 import com.openchamber.ptt.tts.TtsPlayer
+import com.openchamber.ptt.tts.TtsResumeBookmark
 import com.openchamber.ptt.tts.VoiceRole
 import com.openchamber.ptt.tts.WavAudio
 import com.openchamber.ptt.voice.AssistantResponseItem
@@ -2514,6 +2515,302 @@ class AgentTurnRunnerTest {
                 assertEquals("Organized draft text.", hDraft.store.getStagedDraft(hDraft.sessionKey)?.organizedText)
                 assertTrue("Draft preview must not speak when focus denied", hDraft.speakRequests.isEmpty())
                 assertFalse(hDraft.runner.isPlaybackActive)
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `SpeechCoordinator pauseSpeech parks active reply without marking heard or calling onTtsFinished and preemptWithResume drains remaining items`() =
+        runBlocking {
+            val messagesPath = "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}"
+            val body = """
+                {
+                  "data": [
+                    {"id":"idle_1","type":"idle","outcome":"succeeded","time":{"created":500}},
+                    {"id":"a2","type":"assistant","finish":"stop","time":{"created":300,"completed":350},"content":[{"type":"text","text":"Second reply."}]},
+                    {"id":"a1","type":"assistant","finish":"stop","time":{"created":200,"completed":250},"content":[{"type":"text","text":"First reply."}]},
+                    {"id":"u1","type":"user","time":{"created":100},"text":"Two replies"}
+                  ],
+                  "cursor":{}
+                }
+            """.trimIndent()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    messagesPath -> MockResponse().setResponseCode(200).setBody(body)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val sm = PttStateMachine(initialState = PttState.SPEAKING_TTS)
+                val store = TokenStore(InMemoryPrefs())
+                val srv = store.upsertServer(baseUrl, label = "Host", token = "tok")
+                val pinned = PinnedSession("ses_1", "/proj", "Payments")
+                store.updatePinnedSession(srv.id, pinned)
+                val sessionKey = TokenStore.sessionKeyFor(srv.id, pinned)
+                store.saveReplyCursor(
+                    sessionKey,
+                    SessionReplyCursor(armedBaselineMessageId = SessionTurnProjection.SESSION_START_BASELINE, updatedAtMs = 1L),
+                )
+
+                val httpClient = OpenChamberHttp.createClient()
+                val sessionClient = SessionClient(httpClient)
+                val eventStreamClient = EventStreamClient(httpClient)
+                val controller = SessionResponseController(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = sessionClient,
+                    eventStreamClient = eventStreamClient,
+                    currentState = { sm.currentState },
+                    isPlaybackActive = { sm.currentState == PttState.SPEAKING_TTS || sm.currentState == PttState.PAUSED_TTS },
+                )
+                controller.bindSession(
+                    BoundServerSession(srv.id, baseUrl, pinned, sessionKey),
+                    forceClear = true,
+                )
+                controller.syncSessionTurns("seed")
+
+                val a1Started = CountDownLatch(1)
+                val a1PausedGate = CompletableDeferred<Unit>()
+                val finishedLatch = CountDownLatch(1)
+                val finishedCount = AtomicInteger(0)
+                val resumedMessages = CopyOnWriteArrayList<String>()
+                val completedMessages = CopyOnWriteArrayList<String>()
+
+                val coordinator = SpeechCoordinator(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = sessionClient,
+                    voiceUxLogger = VoiceUxLogger(logFile = null),
+                    speakTts = { req ->
+                        if (req.messageId == "a1") {
+                            a1Started.countDown()
+                            a1PausedGate.await()
+                            TtsPlaybackResult.PAUSED
+                        } else {
+                            req.messageId?.let { completedMessages += it }
+                            TtsPlaybackResult.COMPLETED
+                        }
+                    },
+                    resumeTtsBookmark = { bookmark ->
+                        bookmark.messageId?.let { resumedMessages += it }
+                        TtsPlaybackResult.COMPLETED
+                    },
+                    currentState = { sm.currentState },
+                    onTtsFinished = {
+                        finishedCount.incrementAndGet()
+                        sm.dispatch(PttEvent.TtsFinished)
+                        finishedLatch.countDown()
+                    },
+                    onError = { msg, auth -> sm.dispatch(PttEvent.Error(msg, isAuthExpired = auth)) },
+                    nextAutoSpeakItem = controller::nextItemToAutoSpeak,
+                    nextUnreadItem = controller::nextUnreadItem,
+                    itemsForManualReadAloud = controller::itemsForManualReadAloud,
+                    findResponseById = controller::findResponseById,
+                    markItemHeard = controller::markItemHeard,
+                )
+
+                coordinator.enqueueDrainAutoReplies(srv.id, baseUrl, pinned)
+                assertTrue(a1Started.await(3, TimeUnit.SECONDS))
+
+                // Pause while speaking a1
+                sm.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+                val bookmark = coordinator.pauseSpeech {
+                    a1PausedGate.complete(Unit)
+                    TtsResumeBookmark(
+                        serverUrl = baseUrl,
+                        messageId = "a1",
+                        rawText = "First reply.",
+                        spokenText = "First reply.",
+                        role = VoiceRole.AGENT,
+                        sessionLabel = "Payments",
+                        inputMode = TtsInputMode.RAW,
+                        kind = AgentTurnRunner.TTS_KIND_REPLY,
+                        notifySpokenSummary = true,
+                        isManualRead = false,
+                        engine = TtsEngine.GEMINI_BRIDGE,
+                        voiceId = "Kore",
+                        kokoroSpeakerId = 0,
+                        positionMs = 450L,
+                        durationMs = 1_000L,
+                    )
+                }
+                delay(60L)
+
+                assertEquals(PttState.PAUSED_TTS, sm.currentState)
+                assertEquals(0, finishedCount.get())
+                assertNull(store.getReplyCursor(sessionKey)?.lastHeardMessageId)
+
+                // Resume a1 -> finishes a1, marks a1 heard, drains trailing a2, then triggers onTtsFinished!
+                sm.dispatch(PttEvent.ResumePlayback)
+                coordinator.preemptWithResume(
+                    serverId = srv.id,
+                    serverUrl = baseUrl,
+                    pinnedSession = pinned,
+                    bookmark = bookmark!!,
+                    defaultDrainTrailingAutoItems = true,
+                )
+                assertTrue(finishedLatch.await(3, TimeUnit.SECONDS))
+                assertEquals(listOf("a1"), resumedMessages.toList())
+                assertEquals(listOf("a2"), completedMessages.toList())
+                assertEquals("a2", store.getReplyCursor(sessionKey)?.lastHeardMessageId)
+                assertEquals(1, finishedCount.get())
+                assertEquals(PttState.ARMED_IDLE, sm.currentState)
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `resumed auto-speak enforces AutoSpeakWatermark and skips pre-arm unread desktop history`() =
+        runBlocking {
+            val messagesPath = "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}"
+            val preArmBody = """
+                {
+                  "data": [
+                    {"id":"idle_1","type":"idle","outcome":"succeeded","time":{"created":300}},
+                    {"id":"a_pre_arm","type":"assistant","finish":"stop","time":{"created":200,"completed":250},"content":[{"type":"text","text":"Pre-arm desktop reply."}]},
+                    {"id":"u_pre","type":"user","time":{"created":180},"text":"Desktop prompt"},
+                    {"id":"idle_0","type":"idle","outcome":"succeeded","time":{"created":160}},
+                    {"id":"a_0","type":"assistant","finish":"stop","time":{"created":120,"completed":150},"content":[{"type":"text","text":"Earlier heard reply."}]},
+                    {"id":"u_0","type":"user","time":{"created":100},"text":"Earlier prompt"}
+                  ],
+                  "cursor":{}
+                }
+            """.trimIndent()
+            val postArmBody = """
+                {
+                  "data": [
+                    {"id":"idle_2","type":"idle","outcome":"succeeded","time":{"created":600}},
+                    {"id":"a_new2","type":"assistant","finish":"stop","time":{"created":500,"completed":550},"content":[{"type":"text","text":"Post-arm reply 2."}]},
+                    {"id":"a_new1","type":"assistant","finish":"stop","time":{"created":400,"completed":450},"content":[{"type":"text","text":"Post-arm reply 1."}]},
+                    {"id":"u_new","type":"user","time":{"created":350},"text":"[voice]\nPrompt"},
+                    {"id":"idle_1","type":"idle","outcome":"succeeded","time":{"created":300}},
+                    {"id":"a_pre_arm","type":"assistant","finish":"stop","time":{"created":200,"completed":250},"content":[{"type":"text","text":"Pre-arm desktop reply."}]},
+                    {"id":"u_pre","type":"user","time":{"created":180},"text":"Desktop prompt"},
+                    {"id":"idle_0","type":"idle","outcome":"succeeded","time":{"created":160}},
+                    {"id":"a_0","type":"assistant","finish":"stop","time":{"created":120,"completed":150},"content":[{"type":"text","text":"Earlier heard reply."}]},
+                    {"id":"u_0","type":"user","time":{"created":100},"text":"Earlier prompt"}
+                  ],
+                  "cursor":{}
+                }
+            """.trimIndent()
+            val currentBody = AtomicReference(preArmBody)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    messagesPath -> MockResponse().setResponseCode(200).setBody(currentBody.get())
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val sm = PttStateMachine(initialState = PttState.SPEAKING_TTS)
+                val store = TokenStore(InMemoryPrefs())
+                val srv = store.upsertServer(baseUrl, label = "Host", token = "tok")
+                val pinned = PinnedSession("ses_1", "/proj", "Payments")
+                store.updatePinnedSession(srv.id, pinned)
+                val sessionKey = TokenStore.sessionKeyFor(srv.id, pinned)
+                store.saveReplyCursor(
+                    sessionKey,
+                    SessionReplyCursor(
+                        lastHeardMessageId = "a_0",
+                        lastHeardCreatedAtMs = 150L,
+                        armedBaselineMessageId = "a_0",
+                        armedBaselineCreatedAtMs = 150L,
+                    ),
+                )
+
+                val httpClient = OpenChamberHttp.createClient()
+                val sessionClient = SessionClient(httpClient)
+                val eventStreamClient = EventStreamClient(httpClient)
+                val controller = SessionResponseController(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = sessionClient,
+                    eventStreamClient = eventStreamClient,
+                    currentState = { sm.currentState },
+                    isPlaybackActive = { sm.currentState == PttState.SPEAKING_TTS || sm.currentState == PttState.PAUSED_TTS },
+                )
+                controller.bindSession(
+                    BoundServerSession(srv.id, baseUrl, pinned, sessionKey),
+                    forceClear = true,
+                )
+                controller.setArmed(true)
+                controller.syncSessionTurns("arm")
+                assertTrue(controller.feedState.value.unreadQueue.any { it.messageId == "a_pre_arm" })
+                assertEquals("a_pre_arm", controller.nextUnreadItem()?.messageId)
+                assertEquals(null, controller.nextItemToAutoSpeak())
+
+                // Post-arm replies arrive while a_pre_arm remains unread prior to AutoSpeakWatermark
+                currentBody.set(postArmBody)
+                controller.syncSessionTurns("post-arm")
+                assertEquals("a_pre_arm", controller.nextUnreadItem()?.messageId)
+                assertEquals("a_new1", controller.nextItemToAutoSpeak()?.messageId)
+
+                val doneLatch = CountDownLatch(1)
+                val spokenIds = CopyOnWriteArrayList<String>()
+
+                val coordinator = SpeechCoordinator(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = sessionClient,
+                    voiceUxLogger = VoiceUxLogger(logFile = null),
+                    speakTts = { req ->
+                        req.messageId?.let { spokenIds += it }
+                        TtsPlaybackResult.COMPLETED
+                    },
+                    resumeTtsBookmark = { bookmark ->
+                        bookmark.messageId?.let { spokenIds += it }
+                        TtsPlaybackResult.COMPLETED
+                    },
+                    currentState = { sm.currentState },
+                    onTtsFinished = {
+                        sm.dispatch(PttEvent.TtsFinished)
+                        doneLatch.countDown()
+                    },
+                    onError = { msg, auth -> sm.dispatch(PttEvent.Error(msg, isAuthExpired = auth)) },
+                    nextAutoSpeakItem = controller::nextItemToAutoSpeak,
+                    nextUnreadItem = controller::nextUnreadItem,
+                    itemsForManualReadAloud = controller::itemsForManualReadAloud,
+                    findResponseById = controller::findResponseById,
+                    markItemHeard = controller::markItemHeard,
+                )
+
+                // Resuming a non-manual bookmark before a_pre_arm (a_0) with trailing drain MUST
+                // use nextAutoSpeakItem() rather than nextUnreadItem(), skipping a_pre_arm!
+                val bookmarkBeforePreArm = TtsResumeBookmark(
+                    serverUrl = baseUrl,
+                    messageId = "a_0",
+                    rawText = "Earlier heard reply.",
+                    spokenText = "Earlier heard reply.",
+                    role = VoiceRole.AGENT,
+                    sessionLabel = "Payments",
+                    inputMode = TtsInputMode.RAW,
+                    kind = AgentTurnRunner.TTS_KIND_REPLY,
+                    notifySpokenSummary = true,
+                    isManualRead = false,
+                    engine = TtsEngine.GEMINI_BRIDGE,
+                    voiceId = "Kore",
+                    kokoroSpeakerId = 0,
+                    positionMs = 100L,
+                    durationMs = 1_000L,
+                )
+                coordinator.preemptWithResume(
+                    serverId = srv.id,
+                    serverUrl = baseUrl,
+                    pinnedSession = pinned,
+                    bookmark = bookmarkBeforePreArm,
+                    defaultDrainTrailingAutoItems = true,
+                )
+                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+
+                assertFalse("Pre-arm desktop reply must NOT be auto-spoken after resume", "a_pre_arm" in spokenIds)
+                assertEquals(listOf("a_0", "a_new1", "a_new2"), spokenIds.toList())
             } finally {
                 scope.cancel()
             }

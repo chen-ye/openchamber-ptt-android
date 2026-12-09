@@ -2,14 +2,18 @@ package com.openchamber.ptt.tts
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -62,6 +66,75 @@ internal class AndroidTextToSpeechSpeaker(
             ensureInitialized()
         }
         return availableLocalVoiceNames
+    }
+
+    override suspend fun synthesizeToWav(
+        text: String,
+        preferredVoiceName: String?,
+    ): WavAudio? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return null
+
+        return speakMutex.withLock {
+            val myToken = tokenSeq.incrementAndGet()
+            val engine = ensureInitialized() ?: return@withLock null
+
+            synchronized(lock) {
+                if (released) {
+                    throw CancellationException("Android TTS shut down")
+                }
+                activeSpeakToken = myToken
+            }
+
+            try {
+                val preferredName = preferredVoiceName?.trim()?.takeIf { it.isNotEmpty() }
+                if (preferredName != null) {
+                    runCatching {
+                        val voices = engine.voices
+                        val matched = voices?.firstOrNull { it.name == preferredName }
+                            ?: voices?.firstOrNull { it.name.equals(preferredName, ignoreCase = true) }
+                        if (matched != null) {
+                            engine.voice = matched
+                        }
+                    }
+                } else {
+                    runCatching {
+                        engine.defaultVoice?.let { engine.voice = it }
+                    }
+                }
+
+                val maxLen = runCatching { TextToSpeech.getMaxSpeechInputLength() }
+                    .getOrDefault(DEFAULT_MAX_SPEECH_INPUT_LENGTH)
+                    .coerceAtLeast(200)
+                val chunks = splitTextForSpeech(trimmed, maxLen)
+                if (chunks.isEmpty()) return@withLock null
+
+                val params = Bundle().apply {
+                    if (preferredName != null) {
+                        putString("com.google.android.tts:DisableVoiceSelectionFallback", "true")
+                    }
+                }
+
+                val wavParts = ArrayList<WavAudio>(chunks.size)
+                for (chunk in chunks) {
+                    val part = synthesizeChunkToWav(
+                        engine = engine,
+                        speakToken = myToken,
+                        text = chunk,
+                        params = params,
+                    ) ?: return@withLock null
+                    wavParts += part
+                }
+
+                mergeWavParts(wavParts)
+            } finally {
+                synchronized(lock) {
+                    if (activeSpeakToken == myToken) {
+                        activeSpeakToken = 0L
+                    }
+                }
+            }
+        }
     }
 
     override suspend fun speak(
@@ -350,6 +423,96 @@ internal class AndroidTextToSpeechSpeaker(
                 TtsException(message = "Android TextToSpeech.speak returned ERROR"),
             )
         }
+    }
+
+    private suspend fun synthesizeChunkToWav(
+        engine: TextToSpeech,
+        speakToken: Long,
+        text: String,
+        params: Bundle,
+    ): WavAudio? {
+        val tempFile = withContext(Dispatchers.IO) {
+            runCatching { File.createTempFile("oc_tts_", ".wav", appContext.cacheDir) }.getOrNull()
+        } ?: return null
+
+        val utteranceId = UUID.randomUUID().toString()
+        try {
+            suspendCancellableCoroutine<Unit> { continuation ->
+                val deferred = CompletableDeferred<Unit>()
+                pendingUtterances[utteranceId] = PendingUtterance(
+                    speakToken = speakToken,
+                    done = deferred,
+                )
+
+                deferred.invokeOnCompletion { cause ->
+                    pendingUtterances.remove(utteranceId)
+                    if (continuation.isCancelled) return@invokeOnCompletion
+                    if (cause == null) {
+                        continuation.resume(Unit)
+                    } else {
+                        continuation.resumeWithException(cause)
+                    }
+                }
+
+                continuation.invokeOnCancellation {
+                    pendingUtterances.remove(utteranceId)
+                    deferred.cancel(CancellationException("TTS synthesis cancelled"))
+                    stopIfActiveToken(speakToken)
+                }
+
+                val stillOwner = synchronized(lock) { !released && activeSpeakToken == speakToken }
+                if (!stillOwner) {
+                    pendingUtterances.remove(utteranceId)
+                    deferred.cancel(CancellationException("TTS synthesis superseded"))
+                    return@suspendCancellableCoroutine
+                }
+
+                val synthResult = runCatching {
+                    engine.synthesizeToFile(text, params, tempFile, utteranceId)
+                }.getOrDefault(TextToSpeech.ERROR)
+                if (synthResult == TextToSpeech.ERROR) {
+                    pendingUtterances.remove(utteranceId)
+                    deferred.completeExceptionally(
+                        TtsException(message = "Android TextToSpeech.synthesizeToFile returned ERROR"),
+                    )
+                }
+            }
+
+            return withContext(Dispatchers.IO) {
+                val bytes = runCatching { tempFile.readBytes() }.getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: return@withContext null
+                runCatching { WavParser.parse(bytes) }.getOrNull()
+                    ?.takeIf { it.pcmData.isNotEmpty() }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    private fun mergeWavParts(parts: List<WavAudio>): WavAudio? {
+        if (parts.isEmpty()) return null
+        if (parts.size == 1) return parts.first()
+        val first = parts.first()
+        val compatible = parts.all {
+            it.sampleRate == first.sampleRate &&
+                it.channels == first.channels &&
+                it.bitsPerSample == first.bitsPerSample &&
+                it.audioFormat == first.audioFormat
+        }
+        if (!compatible) return null
+        val totalBytes = parts.sumOf { it.pcmData.size }
+        val combined = ByteArray(totalBytes)
+        var offset = 0
+        for (part in parts) {
+            System.arraycopy(part.pcmData, 0, combined, offset, part.pcmData.size)
+            offset += part.pcmData.size
+        }
+        return first.copy(pcmData = combined)
     }
 
     companion object {

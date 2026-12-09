@@ -202,6 +202,26 @@ object VoicePipelineDefaults {
 }
 
 @Serializable
+enum class TtsPlaybackMode(
+    val title: String,
+    val subtitle: String,
+) {
+    MEDIA_PLAYER(
+        title = "Media player",
+        subtitle = "Exclusive audio focus with MediaStyle lock-screen controls, pause/resume, and ±15s scrub",
+    ),
+    DUCK_MUSIC(
+        title = "Duck music",
+        subtitle = "Transient ducking dims background music and auto-restores while preserving position on interruptions",
+    ),
+    ;
+
+    companion object {
+        val DEFAULT: TtsPlaybackMode = MEDIA_PLAYER
+    }
+}
+
+@Serializable
 enum class AudioCueMode(
     val title: String,
     val subtitle: String,

@@ -28,6 +28,7 @@ class BluetoothAudioRouterTest {
         var focusRequests = 0
         var focusAbandons = 0
         var lastFocusForComm: Boolean? = null
+        var lastPlaybackFocusMode: PlaybackFocusMode? = null
         private var focusListeners = mutableListOf<(Int) -> Unit>()
 
         override fun getMode(): Int? = audioMode
@@ -45,6 +46,14 @@ class BluetoothAudioRouterTest {
             lastFocusForComm = forCommunication
             focusListeners += onAudioFocusChange
             return focusRequestResult
+        }
+
+        override fun requestPlaybackFocus(
+            focusMode: PlaybackFocusMode,
+            onAudioFocusChange: (Int) -> Unit,
+        ): Boolean {
+            lastPlaybackFocusMode = focusMode
+            return requestTransientFocus(forCommunication = false, onAudioFocusChange = onAudioFocusChange)
         }
 
         override fun abandonTransientFocus() {
@@ -715,5 +724,29 @@ class BluetoothAudioRouterTest {
         router.releaseIfGeneration(999L)
         assertEquals("IGNORED", diagnostics.last().second)
         assertEquals("stale_pin_generation", diagnostics.last().third["reason"])
+    }
+
+    @Test
+    fun `acquirePlaybackFocus routes EXCLUSIVE_GAIN vs TRANSIENT_MAY_DUCK cleanly`() {
+        val platform = FakeAudioRoutingPlatform()
+        val router = BluetoothAudioRouter(appContext = null, audioManager = null, platform = platform) { 1000L }
+
+        val duckLease = router.acquirePlaybackFocus(focusMode = PlaybackFocusMode.TRANSIENT_MAY_DUCK)
+        assertNotNull(duckLease)
+        assertEquals(PlaybackFocusMode.TRANSIENT_MAY_DUCK, platform.lastPlaybackFocusMode)
+
+        val gainLease = router.acquirePlaybackFocus(focusMode = PlaybackFocusMode.EXCLUSIVE_GAIN)
+        assertNotNull(gainLease)
+        assertNotEquals(duckLease, gainLease)
+        assertEquals(PlaybackFocusMode.EXCLUSIVE_GAIN, platform.lastPlaybackFocusMode)
+
+        // Reusing active lease on transient AUDIOFOCUS_GAIN resume skips OS focus re-request while producing a new lease token
+        val reqBeforeReuse = platform.focusRequests
+        val abandonsBeforeReuse = platform.focusAbandons
+        val reusedLease = router.acquirePlaybackFocus(focusMode = PlaybackFocusMode.EXCLUSIVE_GAIN, reuseIfHeld = true)
+        assertNotNull(reusedLease)
+        assertNotEquals(gainLease, reusedLease)
+        assertEquals(reqBeforeReuse, platform.focusRequests)
+        assertEquals(abandonsBeforeReuse, platform.focusAbandons)
     }
 }

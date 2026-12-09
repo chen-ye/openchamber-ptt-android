@@ -210,12 +210,15 @@ class MediaButtonGestureDetector(
         fun groupingModeFor(
             state: PttState,
             tapMode: HeadsetTapMode = HeadsetTapMode.MULTI_TAP,
+            isStandalonePlayback: Boolean = false,
         ): TapGroupingMode {
-            if (tapMode == HeadsetTapMode.SINGLE_ONLY) {
+            if (tapMode == HeadsetTapMode.SINGLE_ONLY || isStandalonePlayback) {
                 return TapGroupingMode.IMMEDIATE_SINGLE
             }
             return when (state) {
-                PttState.ARMED_IDLE -> TapGroupingMode.DOUBLE_ONLY
+                PttState.ARMED_IDLE,
+                PttState.PAUSED_TTS,
+                -> TapGroupingMode.DOUBLE_ONLY
                 PttState.RECORDING,
                 PttState.STAGED_DRAFT,
                 PttState.STAGED_DRAFT_SPEAKING,

@@ -18,6 +18,11 @@ enum class ScoDropSource {
     SCO_AUDIO_BROADCAST,
 }
 
+enum class PlaybackFocusMode {
+    EXCLUSIVE_GAIN,
+    TRANSIENT_MAY_DUCK,
+}
+
 data class ScoDropEvent(
     val source: ScoDropSource,
     val btScoStillAvailable: Boolean,
@@ -30,6 +35,13 @@ internal interface AudioRoutingPlatform {
     fun getMode(): Int?
     fun setMode(mode: Int)
     fun requestTransientFocus(forCommunication: Boolean, onAudioFocusChange: (Int) -> Unit): Boolean
+    fun requestPlaybackFocus(
+        focusMode: PlaybackFocusMode,
+        onAudioFocusChange: (Int) -> Unit,
+    ): Boolean = requestTransientFocus(
+        forCommunication = false,
+        onAudioFocusChange = onAudioFocusChange,
+    )
     fun abandonTransientFocus()
     fun isScoAvailable(): Boolean
     fun getCurrentCommunicationDeviceType(): Int?
@@ -54,6 +66,36 @@ private class AndroidAudioRoutingPlatform(
     override fun requestTransientFocus(
         forCommunication: Boolean,
         onAudioFocusChange: (Int) -> Unit,
+    ): Boolean = requestFocusWithGain(
+        focusGain = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+        willPauseWhenDucked = false,
+        forCommunication = forCommunication,
+        onAudioFocusChange = onAudioFocusChange,
+    )
+
+    override fun requestPlaybackFocus(
+        focusMode: PlaybackFocusMode,
+        onAudioFocusChange: (Int) -> Unit,
+    ): Boolean = when (focusMode) {
+        PlaybackFocusMode.EXCLUSIVE_GAIN -> requestFocusWithGain(
+            focusGain = AudioManager.AUDIOFOCUS_GAIN,
+            willPauseWhenDucked = true,
+            forCommunication = false,
+            onAudioFocusChange = onAudioFocusChange,
+        )
+        PlaybackFocusMode.TRANSIENT_MAY_DUCK -> requestFocusWithGain(
+            focusGain = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+            willPauseWhenDucked = false,
+            forCommunication = false,
+            onAudioFocusChange = onAudioFocusChange,
+        )
+    }
+
+    private fun requestFocusWithGain(
+        focusGain: Int,
+        willPauseWhenDucked: Boolean,
+        forCommunication: Boolean,
+        onAudioFocusChange: (Int) -> Unit,
     ): Boolean {
         abandonTransientFocus()
         val attributes = AudioAttributes.Builder()
@@ -67,8 +109,9 @@ private class AndroidAudioRoutingPlatform(
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 
-        val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        val focusRequest = AudioFocusRequest.Builder(focusGain)
             .setAudioAttributes(attributes)
+            .setWillPauseWhenDucked(willPauseWhenDucked)
             .setAcceptsDelayedFocusGain(false)
             .setOnAudioFocusChangeListener { focusChange ->
                 onAudioFocusChange(focusChange)
@@ -199,6 +242,9 @@ class BluetoothAudioRouter internal constructor(
     private var pinnedAtElapsedMs: Long = 0L
     private var pinGeneration: Long = 0L
     private var focusGeneration: Long = 0L
+    private var leaseCounter: Long = 0L
+    private var activePlaybackLease: Long = 0L
+    private var activePlaybackFocusMode: PlaybackFocusMode? = null
     private var audioFocusInterrupted: Boolean = false
     private var telecomManagedCapture: Boolean = false
     private var activeFocusKind: FocusKind = FocusKind.NONE
@@ -233,6 +279,8 @@ class BluetoothAudioRouter internal constructor(
                 }
                 if (activeFocusKind != FocusKind.NONE) {
                     activeFocusKind = FocusKind.NONE
+                    activePlaybackFocusMode = null
+                    activePlaybackLease = 0L
                     platform.abandonTransientFocus()
                 }
                 result = true
@@ -250,6 +298,8 @@ class BluetoothAudioRouter internal constructor(
                 )
             } else {
                 telecomManagedCapture = false
+                activePlaybackFocusMode = null
+                activePlaybackLease = 0L
                 val focusGranted = requestTransientFocusLocked(
                     forCommunication = useBluetoothMic,
                     kind = FocusKind.CAPTURE,
@@ -318,9 +368,11 @@ class BluetoothAudioRouter internal constructor(
     }
 
     fun acquirePlaybackFocus(
+        focusMode: PlaybackFocusMode = PlaybackFocusMode.TRANSIENT_MAY_DUCK,
+        reuseIfHeld: Boolean = false,
         onAudioFocusChange: (Int) -> Unit = {},
     ): Long? {
-        val leaseGeneration: Long?
+        val leaseToken: Long?
         val diagnostic: DiagnosticSnapshot
         synchronized(lock) {
             val clearedLingeringSco = hasLingeringScoStateLocked()
@@ -330,18 +382,32 @@ class BluetoothAudioRouter internal constructor(
             if (platform.getMode() == AudioManager.MODE_IN_COMMUNICATION) {
                 platform.setMode(AudioManager.MODE_NORMAL)
             }
-            val focusGranted = requestTransientFocusLocked(
-                forCommunication = false,
-                kind = FocusKind.PLAYBACK,
-                onAudioFocusChange = onAudioFocusChange,
-            )
+            val canReuse = reuseIfHeld &&
+                activeFocusKind == FocusKind.PLAYBACK &&
+                activePlaybackFocusMode == focusMode &&
+                !audioFocusInterrupted
+            val focusGranted = if (canReuse) {
+                true
+            } else {
+                requestPlaybackFocusLocked(
+                    focusMode = focusMode,
+                    onAudioFocusChange = onAudioFocusChange,
+                )
+            }
             audioFocusInterrupted = !focusGranted
-            leaseGeneration = if (focusGranted) focusGeneration else null
+            leaseToken = if (focusGranted) {
+                ++leaseCounter
+            } else {
+                null
+            }
+            activePlaybackLease = leaseToken ?: 0L
             diagnostic = DiagnosticSnapshot(
                 event = "acquirePlaybackFocus",
                 outcome = if (focusGranted) "ACCEPTED" else "ERROR",
                 details = buildMap {
                     put("forCommunication", "false")
+                    put("focusMode", focusMode.name)
+                    put("reusedLease", canReuse.toString())
                     put("focusGranted", focusGranted.toString())
                     put("clearedLingeringSco", clearedLingeringSco.toString())
                     put("audioMode", (platform.getMode()?.toString() ?: "null"))
@@ -354,20 +420,22 @@ class BluetoothAudioRouter internal constructor(
             )
         }
         emitDiagnostic(diagnostic)
-        return leaseGeneration
+        return leaseToken
     }
 
     fun releasePlaybackFocus(expectedGeneration: Long? = null) {
         val diagnostic: DiagnosticSnapshot
         synchronized(lock) {
-            if (expectedGeneration != null && focusGeneration != expectedGeneration) {
+            if (expectedGeneration != null &&
+                (activeFocusKind != FocusKind.PLAYBACK || activePlaybackLease != expectedGeneration)
+            ) {
                 diagnostic = DiagnosticSnapshot(
                     event = "releasePlaybackFocus",
                     outcome = "IGNORED",
                     details = mapOf(
                         "reason" to "stale_focus_generation",
                         "expectedGeneration" to expectedGeneration.toString(),
-                        "currentGeneration" to focusGeneration.toString(),
+                        "currentGeneration" to activePlaybackLease.toString(),
                         "activeFocusKind" to activeFocusKind.name,
                     ),
                 )
@@ -382,6 +450,8 @@ class BluetoothAudioRouter internal constructor(
                     focusGeneration++
                     audioFocusInterrupted = false
                     activeFocusKind = FocusKind.NONE
+                    activePlaybackFocusMode = null
+                    activePlaybackLease = 0L
                     platform.abandonTransientFocus()
                 }
                 val changed = hadPlaybackFocus || clearedLingeringSco
@@ -466,6 +536,8 @@ class BluetoothAudioRouter internal constructor(
         telecomManagedCapture = false
         audioFocusInterrupted = false
         activeFocusKind = FocusKind.NONE
+        activePlaybackFocusMode = null
+        activePlaybackLease = 0L
         clearScoRoutingLocked()
         platform.abandonTransientFocus()
     }
@@ -871,6 +943,22 @@ class BluetoothAudioRouter internal constructor(
             onAudioFocusChange(focusChange)
         }
         activeFocusKind = if (granted) kind else FocusKind.NONE
+        activePlaybackFocusMode = null
+        activePlaybackLease = 0L
+        return granted
+    }
+
+    private fun requestPlaybackFocusLocked(
+        focusMode: PlaybackFocusMode,
+        onAudioFocusChange: (Int) -> Unit,
+    ): Boolean {
+        val gen = ++focusGeneration
+        val granted = platform.requestPlaybackFocus(focusMode) { focusChange ->
+            handleAudioFocusChange(focusChange, expectedFocusGeneration = gen)
+            onAudioFocusChange(focusChange)
+        }
+        activeFocusKind = if (granted) FocusKind.PLAYBACK else FocusKind.NONE
+        activePlaybackFocusMode = if (granted) focusMode else null
         return granted
     }
 
