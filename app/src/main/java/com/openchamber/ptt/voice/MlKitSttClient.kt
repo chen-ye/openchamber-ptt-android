@@ -16,13 +16,20 @@ import com.google.mlkit.genai.speechrecognition.speechRecognizerOptions
 import com.google.mlkit.genai.speechrecognition.speechRecognizerRequest
 import com.openchamber.ptt.tts.SttEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class MlKitAvailability {
     AVAILABLE,
@@ -42,53 +49,93 @@ sealed interface MlKitDownloadEvent {
     data class Failed(val message: String) : MlKitDownloadEvent
 }
 
-class MlKitSttClient {
+class MlKitSttClient internal constructor(
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val checkStatusTimeoutMs: Long = DEFAULT_CHECK_STATUS_TIMEOUT_MS,
+    private val clientFactory: (mode: Int, locale: Locale) -> Any = { mode, locale ->
+        val options: SpeechRecognizerOptions = speechRecognizerOptions {
+            this.locale = locale
+            this.preferredMode = mode
+        }
+        SpeechRecognition.getClient(options)
+    },
+    private val statusChecker: suspend (client: Any) -> Int = { client ->
+        (client as SpeechRecognizer).checkStatus()
+    },
+    private val clientCloser: (client: Any) -> Unit = { client ->
+        (client as SpeechRecognizer).close()
+    },
+) {
+    constructor() : this(ioDispatcher = Dispatchers.IO)
+
+    private val probeScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
     suspend fun checkAvailability(
         engine: SttEngine,
         context: Context? = null,
         locale: Locale = resolveSupportedLocale(),
-    ): MlKitStatusReport = withContext(Dispatchers.IO) {
-        val mode = modeForEngine(engine) ?: return@withContext MlKitStatusReport(MlKitAvailability.UNAVAILABLE)
+    ): MlKitStatusReport = withContext(ioDispatcher) {
+        val mode = modeForEngine(engine) ?: return@withContext MlKitStatusReport(
+            MlKitAvailability.UNAVAILABLE,
+            "not an ML Kit STT engine: $engine",
+        )
         val effectiveLocale = resolveSupportedLocale(locale)
         val pkgHint = context?.let { buildPackageDiagnostic(it) }
-        val recognizer = try {
-            val options: SpeechRecognizerOptions = speechRecognizerOptions {
-                this.locale = effectiveLocale
-                this.preferredMode = mode
+        val timedOut = AtomicBoolean(false)
+        val probeDeferred = probeScope.async(ioDispatcher) {
+            val recognizer = try {
+                clientFactory(mode, effectiveLocale)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                return@async MlKitStatusReport(
+                    MlKitAvailability.UNAVAILABLE,
+                    "getClient failed: ${t.message ?: t::class.simpleName}${pkgHint?.let { " ($it)" }.orEmpty()}",
+                )
             }
-            SpeechRecognition.getClient(options)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            return@withContext MlKitStatusReport(
-                MlKitAvailability.UNAVAILABLE,
-                "getClient failed: ${t.message ?: t::class.simpleName}${pkgHint?.let { " ($it)" }.orEmpty()}",
-            )
+            if (timedOut.get() || !isActive) {
+                runCatching { clientCloser(recognizer) }
+                return@async null
+            }
+            try {
+                val rawStatus = statusChecker(recognizer)
+                val avail = when (rawStatus) {
+                    FeatureStatus.AVAILABLE -> MlKitAvailability.AVAILABLE
+                    FeatureStatus.DOWNLOADABLE -> MlKitAvailability.DOWNLOADABLE
+                    FeatureStatus.DOWNLOADING -> MlKitAvailability.DOWNLOADING
+                    else -> MlKitAvailability.UNAVAILABLE
+                }
+                val detail = if (avail == MlKitAvailability.UNAVAILABLE) {
+                    "status=$rawStatus, locale=${effectiveLocale.toLanguageTag()}${pkgHint?.let { ", $it" }.orEmpty()}"
+                } else {
+                    null
+                }
+                MlKitStatusReport(avail, detail)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                MlKitStatusReport(
+                    MlKitAvailability.UNAVAILABLE,
+                    "checkStatus failed: ${t.message ?: t::class.simpleName}${pkgHint?.let { " ($it)" }.orEmpty()}",
+                )
+            } finally {
+                runCatching { clientCloser(recognizer) }
+            }
         }
-        try {
-            val rawStatus = recognizer.checkStatus()
-            val avail = when (rawStatus) {
-                FeatureStatus.AVAILABLE -> MlKitAvailability.AVAILABLE
-                FeatureStatus.DOWNLOADABLE -> MlKitAvailability.DOWNLOADABLE
-                FeatureStatus.DOWNLOADING -> MlKitAvailability.DOWNLOADING
-                else -> MlKitAvailability.UNAVAILABLE
+        val report = try {
+            withTimeoutOrNull(checkStatusTimeoutMs) {
+                probeDeferred.await()
             }
-            val detail = if (avail == MlKitAvailability.UNAVAILABLE) {
-                "status=$rawStatus, locale=${effectiveLocale.toLanguageTag()}${pkgHint?.let { ", $it" }.orEmpty()}"
-            } else {
-                null
-            }
-            MlKitStatusReport(avail, detail)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            MlKitStatusReport(
-                MlKitAvailability.UNAVAILABLE,
-                "checkStatus failed: ${t.message ?: t::class.simpleName}${pkgHint?.let { " ($it)" }.orEmpty()}",
-            )
         } finally {
-            runCatching { recognizer.close() }
+            if (!probeDeferred.isCompleted) {
+                timedOut.set(true)
+                probeDeferred.cancel()
+            }
         }
+        report ?: MlKitStatusReport(
+            MlKitAvailability.UNAVAILABLE,
+            "checkAvailability timed out after ${checkStatusTimeoutMs}ms, locale=${effectiveLocale.toLanguageTag()}${pkgHint?.let { ", $it" }.orEmpty()}",
+        )
     }
 
     @OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
@@ -241,6 +288,7 @@ class MlKitSttClient {
 
     companion object {
         const val MIN_GOOGLE_TTS_VERSION_CODE = 210_665_810L
+        internal const val DEFAULT_CHECK_STATUS_TIMEOUT_MS = 5_000L
 
         internal fun resolveSupportedLocale(locale: Locale = Locale.getDefault()): Locale {
             return if (locale.language.equals("en", ignoreCase = true)) Locale.US else locale

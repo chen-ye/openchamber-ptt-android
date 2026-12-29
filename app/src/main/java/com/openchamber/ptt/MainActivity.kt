@@ -109,9 +109,12 @@ import com.openchamber.ptt.voice.MlKitDownloadEvent
 import com.openchamber.ptt.voice.MlKitStatusReport
 import com.openchamber.ptt.voice.MlKitSttClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 class MainActivity : ComponentActivity() {
     private var boundService by mutableStateOf<PttForegroundService?>(null)
@@ -378,6 +381,7 @@ private fun OpenChamberPttScreen(
     var mlKitBasicStatus by remember { mutableStateOf<MlKitStatusReport?>(null) }
     var mlKitDownloadStatus by remember { mutableStateOf<String?>(null) }
     var isDownloadingMlKit by remember { mutableStateOf(false) }
+    val refreshMlKitSttJobHolder = remember { object { var job: Job? = null } }
 
     LaunchedEffect(cockpit.activeServer?.id, cockpit.activeServer?.serverUrl) {
         val active = cockpit.activeServer
@@ -386,22 +390,33 @@ private fun OpenChamberPttScreen(
         }
     }
 
-    fun refreshMlKitSttStatuses() {
-        scope.launch {
-            mlKitAdvancedStatus = mlKitClient.checkAvailability(SttEngine.MLKIT_GENAI_ADVANCED, context)
-            mlKitBasicStatus = mlKitClient.checkAvailability(SttEngine.MLKIT_GENAI_BASIC, context)
+    fun refreshMlKitSttStatuses(force: Boolean = true) {
+        if (refreshMlKitSttJobHolder.job?.isActive == true) {
+            return
         }
+        if (!force && mlKitAdvancedStatus != null && mlKitBasicStatus != null) {
+            return
+        }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                mlKitAdvancedStatus = mlKitClient.checkAvailability(SttEngine.MLKIT_GENAI_ADVANCED, context)
+                mlKitBasicStatus = mlKitClient.checkAvailability(SttEngine.MLKIT_GENAI_BASIC, context)
+            } finally {
+                if (refreshMlKitSttJobHolder.job === coroutineContext[Job]) {
+                    refreshMlKitSttJobHolder.job = null
+                }
+            }
+        }
+        refreshMlKitSttJobHolder.job = job
+        job.start()
     }
 
     LaunchedEffect(currentRoute) {
         when (currentRoute) {
             MainRoute.Settings -> {
-                refreshMlKitSttStatuses()
-                cockpit.refreshMlKitTtsStatus()
-                cockpit.refreshTtsCacheStats()
-                if (cockpit.systemVoices.isEmpty()) {
-                    cockpit.refreshSystemVoices()
-                }
+                refreshMlKitSttStatuses(force = false)
+                cockpit.refreshMlKitTtsStatus(force = false)
+                cockpit.refreshSystemVoices(force = false)
             }
             is MainRoute.VoicePicker -> {
                 cockpit.ensureVoiceCatalogLoaded()
@@ -416,7 +431,7 @@ private fun OpenChamberPttScreen(
         }
     }
 
-    LaunchedEffect(currentRoute, cockpit.cuePackWarmState.warmedCount, cockpit.cuePackWarmState.isWarming) {
+    LaunchedEffect(currentRoute, cockpit.cuePackWarmState.isWarming) {
         if (currentRoute == MainRoute.Settings) {
             cockpit.refreshTtsCacheStats()
         }
@@ -978,8 +993,8 @@ private fun OpenChamberPttScreen(
                                         }
                                         MlKitDownloadEvent.Completed -> {
                                             mlKitDownloadStatus = "Model downloaded"
-                                            refreshMlKitSttStatuses()
-                                            cockpit.refreshMlKitTtsStatus()
+                                            refreshMlKitSttStatuses(force = true)
+                                            cockpit.refreshMlKitTtsStatus(force = true)
                                         }
                                         is MlKitDownloadEvent.Failed -> {
                                             mlKitDownloadStatus = "Download failed: ${ev.message}"
@@ -1062,6 +1077,7 @@ private fun OpenChamberPttScreen(
                     isLoadingGemini = cockpit.isLoadingVoices,
                     geminiError = cockpit.voicesError,
                     onRefreshGemini = { cockpit.refreshVoices() },
+                    onEnsureGeminiLoaded = { cockpit.refreshVoicesIfNeeded() },
                     onSelectGeminiVoice = { role, voiceId -> cockpit.selectRoleGeminiVoice(role, voiceId) },
                     mlKitStatus = cockpit.mlKitTtsStatus,
                     mlKitVoices = cockpit.mlKitTtsVoices,

@@ -1,5 +1,6 @@
 package com.openchamber.ptt.tts
 
+import android.content.Context
 import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
 import com.google.mlkit.genai.common.DownloadStatus
@@ -15,8 +16,14 @@ import com.openchamber.ptt.voice.MlKitDownloadEvent
 import com.openchamber.ptt.voice.MlKitStatusReport
 import com.openchamber.ptt.voice.MlKitSttClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -25,6 +32,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -39,13 +47,89 @@ data class MlKitTtsVoiceSummary(
         get() = VoicePipelineDefaults.describeMlKitVoice(name, gender, localeTag)
 }
 
-class MlKitTtsSpeaker(
+internal interface MlKitTtsClientHandle {
+    suspend fun getSupportedVoices(locale: Locale): List<VoiceInfo>
+    suspend fun checkStatus(voice: VoiceInfo): Int
+    fun download(voice: VoiceInfo): Flow<DownloadStatus>
+    fun synthesizeText(
+        text: String,
+        voice: VoiceInfo,
+        useCommunicationUsage: Boolean,
+        queueMode: Int,
+    ): Flow<SpeechSynthesizerResponse>
+    fun stop()
+    fun close()
+}
+
+private class RealMlKitTtsClientHandle(
+    private val delegate: SpeechSynthesizer,
+) : MlKitTtsClientHandle {
+    override suspend fun getSupportedVoices(locale: Locale): List<VoiceInfo> =
+        delegate.getSupportedVoices(locale)
+
+    override suspend fun checkStatus(voice: VoiceInfo): Int =
+        delegate.checkStatus(voice)
+
+    override fun download(voice: VoiceInfo): Flow<DownloadStatus> =
+        delegate.download(voice)
+
+    override fun synthesizeText(
+        text: String,
+        voice: VoiceInfo,
+        useCommunicationUsage: Boolean,
+        queueMode: Int,
+    ): Flow<SpeechSynthesizerResponse> {
+        val attributes = AudioAttributes.Builder()
+            .setUsage(
+                if (useCommunicationUsage) {
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION
+                } else {
+                    AudioAttributes.USAGE_MEDIA
+                },
+            )
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val request = SpeechSynthesizerRequest(
+            input = SpeechSynthesizerRequest.Input.Text(text, voice),
+            audioAttributes = attributes,
+            queueMode = queueMode,
+        )
+        return delegate.synthesize(request)
+    }
+
+    override fun stop() {
+        delegate.stop()
+    }
+
+    override fun close() {
+        delegate.close()
+    }
+}
+
+class MlKitTtsSpeaker internal constructor(
     private val defaultLocale: Locale = Locale.US,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
+    private val clientFactory: (Locale) -> MlKitTtsClientHandle = { locale ->
+        val options: SpeechSynthesizerOptions = SpeechSynthesizerOptions.builder(locale)
+            .setVoiceFallbackEnabled(false)
+            .build()
+        RealMlKitTtsClientHandle(SpeechSynthesis.getClient(options))
+    },
+    private val packageDiagnosticProvider: (Context) -> String = MlKitSttClient::buildPackageDiagnostic,
 ) : SystemTtsSpeaker {
+    constructor(defaultLocale: Locale = Locale.US) : this(
+        defaultLocale = defaultLocale,
+        ioDispatcher = Dispatchers.IO,
+    )
+
+    private val internalScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val speakMutex = Mutex()
     private val clientLock = Any()
     private val tokenSeq = AtomicLong(0L)
-    private var synthesizer: SpeechSynthesizer? = null
+    private var synthesizer: MlKitTtsClientHandle? = null
+    private var pendingClientCreation: CompletableDeferred<Pair<MlKitTtsClientHandle?, String?>>? = null
+    private var pendingStopJob: Job? = null
     private var activeSpeakToken: Long = 0L
     @Volatile
     private var closed = false
@@ -60,41 +144,111 @@ class MlKitTtsSpeaker(
         if (availableVoiceNames.isNotEmpty()) {
             return availableVoiceNames
         }
-        return withContext(Dispatchers.IO) {
-            val client = getOrCreateClient() ?: return@withContext emptyList()
-            val (_, voices) = runCatching { resolveSupportedVoices(client, defaultLocale) }
-                .getOrDefault(defaultLocale to emptyList())
-            val readyVoices = voices.filter { v ->
-                runCatching { client.checkStatus(v) }.getOrNull() == FeatureStatus.AVAILABLE
+        return withContext(ioDispatcher) {
+            val probeDeferred = internalScope.async(ioDispatcher) {
+                val client = getOrCreateClient() ?: return@async emptyList()
+                val (_, voices) = runCatching { resolveSupportedVoices(client, defaultLocale) }
+                    .getOrDefault(defaultLocale to emptyList())
+                val readyVoices = voices.filter { v ->
+                    runCatching { client.checkStatus(v) }.getOrNull() == FeatureStatus.AVAILABLE
+                }
+                if (readyVoices.isNotEmpty()) {
+                    availableVoiceNames = readyVoices.map { it.name }
+                }
+                availableVoiceNames
             }
-            if (readyVoices.isNotEmpty()) {
-                availableVoiceNames = readyVoices.map { it.name }
+            val result = try {
+                withTimeoutOrNull(probeTimeoutMs) { probeDeferred.await() }
+            } finally {
+                if (!probeDeferred.isCompleted) {
+                    probeDeferred.cancel()
+                }
             }
-            availableVoiceNames
+            result ?: availableVoiceNames
         }
     }
 
-    private fun getOrCreateClientWithError(): Pair<SpeechSynthesizer?, String?> = synchronized(clientLock) {
-        if (closed) return null to "client closed"
-        synthesizer?.let { return it to null }
+    private suspend fun getOrCreateClientWithError(): Pair<MlKitTtsClientHandle?, String?> {
+        var isCreator = false
+        val creationDeferred: CompletableDeferred<Pair<MlKitTtsClientHandle?, String?>>
+        synchronized(clientLock) {
+            if (closed) return null to "client closed"
+            synthesizer?.let { return it to null }
+            val existing = pendingClientCreation
+            if (existing != null) {
+                creationDeferred = existing
+            } else {
+                creationDeferred = CompletableDeferred()
+                pendingClientCreation = creationDeferred
+                isCreator = true
+            }
+        }
+        if (!isCreator) {
+            return creationDeferred.await()
+        }
+
+        // Run SpeechSynthesis.getClient() outside clientLock so shutdown() / stop() never block Main.
+        val createJob = internalScope.async(ioDispatcher) {
+            val outcome: Pair<MlKitTtsClientHandle?, String?> = try {
+                val created = clientFactory(defaultLocale)
+                var lateClientToClose: MlKitTtsClientHandle? = null
+                synchronized(clientLock) {
+                    if (closed) {
+                        if (pendingClientCreation === creationDeferred) {
+                            pendingClientCreation = null
+                        }
+                        lateClientToClose = created
+                    } else {
+                        synthesizer = created
+                        if (pendingClientCreation === creationDeferred) {
+                            pendingClientCreation = null
+                        }
+                    }
+                }
+                if (lateClientToClose != null) {
+                    closeClientOffMain(lateClientToClose)
+                    null to "client closed"
+                } else {
+                    created to null
+                }
+            } catch (ce: CancellationException) {
+                synchronized(clientLock) {
+                    if (pendingClientCreation === creationDeferred) {
+                        pendingClientCreation = null
+                    }
+                }
+                null to "client creation cancelled"
+            } catch (t: Throwable) {
+                synchronized(clientLock) {
+                    if (pendingClientCreation === creationDeferred) {
+                        pendingClientCreation = null
+                    }
+                }
+                null to "getClient failed: ${t::class.simpleName}: ${t.message ?: "unknown"}"
+            }
+            creationDeferred.complete(outcome)
+            outcome
+        }
         return try {
-            val options: SpeechSynthesizerOptions = SpeechSynthesizerOptions.builder(defaultLocale)
-                .setVoiceFallbackEnabled(false)
-                .build()
-            val created = SpeechSynthesis.getClient(options)
-            synthesizer = created
-            created to null
+            createJob.await()
         } catch (ce: CancellationException) {
+            // Leave createJob running so late client completion still closes cleanly if shutdown occurs.
             throw ce
-        } catch (t: Throwable) {
-            null to "getClient failed: ${t::class.simpleName}: ${t.message ?: "unknown"}"
         }
     }
 
-    private fun getOrCreateClient(): SpeechSynthesizer? = getOrCreateClientWithError().first
+    private suspend fun getOrCreateClient(): MlKitTtsClientHandle? = getOrCreateClientWithError().first
+
+    private fun closeClientOffMain(client: MlKitTtsClientHandle?) {
+        if (client == null) return
+        internalScope.launch(ioDispatcher) {
+            runCatching { client.stop() }
+            runCatching { client.close() }
+        }
+    }
 
     private suspend fun resolveSupportedVoices(
-        client: SpeechSynthesizer,
+        client: MlKitTtsClientHandle,
         preferredLocale: Locale,
     ): Pair<Locale, List<VoiceInfo>> {
         val candidates = buildList {
@@ -113,77 +267,92 @@ class MlKitTtsSpeaker(
     }
 
     suspend fun inspectStatus(
-        context: android.content.Context? = null,
+        context: Context? = null,
         locale: Locale = defaultLocale,
     ): Pair<MlKitStatusReport, List<MlKitTtsVoiceSummary>> =
-        withContext(Dispatchers.IO) {
-            val pkgHint = context?.let { MlKitSttClient.buildPackageDiagnostic(it) }
-            val (client, clientError) = getOrCreateClientWithError()
-            if (client == null) {
-                val detail = listOfNotNull(clientError, pkgHint).joinToString(" | ").ifBlank { null }
-                return@withContext (MlKitStatusReport(MlKitAvailability.UNAVAILABLE, detail) to emptyList())
-            }
-            try {
-                val (matchedLocale, voices) = resolveSupportedVoices(client, locale)
-                if (voices.isEmpty()) {
-                    val tried = buildList {
-                        add(locale)
-                        val sys = Locale.getDefault()
-                        if (sys != locale) add(sys)
-                        if (locale != Locale.ROOT) add(Locale.ROOT)
-                    }.joinToString("/") {
-                        it.toLanguageTag().takeIf { tag -> tag.isNotBlank() && tag != "und" } ?: "root"
-                    }
-                    return@withContext (
-                        MlKitStatusReport(
-                            MlKitAvailability.UNAVAILABLE,
-                            "0 supported voices [$tried]${pkgHint?.let { " ($it)" }.orEmpty()}",
-                        ) to emptyList()
-                    )
+        withContext(ioDispatcher) {
+            val pkgHint = context?.let(packageDiagnosticProvider)
+            val probeDeferred = internalScope.async(ioDispatcher) {
+                val (client, clientError) = getOrCreateClientWithError()
+                if (client == null) {
+                    val detail = listOfNotNull(clientError, pkgHint).joinToString(" | ").ifBlank { null }
+                    return@async (MlKitStatusReport(MlKitAvailability.UNAVAILABLE, detail) to emptyList())
                 }
-                val summaries = voices.map { v ->
-                    val statusCode = runCatching { client.checkStatus(v) }.getOrNull()
-                    val avail = when (statusCode) {
-                        FeatureStatus.AVAILABLE -> MlKitAvailability.AVAILABLE
-                        FeatureStatus.DOWNLOADABLE -> MlKitAvailability.DOWNLOADABLE
-                        FeatureStatus.DOWNLOADING -> MlKitAvailability.DOWNLOADING
+                try {
+                    val (matchedLocale, voices) = resolveSupportedVoices(client, locale)
+                    if (voices.isEmpty()) {
+                        val tried = buildList {
+                            add(locale)
+                            val sys = Locale.getDefault()
+                            if (sys != locale) add(sys)
+                            if (locale != Locale.ROOT) add(Locale.ROOT)
+                        }.joinToString("/") {
+                            it.toLanguageTag().takeIf { tag -> tag.isNotBlank() && tag != "und" } ?: "root"
+                        }
+                        return@async (
+                            MlKitStatusReport(
+                                MlKitAvailability.UNAVAILABLE,
+                                "0 supported voices [$tried]${pkgHint?.let { " ($it)" }.orEmpty()}",
+                            ) to emptyList()
+                        )
+                    }
+                    val summaries = voices.map { v ->
+                        val statusCode = runCatching { client.checkStatus(v) }.getOrNull()
+                        val avail = when (statusCode) {
+                            FeatureStatus.AVAILABLE -> MlKitAvailability.AVAILABLE
+                            FeatureStatus.DOWNLOADABLE -> MlKitAvailability.DOWNLOADABLE
+                            FeatureStatus.DOWNLOADING -> MlKitAvailability.DOWNLOADING
+                            else -> MlKitAvailability.UNAVAILABLE
+                        }
+                        val genderStr = when (v.gender) {
+                            VoiceInfo.Gender.FEMALE -> "Female"
+                            VoiceInfo.Gender.MALE -> "Male"
+                            else -> ""
+                        }
+                        MlKitTtsVoiceSummary(
+                            name = v.name,
+                            availability = avail,
+                            gender = genderStr,
+                            localeTag = v.locale.toLanguageTag(),
+                        )
+                    }
+                    val overall = when {
+                        summaries.any { it.availability == MlKitAvailability.AVAILABLE } -> MlKitAvailability.AVAILABLE
+                        summaries.any { it.availability == MlKitAvailability.DOWNLOADING } -> MlKitAvailability.DOWNLOADING
+                        summaries.any { it.availability == MlKitAvailability.DOWNLOADABLE } -> MlKitAvailability.DOWNLOADABLE
                         else -> MlKitAvailability.UNAVAILABLE
                     }
-                    val genderStr = when (v.gender) {
-                        VoiceInfo.Gender.FEMALE -> "Female"
-                        VoiceInfo.Gender.MALE -> "Male"
-                        else -> ""
+                    availableVoiceNames = summaries
+                        .filter { it.availability == MlKitAvailability.AVAILABLE }
+                        .map { it.name }
+                    val detail = if (overall == MlKitAvailability.UNAVAILABLE) {
+                        "voices=${voices.size} (${matchedLocale.toLanguageTag()})${pkgHint?.let { ", $it" }.orEmpty()}"
+                    } else {
+                        null
                     }
-                    MlKitTtsVoiceSummary(
-                        name = v.name,
-                        availability = avail,
-                        gender = genderStr,
-                        localeTag = v.locale.toLanguageTag(),
-                    )
+                    MlKitStatusReport(overall, detail) to summaries
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    MlKitStatusReport(
+                        MlKitAvailability.UNAVAILABLE,
+                        "${t::class.simpleName}: ${t.message ?: "unknown"}${pkgHint?.let { " ($it)" }.orEmpty()}",
+                    ) to emptyList()
                 }
-                val overall = when {
-                    summaries.any { it.availability == MlKitAvailability.AVAILABLE } -> MlKitAvailability.AVAILABLE
-                    summaries.any { it.availability == MlKitAvailability.DOWNLOADING } -> MlKitAvailability.DOWNLOADING
-                    summaries.any { it.availability == MlKitAvailability.DOWNLOADABLE } -> MlKitAvailability.DOWNLOADABLE
-                    else -> MlKitAvailability.UNAVAILABLE
+            }
+            val result = try {
+                withTimeoutOrNull(probeTimeoutMs) { probeDeferred.await() }
+            } finally {
+                if (!probeDeferred.isCompleted) {
+                    probeDeferred.cancel()
                 }
-                availableVoiceNames = summaries
-                    .filter { it.availability == MlKitAvailability.AVAILABLE }
-                    .map { it.name }
-                val detail = if (overall == MlKitAvailability.UNAVAILABLE) {
-                    "voices=${voices.size} (${matchedLocale.toLanguageTag()})${pkgHint?.let { ", $it" }.orEmpty()}"
-                } else {
-                    null
-                }
-                MlKitStatusReport(overall, detail) to summaries
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
+            }
+            result ?: (
                 MlKitStatusReport(
                     MlKitAvailability.UNAVAILABLE,
-                    "${t::class.simpleName}: ${t.message ?: "unknown"}${pkgHint?.let { " ($it)" }.orEmpty()}",
+                    "inspectStatus timed out after ${probeTimeoutMs}ms${pkgHint?.let { " ($it)" }.orEmpty()}",
                 ) to emptyList()
-            }
+            )
         }
 
     fun downloadVoice(
@@ -259,17 +428,6 @@ class MlKitTtsSpeaker(
             val selectedVoice = resolveVoice(readyVoices, preferredVoiceName)
                 ?: throw TtsException(message = "No installed ML Kit GenAI TTS voice available")
 
-            val attributes = AudioAttributes.Builder()
-                .setUsage(
-                    if (useCommunicationUsage) {
-                        AudioAttributes.USAGE_VOICE_COMMUNICATION
-                    } else {
-                        AudioAttributes.USAGE_MEDIA
-                    },
-                )
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build()
-
             val maxLen = runCatching { TextToSpeech.getMaxSpeechInputLength() }
                 .getOrDefault(3_900)
                 .coerceIn(200, MLKIT_CHUNK_MAX_CHARS)
@@ -277,11 +435,37 @@ class MlKitTtsSpeaker(
             if (chunks.isEmpty()) return
             val clampedStart = startChunkIndex.coerceIn(0, chunks.lastIndex)
 
-            synchronized(clientLock) {
-                if (closed) {
-                    throw CancellationException("ML Kit GenAI TTS shut down")
+            // Wait for any in-flight async client.stop() before claiming activeSpeakToken so an
+            // older stop cannot race onto Dispatchers.IO and cancel this newer utterance.
+            while (true) {
+                val pendingStop = synchronized(clientLock) {
+                    if (closed) {
+                        throw CancellationException("ML Kit GenAI TTS shut down")
+                    }
+                    val activeStop = pendingStopJob
+                    if (activeStop == null || activeStop.isCompleted) {
+                        activeSpeakToken = myToken
+                        null
+                    } else {
+                        activeStop
+                    }
+                } ?: break
+                val completed = withTimeoutOrNull(probeTimeoutMs) {
+                    pendingStop.join()
+                    true
+                } ?: false
+                if (!completed) {
+                    synchronized(clientLock) {
+                        if (closed) {
+                            throw CancellationException("ML Kit GenAI TTS shut down")
+                        }
+                        if (pendingStopJob === pendingStop) {
+                            pendingStopJob = null
+                        }
+                        activeSpeakToken = myToken
+                    }
+                    break
                 }
-                activeSpeakToken = myToken
             }
 
             try {
@@ -297,7 +481,7 @@ class MlKitTtsSpeaker(
                         }
                     }
                     try {
-                        withContext(Dispatchers.IO) {
+                        withContext(ioDispatcher) {
                             for (index in clampedStart until chunks.size) {
                                 val chunk = chunks[index]
                                 val stillOwner = synchronized(clientLock) { !closed && activeSpeakToken == myToken }
@@ -309,17 +493,17 @@ class MlKitTtsSpeaker(
                                 } else {
                                     SpeechSynthesizerRequest.QueueMode.QUEUE_ADD
                                 }
-                                val request = SpeechSynthesizerRequest(
-                                    input = SpeechSynthesizerRequest.Input.Text(chunk, selectedVoice),
-                                    audioAttributes = attributes,
-                                    queueMode = queueMode,
-                                )
                                 onChunkStarted?.invoke(index, chunks.size)
                                 if (index == clampedStart) {
                                     onPlaybackStarted?.invoke()
                                 }
                                 var errorMessage: String? = null
-                                client.synthesize(request).collect { response ->
+                                client.synthesizeText(
+                                    text = chunk,
+                                    voice = selectedVoice,
+                                    useCommunicationUsage = useCommunicationUsage,
+                                    queueMode = queueMode,
+                                ).collect { response ->
                                     when (response) {
                                         is SpeechSynthesizerResponse.Error -> {
                                             errorMessage = "ML Kit GenAI TTS error (${response.errorCode})"
@@ -354,35 +538,69 @@ class MlKitTtsSpeaker(
     }
 
     override fun stop() {
-        val client = synchronized(clientLock) {
+        val stopJobToStart = synchronized(clientLock) {
             activeSpeakToken = 0L
-            synthesizer
-        } ?: return
-        runCatching { client.stop() }
+            val client = synthesizer ?: return
+            scheduleClientStopLocked(client)
+        }
+        stopJobToStart.start()
     }
 
     override fun shutdown() {
-        val clientToClose = synchronized(clientLock) {
+        val clientToClose: MlKitTtsClientHandle?
+        val pendingToComplete: CompletableDeferred<Pair<MlKitTtsClientHandle?, String?>>?
+        val pendingStop: Job?
+        synchronized(clientLock) {
             closed = true
             activeSpeakToken = 0L
-            val c = synthesizer
+            clientToClose = synthesizer
             synthesizer = null
-            c
+            pendingToComplete = pendingClientCreation
+            pendingClientCreation = null
+            pendingStop = pendingStopJob
+            pendingStopJob = null
         }
-        runCatching { clientToClose?.stop() }
-        runCatching { clientToClose?.close() }
+        pendingToComplete?.complete(null to "client closed")
+        pendingStop?.cancel()
+        closeClientOffMain(clientToClose)
     }
 
     private fun stopIfActiveToken(token: Long) {
-        val client = synchronized(clientLock) {
-            if (activeSpeakToken == token) {
-                activeSpeakToken = 0L
-                synthesizer
-            } else {
-                null
+        val stopJobToStart = synchronized(clientLock) {
+            if (activeSpeakToken != token) {
+                return
             }
-        } ?: return
-        runCatching { client.stop() }
+            activeSpeakToken = 0L
+            val client = synthesizer ?: return
+            scheduleClientStopLocked(client)
+        }
+        stopJobToStart.start()
+    }
+
+    private fun scheduleClientStopLocked(client: MlKitTtsClientHandle): Job {
+        val prevStop = pendingStopJob
+        val job = internalScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            try {
+                if (prevStop != null && !prevStop.isCompleted) {
+                    withTimeoutOrNull(probeTimeoutMs) { prevStop.join() }
+                }
+                val shouldStop = synchronized(clientLock) {
+                    !closed && activeSpeakToken == 0L && synthesizer === client
+                }
+                if (shouldStop) {
+                    runCatching { client.stop() }
+                }
+            } finally {
+                val myJob = coroutineContext[Job]
+                synchronized(clientLock) {
+                    if (pendingStopJob === myJob) {
+                        pendingStopJob = null
+                    }
+                }
+            }
+        }
+        pendingStopJob = job
+        return job
     }
 
     private fun resolveVoice(
@@ -398,5 +616,6 @@ class MlKitTtsSpeaker(
 
     companion object {
         private const val MLKIT_CHUNK_MAX_CHARS = 240
+        internal const val DEFAULT_PROBE_TIMEOUT_MS = 6_000L
     }
 }

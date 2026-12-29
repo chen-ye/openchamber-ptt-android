@@ -547,6 +547,7 @@ class PttForegroundService : Service() {
         var lastEffectiveRoles = tokenStore.getEffectiveRoleVoiceProfiles(lastEffectiveServerId)
         var lastControlConfig = tokenStore.getControlSchemeConfig()
         var lastPinnedTitle = tokenStore.getPinnedSession()?.title
+        var summaryRefreshJob: Job? = null
         serviceScope.launch {
             tokenStore.changes.collect {
                 val curServerId = tokenStore.getActiveServer()?.id
@@ -585,7 +586,11 @@ class PttForegroundService : Service() {
                     gestureDetector.cancelPending()
                 }
                 if (summaryConfigChanged) {
-                    sessionResponseController.refreshFocusedSpokenSummaryFromCache()
+                    // Hydrate cached spoken summary off the Main thread to avoid blocking UI on TtsCache textLock/disk I/O.
+                    summaryRefreshJob?.cancel()
+                    summaryRefreshJob = serviceScope.launch(Dispatchers.IO) {
+                        sessionResponseController.refreshFocusedSpokenSummaryFromCache()
+                    }
                 }
                 if (cueConfigChanged) {
                     vocalCuePackWarmer.ensureWarmedAsync()

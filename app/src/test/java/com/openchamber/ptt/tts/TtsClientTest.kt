@@ -401,6 +401,35 @@ class TtsClientTest {
     }
 
     @Test
+    fun `fetchVoices uses bounded voicesTimeoutMs instead of 30s default`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"status":200,"body":"{\"default_voice\":\"Kore\",\"voices\":[]}"}""")
+                .setBodyDelay(500, java.util.concurrent.TimeUnit.MILLISECONDS),
+        )
+
+        val ttsClient = TtsClient(
+            httpClient = OpenChamberHttp.createClient(),
+            voicesTimeoutMs = 150L,
+        )
+        assertEquals(150, ttsClient.voicesHttpClient.readTimeoutMillis)
+        assertEquals(150, ttsClient.voicesHttpClient.callTimeoutMillis)
+        assertEquals(12_000L, TtsClient.DEFAULT_VOICES_TIMEOUT_MS)
+
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        try {
+            ttsClient.fetchVoices(baseUrl)
+            fail("Expected TtsException due to voicesTimeoutMs")
+        } catch (ex: TtsException) {
+            assertTrue(
+                "Expected timeout message, got: ${ex.message}",
+                ex.message?.contains("timeout", ignoreCase = true) == true,
+            )
+        }
+    }
+
+    @Test
     fun `prepareTextForTtsDetailed does not poison SUMMARIZED cache when small-model fails and caches genuine summaries`() = runTest {
         val longReply = "Detailed build output: ".repeat(15)
         server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":"transient"}"""))

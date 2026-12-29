@@ -86,6 +86,7 @@ internal fun VoicePickerScreen(
     isLoadingGemini: Boolean,
     geminiError: String?,
     onRefreshGemini: () -> Unit,
+    onEnsureGeminiLoaded: () -> Unit = onRefreshGemini,
     onSelectGeminiVoice: (VoiceRole, String?) -> Unit,
     mlKitStatus: MlKitStatusReport?,
     mlKitVoices: List<MlKitTtsVoiceSummary>,
@@ -153,6 +154,7 @@ internal fun VoicePickerScreen(
             isLoadingGemini = isLoadingGemini,
             geminiError = geminiError,
             onRefreshGemini = onRefreshGemini,
+            onEnsureGeminiLoaded = onEnsureGeminiLoaded,
             onSelectGeminiVoice = onSelectGeminiVoice,
             mlKitStatus = mlKitStatus,
             mlKitVoices = mlKitVoices,
@@ -187,6 +189,7 @@ internal fun VoicePickerSheet(
     isLoadingGemini: Boolean,
     geminiError: String?,
     onRefreshGemini: () -> Unit,
+    onEnsureGeminiLoaded: () -> Unit = onRefreshGemini,
     onSelectGeminiVoice: (VoiceRole, String?) -> Unit,
     mlKitStatus: MlKitStatusReport?,
     mlKitVoices: List<MlKitTtsVoiceSummary>,
@@ -256,6 +259,7 @@ internal fun VoicePickerSheet(
                 isLoadingGemini = isLoadingGemini,
                 geminiError = geminiError,
                 onRefreshGemini = onRefreshGemini,
+                onEnsureGeminiLoaded = onEnsureGeminiLoaded,
                 onSelectGeminiVoice = onSelectGeminiVoice,
                 mlKitStatus = mlKitStatus,
                 mlKitVoices = mlKitVoices,
@@ -345,6 +349,7 @@ internal fun VoicePickerContent(
     isLoadingGemini: Boolean,
     geminiError: String?,
     onRefreshGemini: () -> Unit,
+    onEnsureGeminiLoaded: () -> Unit = onRefreshGemini,
     onSelectGeminiVoice: (VoiceRole, String?) -> Unit,
     mlKitStatus: MlKitStatusReport?,
     mlKitVoices: List<MlKitTtsVoiceSummary>,
@@ -379,9 +384,9 @@ internal fun VoicePickerContent(
     val activeEngine = assignedProvider ?: primaryEngine ?: TtsEngine.GEMINI_BRIDGE
     val isFollowingTtsOrderWithNoEnabledFallback = assignedProvider == null && primaryEngine == null
 
-    LaunchedEffect(activeEngine, geminiVoices.size, isLoadingGemini) {
-        if (activeEngine == TtsEngine.GEMINI_BRIDGE && geminiVoices.isEmpty() && !isLoadingGemini) {
-            onRefreshGemini()
+    LaunchedEffect(activeEngine) {
+        if (shouldAutoLoadGeminiVoices(activeEngine, geminiVoices.isEmpty(), isLoadingGemini)) {
+            onEnsureGeminiLoaded()
         }
     }
 
@@ -983,6 +988,12 @@ private data class VoiceCatalogEmptyState(
     val actionLabel: String? = null,
     val onAction: (() -> Unit)? = null,
 )
+
+internal fun shouldAutoLoadGeminiVoices(
+    activeEngine: TtsEngine,
+    geminiVoicesEmpty: Boolean,
+    isLoadingGemini: Boolean,
+): Boolean = activeEngine == TtsEngine.GEMINI_BRIDGE && geminiVoicesEmpty && !isLoadingGemini
 
 @Composable
 private fun SearchableVoiceCatalogList(

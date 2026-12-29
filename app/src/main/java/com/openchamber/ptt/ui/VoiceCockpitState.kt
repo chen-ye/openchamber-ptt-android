@@ -81,6 +81,60 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 
 @Stable
+internal data class VoiceServerKey(
+    val serverId: String,
+    val normalizedUrl: String,
+    val isSignedIn: Boolean,
+)
+
+internal class GeminiVoiceFetchTracker {
+    private var observedKey: VoiceServerKey? = null
+    private var autoAttemptedServerId: String? = null
+    private var inFlightServerId: String? = null
+
+    fun onServerObserved(key: VoiceServerKey?): Boolean {
+        val prev = observedKey
+        val serverIdentityChanged = prev?.serverId != key?.serverId || prev?.normalizedUrl != key?.normalizedUrl
+        if (prev != key) {
+            autoAttemptedServerId = null
+            if (serverIdentityChanged) {
+                inFlightServerId = null
+            }
+            observedKey = key
+        }
+        return serverIdentityChanged
+    }
+
+    fun onCleared() {
+        autoAttemptedServerId = null
+        inFlightServerId = null
+    }
+
+    fun beginFetch(
+        serverId: String,
+        hasVoices: Boolean,
+        force: Boolean,
+    ): Boolean {
+        if (inFlightServerId != null) return false
+        if (!force && (hasVoices || autoAttemptedServerId == serverId)) return false
+        autoAttemptedServerId = serverId
+        inFlightServerId = serverId
+        return true
+    }
+
+    fun finishFetch(serverId: String): Boolean {
+        if (inFlightServerId == serverId) {
+            inFlightServerId = null
+            return true
+        }
+        return false
+    }
+
+    fun shouldApplyResult(serverId: String): Boolean =
+        observedKey?.serverId == serverId
+}
+
+@Stable
 internal class VoiceCockpitState(
     val tokenStore: TokenStore,
     private val sessionRepository: SessionRepository,
@@ -146,6 +200,10 @@ internal class VoiceCockpitState(
         private set
     var voicesError by mutableStateOf<String?>(null)
         private set
+    private val geminiVoiceFetchTracker = GeminiVoiceFetchTracker().apply {
+        onServerObserved(activeServer.toVoiceServerKey())
+    }
+    private var refreshVoicesJob: Job? = null
 
     var selectedOpenAiVoice by mutableStateOf(tokenStore.getEffectiveOpenAiTtsVoice())
         private set
@@ -155,6 +213,9 @@ internal class VoiceCockpitState(
         private set
     var isLoadingSystemVoices by mutableStateOf(false)
         private set
+    private var hasLoadedSystemVoices = false
+    private var refreshSystemVoicesJob: Job? = null
+    private var refreshMlKitTtsJob: Job? = null
 
     var ttsPipeline by mutableStateOf(tokenStore.getEffectiveTtsPipeline())
         private set
@@ -373,6 +434,10 @@ internal class VoiceCockpitState(
     fun syncServerStateFromStore() {
         val list = tokenStore.getServers()
         val active = tokenStore.getActiveServer()
+        val serverIdentityChanged = geminiVoiceFetchTracker.onServerObserved(active.toVoiceServerKey())
+        if (serverIdentityChanged) {
+            cancelVoicesRefresh()
+        }
         servers = list
         activeServer = active
         pinnedSession = active?.lastPinnedSession
@@ -387,6 +452,22 @@ internal class VoiceCockpitState(
         volumeKeyRecordingMode = scheme.volumeKeyRecordingMode
         volumeKeyDraftMode = scheme.volumeKeyDraftMode
         mirrorRecordingNotification = scheme.mirrorRecordingNotification
+    }
+
+    private fun ServerProfile?.toVoiceServerKey(): VoiceServerKey? {
+        val profile = this ?: return null
+        return VoiceServerKey(
+            serverId = profile.id,
+            normalizedUrl = OpenChamberHttp.normalizeBaseUrl(profile.serverUrl),
+            isSignedIn = profile.isSignedIn,
+        )
+    }
+
+    private fun cancelVoicesRefresh() {
+        refreshVoicesJob?.cancel()
+        refreshVoicesJob = null
+        geminiVoiceFetchTracker.onCleared()
+        isLoadingVoices = false
     }
 
     private fun cancelSessionRefresh() {
@@ -474,22 +555,42 @@ internal class VoiceCockpitState(
         job.start()
     }
 
-    fun refreshVoices() {
+    fun refreshVoicesIfNeeded() {
+        refreshVoicesInternal(force = false)
+    }
+
+    fun refreshVoices(force: Boolean = true) {
+        refreshVoicesInternal(force = force)
+    }
+
+    private fun refreshVoicesInternal(force: Boolean) {
         val active = tokenStore.getActiveServer()
         val serverId = active?.id
         val normalizedUrl = active?.serverUrl?.let { OpenChamberHttp.normalizeBaseUrl(it) }.orEmpty()
+        geminiVoiceFetchTracker.onServerObserved(active.toVoiceServerKey())
         if (serverId == null || normalizedUrl.isBlank() || active.token.isNullOrBlank()) {
             return
         }
-        scope.launch {
+        if (refreshVoicesJob?.isActive == true) {
+            return
+        }
+        if (!geminiVoiceFetchTracker.beginFetch(serverId = serverId, hasVoices = voices.isNotEmpty(), force = force)) {
+            return
+        }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             isLoadingVoices = true
             voicesError = null
             try {
                 val catalog = ttsClient.fetchVoices(normalizedUrl)
-                voices = catalog.voices
+                if (geminiVoiceFetchTracker.shouldApplyResult(serverId)) {
+                    voices = catalog.voices
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                if (!geminiVoiceFetchTracker.shouldApplyResult(serverId)) {
+                    return@launch
+                }
                 if ((t as? TtsException)?.statusCode == 401) {
                     if (tokenStore.getActiveServer()?.id == serverId) {
                         boundService?.disarm()
@@ -501,37 +602,69 @@ internal class VoiceCockpitState(
                     voicesError = t.message ?: "Failed to load voices"
                 }
             } finally {
-                isLoadingVoices = false
-            }
-        }
-    }
-
-    fun refreshSystemVoices() {
-        scope.launch {
-            isLoadingSystemVoices = true
-            try {
-                systemVoices = TtsPlayer.querySystemTtsVoices(context)
-            } catch (ce: CancellationException) {
-                throw ce
-            } finally {
-                isLoadingSystemVoices = false
-            }
-        }
-    }
-
-    fun refreshMlKitTtsStatus() {
-        scope.launch {
-            val (ttsAvail, ttsVoices) = mlKitTtsSpeaker.inspectStatus(context)
-            mlKitTtsStatus = ttsAvail
-            mlKitTtsVoices = ttsVoices
-            if (selectedMlKitTtsVoice == null) {
-                val pick = ttsVoices.firstOrNull { it.availability == MlKitAvailability.AVAILABLE }?.name
-                if (pick != null) {
-                    selectedMlKitTtsVoice = pick
-                    tokenStore.setMlKitTtsVoice(pick)
+                geminiVoiceFetchTracker.finishFetch(serverId)
+                if (refreshVoicesJob === coroutineContext[Job]) {
+                    refreshVoicesJob = null
+                    isLoadingVoices = false
                 }
             }
         }
+        refreshVoicesJob = job
+        job.start()
+    }
+
+    fun refreshSystemVoices(force: Boolean = true) {
+        if (refreshSystemVoicesJob?.isActive == true) {
+            return
+        }
+        if (!force && hasLoadedSystemVoices) {
+            return
+        }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            isLoadingSystemVoices = true
+            try {
+                systemVoices = TtsPlayer.querySystemTtsVoices(context)
+                hasLoadedSystemVoices = true
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (refreshSystemVoicesJob === coroutineContext[Job]) {
+                    refreshSystemVoicesJob = null
+                    isLoadingSystemVoices = false
+                }
+            }
+        }
+        refreshSystemVoicesJob = job
+        job.start()
+    }
+
+    fun refreshMlKitTtsStatus(force: Boolean = true) {
+        if (refreshMlKitTtsJob?.isActive == true) {
+            return
+        }
+        if (!force && mlKitTtsStatus != null) {
+            return
+        }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val (ttsAvail, ttsVoices) = mlKitTtsSpeaker.inspectStatus(context)
+                mlKitTtsStatus = ttsAvail
+                mlKitTtsVoices = ttsVoices
+                if (selectedMlKitTtsVoice == null) {
+                    val pick = ttsVoices.firstOrNull { it.availability == MlKitAvailability.AVAILABLE }?.name
+                    if (pick != null) {
+                        selectedMlKitTtsVoice = pick
+                        tokenStore.setMlKitTtsVoice(pick)
+                    }
+                }
+            } finally {
+                if (refreshMlKitTtsJob === coroutineContext[Job]) {
+                    refreshMlKitTtsJob = null
+                }
+            }
+        }
+        refreshMlKitTtsJob = job
+        job.start()
     }
 
     fun downloadMlKitTtsVoice(targetVoiceName: String?) {
@@ -570,13 +703,9 @@ internal class VoiceCockpitState(
     }
 
     fun ensureVoiceCatalogLoaded() {
-        refreshMlKitTtsStatus()
-        if (systemVoices.isEmpty()) {
-            refreshSystemVoices()
-        }
-        if (voices.isEmpty() && !isLoadingVoices) {
-            refreshVoices()
-        }
+        refreshMlKitTtsStatus(force = false)
+        refreshSystemVoices(force = false)
+        refreshVoicesIfNeeded()
     }
 
     fun openVoicePicker() {
@@ -586,8 +715,8 @@ internal class VoiceCockpitState(
     }
 
     fun openVoicePickerFor(targetEngine: TtsEngine, role: VoiceRole = VoiceRole.AGENT) {
-        if (targetEngine == TtsEngine.GEMINI_BRIDGE && voices.isEmpty()) {
-            refreshVoices()
+        if (targetEngine == TtsEngine.GEMINI_BRIDGE) {
+            refreshVoicesIfNeeded()
         }
         voicePickerInitialEngine = targetEngine
         voicePickerInitialRole = role
@@ -606,8 +735,8 @@ internal class VoiceCockpitState(
         syncServerStateFromStore()
         boundService?.onActiveSessionOrServerChanged()
         if (serverChanged) {
-            voices = emptyList()
-            refreshVoices()
+            clearVoicesCache()
+            refreshVoicesIfNeeded()
         }
         showSessionPicker = false
     }
@@ -797,8 +926,8 @@ internal class VoiceCockpitState(
         tokenStore.setActiveServer(targetServer.id)
         syncServerStateFromStore()
         if (changed) {
-            voices = emptyList()
-            refreshVoices()
+            clearVoicesCache()
+            refreshVoicesIfNeeded()
             boundService?.onActiveSessionOrServerChanged()
         }
     }
@@ -811,8 +940,8 @@ internal class VoiceCockpitState(
         tokenStore.removeServer(targetServer.id)
         syncServerStateFromStore()
         if (wasActive) {
-            voices = emptyList()
-            if (isConnected) refreshVoices()
+            clearVoicesCache()
+            if (isConnected) refreshVoicesIfNeeded()
             boundService?.onActiveSessionOrServerChanged()
         }
         if (isConnected) {
@@ -824,7 +953,9 @@ internal class VoiceCockpitState(
     }
 
     fun clearVoicesCache() {
+        cancelVoicesRefresh()
         voices = emptyList()
+        voicesError = null
     }
 
     fun clearServerGroups() {
@@ -1141,6 +1272,7 @@ internal fun VoiceCockpitSheets(
             isLoadingGemini = state.isLoadingVoices,
             geminiError = state.voicesError,
             onRefreshGemini = { state.refreshVoices() },
+            onEnsureGeminiLoaded = { state.refreshVoicesIfNeeded() },
             onSelectGeminiVoice = { role, voiceId -> state.selectRoleGeminiVoice(role, voiceId) },
             mlKitStatus = state.mlKitTtsStatus,
             mlKitVoices = state.mlKitTtsVoices,

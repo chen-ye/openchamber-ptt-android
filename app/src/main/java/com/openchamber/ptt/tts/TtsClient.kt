@@ -85,6 +85,7 @@ open class TtsClient(
     private val httpClient: OkHttpClient,
     private val json: Json = DefaultJson,
     private val summarizeTimeoutMs: Long = DEFAULT_SUMMARIZE_TIMEOUT_MS,
+    private val voicesTimeoutMs: Long = DEFAULT_VOICES_TIMEOUT_MS,
     private val ttsCache: TtsCache? = null,
 ) {
     internal val ttsHttpClient: OkHttpClient = if (httpClient.readTimeoutMillis < MIN_TTS_READ_TIMEOUT_MS) {
@@ -98,6 +99,11 @@ open class TtsClient(
     internal val summarizeHttpClient: OkHttpClient = httpClient.newBuilder()
         .callTimeout(summarizeTimeoutMs, TimeUnit.MILLISECONDS)
         .readTimeout(summarizeTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
+
+    internal val voicesHttpClient: OkHttpClient = httpClient.newBuilder()
+        .callTimeout(voicesTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(voicesTimeoutMs, TimeUnit.MILLISECONDS)
         .build()
 
     suspend fun prepareTextForTts(
@@ -324,7 +330,7 @@ open class TtsClient(
             .header("Accept", "application/json")
             .build()
 
-        val response = executeBytes(httpClient, request, "fetching TTS voices")
+        val response = executeBytes(voicesHttpClient, request, "fetching TTS voices")
         if (response.statusCode !in 200..299 || response.bytes.isEmpty()) {
             throw TtsException(
                 statusCode = response.statusCode,
@@ -774,6 +780,7 @@ open class TtsClient(
         const val MIN_TTS_READ_TIMEOUT_MS = 60_000L
         const val DEFAULT_TTS_READ_TIMEOUT_MS = 90_000L
         const val DEFAULT_SUMMARIZE_TIMEOUT_MS = 10_000L
+        const val DEFAULT_VOICES_TIMEOUT_MS = 12_000L
 
         private const val DEFAULT_AUDIO_CONTENT_TYPE = "audio/wav"
         private const val AUDIO_ACCEPT_HEADER = "audio/wav, audio/*;q=0.9, application/octet-stream;q=0.8"
