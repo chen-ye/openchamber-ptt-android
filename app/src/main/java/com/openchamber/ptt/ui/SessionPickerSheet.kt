@@ -348,14 +348,20 @@ internal fun SessionPickerSheet(
                                         )
                                     }
                                 } else {
+                                    null
+                                },
+                                trailingIcon = if (!unreadOnly) {
                                     {
                                         Box(
                                             modifier = Modifier
+                                                .padding(end = 4.dp)
                                                 .size(6.dp)
                                                 .clip(CircleShape)
                                                 .background(MaterialTheme.colorScheme.primary),
                                         )
                                     }
+                                } else {
+                                    null
                                 },
                                 modifier = Modifier.heightIn(min = 48.dp),
                             )
@@ -669,7 +675,7 @@ private fun SessionRootRow(
                     }
                     .padding(
                         start = 14.dp,
-                        end = if (hasChildren) 6.dp else 14.dp,
+                        end = if (hasChildren) 12.dp else 14.dp,
                         top = 10.dp,
                         bottom = 10.dp,
                     ),
@@ -682,14 +688,6 @@ private fun SessionRootRow(
                 val pathText = cleanDirectory.ifBlank { root.id }
                 val hasPath = cleanDirectory.isNotBlank()
 
-                if (root.isUnread) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary),
-                    )
-                }
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -796,6 +794,14 @@ private fun SessionRootRow(
                             )
                         }
                     }
+                }
+                if (root.isUnread) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                    )
                 }
                 if (selected) {
                     Icon(
