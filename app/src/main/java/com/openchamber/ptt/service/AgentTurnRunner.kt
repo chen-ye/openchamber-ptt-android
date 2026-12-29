@@ -19,7 +19,6 @@ import com.openchamber.ptt.voice.TurnEvent
 import com.openchamber.ptt.voice.VoiceControlDecision
 import com.openchamber.ptt.voice.VoiceControlPlane
 import com.openchamber.ptt.voice.VoiceReplyContext
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -96,7 +95,7 @@ internal class AgentTurnRunner(
     private val markItemHeard: (AssistantResponseItem) -> Unit = {},
     private val setSpeakingMessage: (String?) -> Unit = {},
     private val onSpeechAudibleStart: (messageId: String?, estimatedDurationMs: Long?) -> Unit = { _, _ -> },
-    private val clockElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val clockElapsedMs: () -> Long = { defaultElapsedMs() },
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val permissionAlertDelayMs: Long = PttForegroundService.PERMISSION_ALERT_DELAY_MS,
@@ -373,10 +372,11 @@ internal class AgentTurnRunner(
 
             coroutineScope {
                 val wsReady = CompletableDeferred<Unit>()
-                val sawExplicitConnectionEvent = AtomicBoolean(false)
-                val liveWsConnected = AtomicBoolean(false)
+                val streamLock = Any()
+                var preAcceptSawConnectionEvent = false
+                var preAcceptConnected = false
+                var acceptingEvents = false
                 val turnEvents = Channel<TurnEvent>(Channel.UNLIMITED)
-                val acceptEvents = AtomicBoolean(false)
                 val eventCollectorJob = launch(ioDispatcher) {
                     try {
                         observeTurnEvents(
@@ -385,24 +385,20 @@ internal class AgentTurnRunner(
                         ) {
                             wsReady.complete(Unit)
                         }.collect { event ->
-                            when (event) {
-                                TurnEvent.StreamConnected -> {
-                                    sawExplicitConnectionEvent.set(true)
-                                    liveWsConnected.set(true)
-                                    if (acceptEvents.get()) {
-                                        turnEvents.trySend(event)
-                                    }
-                                }
-                                TurnEvent.StreamDisconnected -> {
-                                    sawExplicitConnectionEvent.set(true)
-                                    liveWsConnected.set(false)
-                                    if (acceptEvents.get()) {
-                                        turnEvents.trySend(event)
-                                    }
-                                }
-                                else -> {
-                                    if (acceptEvents.get()) {
-                                        turnEvents.trySend(event)
+                            synchronized(streamLock) {
+                                if (acceptingEvents) {
+                                    turnEvents.trySend(event)
+                                } else {
+                                    when (event) {
+                                        TurnEvent.StreamConnected -> {
+                                            preAcceptSawConnectionEvent = true
+                                            preAcceptConnected = true
+                                        }
+                                        TurnEvent.StreamDisconnected -> {
+                                            preAcceptSawConnectionEvent = true
+                                            preAcceptConnected = false
+                                        }
+                                        else -> Unit
                                     }
                                 }
                             }
@@ -418,17 +414,16 @@ internal class AgentTurnRunner(
                     withTimeoutOrNull(eventStreamReadyTimeoutMs) {
                         wsReady.await()
                     }
-                    // Drain only stale non-connection events before arming prompt acceptance.
-                    val preservedConnectionEvents = mutableListOf<TurnEvent>()
-                    while (true) {
-                        val drained = turnEvents.tryReceive().getOrNull() ?: break
-                        if (drained === TurnEvent.StreamConnected || drained === TurnEvent.StreamDisconnected) {
-                            preservedConnectionEvents += drained
+                    var wsConnected: Boolean
+                    synchronized(streamLock) {
+                        wsConnected = if (preAcceptSawConnectionEvent) {
+                            preAcceptConnected
+                        } else {
+                            wsReady.isCompleted
                         }
+                        acceptingEvents = true
                     }
-                    preservedConnectionEvents.forEach { turnEvents.trySend(it) }
                     setActivePromptTurn(true)
-                    acceptEvents.set(true)
 
                     val sentUserMessageId = sessionClient.sendPrompt(
                         serverUrl = serverUrl,
@@ -503,11 +498,6 @@ internal class AgentTurnRunner(
                     }
 
                     var pendingEvent: TurnEvent? = null
-                    var wsConnected = if (sawExplicitConnectionEvent.get()) {
-                        liveWsConnected.get()
-                    } else {
-                        wsReady.isCompleted
-                    }
                     var unreachableSinceElapsedMs: Long? = if (wsConnected) null else clockElapsedMs()
 
                     suspend fun reconcileWithFlushLagRetries(
@@ -575,9 +565,10 @@ internal class AgentTurnRunner(
 
                     suspend fun handleTurnEvent(turnEvent: TurnEvent): Boolean = when (turnEvent) {
                         TurnEvent.StreamConnected -> {
+                            val wasConnected = wsConnected
                             wsConnected = true
                             unreachableSinceElapsedMs = null
-                            if (syncForPromptTurnCompletion != null) {
+                            if (!wasConnected && syncForPromptTurnCompletion != null) {
                                 tryReconcileSettlement("ws_reconnect")
                             } else {
                                 false
@@ -1167,5 +1158,11 @@ internal class AgentTurnRunner(
         internal const val DEFAULT_MAX_CONTINUOUS_UNREACHABLE_MS = 45_000L
         internal const val FLUSH_LAG_RETRY_1_MS = 250L
         internal const val FLUSH_LAG_RETRY_2_MS = 650L
+
+        private fun defaultElapsedMs(): Long = try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
     }
 }

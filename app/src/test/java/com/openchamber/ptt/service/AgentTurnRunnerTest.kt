@@ -2828,6 +2828,7 @@ class AgentTurnRunnerTest {
                 val baseUrl = server.url("/").toString().trimEnd('/')
                 val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
                 val pollCount = AtomicInteger(0)
+                val promptSentLatch = CountDownLatch(1)
                 val completedLatch = CountDownLatch(1)
                 val completedHasTts = AtomicInteger(-1)
 
@@ -2835,8 +2836,10 @@ class AgentTurnRunnerTest {
                     override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                         "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}" ->
                             MockResponse().setResponseCode(200).setBody("""{"data":[],"cursor":{}}""")
-                        "/api/session/ses_1/prompt" ->
+                        "/api/session/ses_1/prompt" -> {
+                            promptSentLatch.countDown()
                             MockResponse().setResponseCode(200).setBody("""{"id":"u_1"}""")
+                        }
                         else -> MockResponse().setResponseCode(404)
                     }
                 }
@@ -2902,7 +2905,7 @@ class AgentTurnRunnerTest {
                 val turnJob = launch(Dispatchers.IO) {
                     runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
                 }
-                delay(40L)
+                assertTrue(promptSentLatch.await(3, TimeUnit.SECONDS))
                 // WS drops mid-turn without ever emitting Completed
                 eventsFlow.emit(TurnEvent.StreamDisconnected)
                 assertTrue("Expected HTTP reconciliation to settle WAITING_AGENT", completedLatch.await(3, TimeUnit.SECONDS))
@@ -2922,6 +2925,7 @@ class AgentTurnRunnerTest {
             try {
                 val baseUrl = server.url("/").toString().trimEnd('/')
                 val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
+                val promptSentLatch = CountDownLatch(1)
                 val errorLatch = CountDownLatch(1)
                 val errorMessages = CopyOnWriteArrayList<String>()
                 var nowElapsedMs = 1_000L
@@ -2930,8 +2934,10 @@ class AgentTurnRunnerTest {
                     override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                         "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}" ->
                             MockResponse().setResponseCode(200).setBody("""{"data":[],"cursor":{}}""")
-                        "/api/session/ses_1/prompt" ->
+                        "/api/session/ses_1/prompt" -> {
+                            promptSentLatch.countDown()
                             MockResponse().setResponseCode(200).setBody("""{"id":"u_1"}""")
+                        }
                         else -> MockResponse().setResponseCode(404)
                     }
                 }
@@ -2994,7 +3000,7 @@ class AgentTurnRunnerTest {
                 val turnJob = launch(Dispatchers.IO) {
                     runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
                 }
-                delay(30L)
+                assertTrue(promptSentLatch.await(3, TimeUnit.SECONDS))
                 eventsFlow.emit(TurnEvent.StreamDisconnected)
                 assertTrue("Expected unreachable guard to exit WAITING_AGENT", errorLatch.await(3, TimeUnit.SECONDS))
                 assertTrue(errorMessages.any { it.contains("Lost connection", ignoreCase = true) })
@@ -3143,6 +3149,101 @@ class AgentTurnRunnerTest {
                 }
                 assertTrue("Expected offline escape even with half-open WS", errorLatch.await(3, TimeUnit.SECONDS))
                 jobB.join()
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `WAITING_AGENT ignores initial StreamConnected without spurious poll and reconciles immediately on real mid-turn reconnect`() =
+        runBlocking<Unit> {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
+                val promptSentLatch = CountDownLatch(1)
+                val reconcileCount = AtomicInteger(0)
+                val settledLatch = CountDownLatch(1)
+
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                        "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}" ->
+                            MockResponse().setResponseCode(200).setBody("""{"data":[],"cursor":{}}""")
+                        "/api/session/ses_1/prompt" -> {
+                            promptSentLatch.countDown()
+                            MockResponse().setResponseCode(200).setBody("""{"id":"u_1"}""")
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+
+                val store = TokenStore(InMemoryPrefs())
+                val srv = store.upsertServer(baseUrl, label = "Host", token = "tok")
+                val pinned = PinnedSession("ses_1", "/proj", "Payments")
+                store.updatePinnedSession(srv.id, pinned)
+                val sm = PttStateMachine(initialState = PttState.WAITING_AGENT)
+                val httpClient = OpenChamberHttp.createClient()
+                val runner = AgentTurnRunner(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = SessionClient(httpClient),
+                    eventStreamClient = EventStreamClient(httpClient),
+                    promptOrganizer = PromptOrganizer(httpClient),
+                    voiceControlPlane = VoiceControlPlane(httpClient, shouldSkipDecisionBridge = { true }),
+                    voiceUxLogger = VoiceUxLogger(logFile = null),
+                    speakTts = { TtsPlaybackResult.COMPLETED },
+                    currentState = { sm.currentState },
+                    activeSessionKey = { TokenStore.sessionKeyFor(srv.id, pinned) },
+                    currentStagedDraft = { null },
+                    updateStagedDraft = {},
+                    currentPendingQuickTranscript = { null },
+                    clearPendingQuickTranscript = {},
+                    setPendingQuickTranscript = {},
+                    updateLastTranscript = {},
+                    updateLastSpokenSummary = {},
+                    updateStatusText = {},
+                    setOrganizingDraft = {},
+                    syncActiveBubble = {},
+                    onTranscriptReady = {},
+                    onDraftPreviewReady = { sm.dispatch(PttEvent.DraftPreviewReady) },
+                    onAgentCompleted = { settledLatch.countDown() },
+                    onAgentInterrupted = {},
+                    onPermissionAsked = {},
+                    onPermissionResolved = {},
+                    onTtsFinished = {},
+                    onError = { _, _ -> },
+                    onPostPermissionAlertNotification = {},
+                    onCancelPermissionAlertNotification = {},
+                    observeTurnEvents = { _, _, onReady ->
+                        onReady()
+                        eventsFlow
+                    },
+                    syncForPromptTurnCompletion = { _, _ ->
+                        reconcileCount.incrementAndGet()
+                        PromptTurnSettlement.ReadyToSpeak
+                    },
+                    clockElapsedMs = { System.currentTimeMillis() },
+                    disconnectedPollIntervalMs = 10_000L,
+                    connectedHeartbeatPollIntervalMs = 10_000L,
+                    maxContinuousUnreachableMs = 30_000L,
+                )
+
+                val turnJob = launch(Dispatchers.IO) {
+                    runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
+                }
+                assertTrue(promptSentLatch.await(3, TimeUnit.SECONDS))
+
+                // Duplicate StreamConnected while already connected must NOT trigger ws_reconnect reconciliation
+                eventsFlow.emit(TurnEvent.StreamConnected)
+                delay(30L)
+                assertEquals(0, reconcileCount.get())
+
+                // Real disconnect -> reconnect MUST immediately trigger ws_reconnect reconciliation
+                eventsFlow.emit(TurnEvent.StreamDisconnected)
+                eventsFlow.emit(TurnEvent.StreamConnected)
+                assertTrue("Expected immediate reconciliation on WS reconnect", settledLatch.await(3, TimeUnit.SECONDS))
+                assertEquals(1, reconcileCount.get())
+                turnJob.join()
             } finally {
                 scope.cancel()
             }

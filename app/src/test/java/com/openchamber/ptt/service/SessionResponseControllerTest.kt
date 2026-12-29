@@ -1464,6 +1464,7 @@ class SessionResponseControllerTest {
                 val readyFence = CountDownLatch(1)
                 val twoEvents = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
+                        .filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                         .take(2)
                         .toList()
                 }
@@ -2468,6 +2469,66 @@ class SessionResponseControllerTest {
                 }
                 assertEquals("a2", controller.feedState.value.spokenSummary?.messageId)
                 assertEquals("DISK_SUMMARY_A2", controller.feedState.value.spokenSummary?.text)
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `observeEventsForActiveTurn during in-flight initial handshake awaits ready without premature StreamDisconnected and invokes onReady before StreamConnected`() =
+        runBlocking {
+            val wsOpened = CountDownLatch(1)
+            val releaseServerReady = CountDownLatch(1)
+            val wsSocketRef = AtomicReference<WebSocket?>(null)
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/api/global/event/ws" -> MockResponse().withWebSocketUpgrade(
+                        object : WebSocketListener() {
+                            override fun onOpen(webSocket: WebSocket, response: Response) {
+                                wsSocketRef.set(webSocket)
+                                wsOpened.countDown()
+                                Thread {
+                                    if (releaseServerReady.await(3, TimeUnit.SECONDS)) {
+                                        webSocket.send("""{"type":"ready","scope":"global"}""")
+                                    }
+                                }.start()
+                            }
+                        },
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val (_, _, controller) = createController(
+                    scope = scope,
+                    baseUrl = baseUrl,
+                    stateProvider = { PttState.ARMED_IDLE },
+                )
+                controller.setArmed(true)
+                assertTrue(wsOpened.await(3, TimeUnit.SECONDS))
+
+                // Subscribe BEFORE server sends {"type":"ready"}: must NOT emit premature StreamDisconnected,
+                // and onReady MUST have fired by the time .first() receives StreamConnected!
+                val onReadyFired = java.util.concurrent.atomic.AtomicBoolean(false)
+                val readyObservedBeforeEvent = java.util.concurrent.atomic.AtomicBoolean(false)
+                val subscribed = CountDownLatch(1)
+                val firstEventJob = async(Dispatchers.IO) {
+                    subscribed.countDown()
+                    val first = controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
+                        onReadyFired.set(true)
+                    }.first()
+                    readyObservedBeforeEvent.set(onReadyFired.get())
+                    first
+                }
+                assertTrue(subscribed.await(3, TimeUnit.SECONDS))
+                releaseServerReady.countDown()
+
+                assertEquals(TurnEvent.StreamConnected, firstEventJob.await())
+                assertTrue("onReady must execute strictly before StreamConnected completes .first()", readyObservedBeforeEvent.get())
             } finally {
                 scope.cancel()
             }

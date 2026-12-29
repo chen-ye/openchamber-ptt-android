@@ -21,6 +21,7 @@ import com.openchamber.ptt.voice.TurnTriggerKind
 import com.openchamber.ptt.voice.TurnsWindow
 import com.openchamber.ptt.voice.UnreadReplyPreview
 import com.openchamber.ptt.voice.VoiceReplyContext
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -28,14 +29,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -86,12 +86,23 @@ internal class SessionResponseController(
         ) : ActiveSpeechProgress
     }
 
+    private enum class ArmedStreamPhase {
+        CONNECTING,
+        READY,
+        DISCONNECTED,
+    }
+
+    private data class SequencedTurnEvent(
+        val seq: Long,
+        val event: TurnEvent,
+    )
+
     private val stateLock = Any()
     private val syncMutex = Mutex()
     private val _feedState = MutableStateFlow(ResponseFeedState())
     val feedState: StateFlow<ResponseFeedState> = _feedState.asStateFlow()
 
-    private val activeTurnEvents = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 64)
+    private val activeTurnEvents = MutableSharedFlow<SequencedTurnEvent>(extraBufferCapacity = 64)
     private val windowCache = LinkedHashMap<String, TurnsWindow>(16, 0.75f, true)
     private val seenCompletedIds = HashSet<String>()
 
@@ -109,6 +120,9 @@ internal class SessionResponseController(
 
     private var armedStreamJob: Job? = null
     private var armedStreamReady: CompletableDeferred<Unit>? = null
+    private var armedStreamToken: Any? = null
+    private var streamPhase: ArmedStreamPhase = ArmedStreamPhase.DISCONNECTED
+    private var streamEventSeq: Long = 0L
     private var isStreamConnected: Boolean = false
     private var streamServerUrl: String? = null
     private var streamSessionId: String? = null
@@ -275,70 +289,79 @@ internal class SessionResponseController(
         serverUrl: String,
         sessionId: String,
         onReady: () -> Unit,
-    ): Flow<TurnEvent> {
-        val (readySignal, currentlyConnected) = synchronized(stateLock) {
+    ): Flow<TurnEvent> = channelFlow {
+        val readyReported = AtomicBoolean(false)
+        fun reportReadyOnce() {
+            if (readyReported.compareAndSet(false, true)) {
+                onReady()
+            }
+        }
+        val liveBuffer = Channel<SequencedTurnEvent>(Channel.UNLIMITED)
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            activeTurnEvents.collect { item ->
+                liveBuffer.trySend(item)
+            }
+        }
+        val snapshot: Pair<ArmedStreamPhase, Long>? = synchronized(stateLock) {
             if (armed &&
                 armedStreamJob?.isActive == true &&
                 streamServerUrl == serverUrl &&
                 streamSessionId == sessionId
             ) {
-                armedStreamReady to isStreamConnected
+                streamPhase to streamEventSeq
             } else {
-                null to false
+                null
             }
         }
-        if (readySignal == null) {
-            return eventStreamClient.observeTurnEvents(
+        if (snapshot == null) {
+            collector.cancel()
+            liveBuffer.close()
+            eventStreamClient.observeTurnEvents(
                 serverUrl = serverUrl,
                 targetSessionId = sessionId,
-                onReady = onReady,
-            )
+                onReady = ::reportReadyOnce,
+            ).collect { event ->
+                send(event)
+            }
+            return@channelFlow
         }
-        return channelFlow {
-            val readyReported = java.util.concurrent.atomic.AtomicBoolean(false)
-            fun reportReadyOnce() {
-                if (readyReported.compareAndSet(false, true)) {
-                    onReady()
+        try {
+            val (initialPhase, snapshotSeq) = snapshot
+            var lastEmittedConnected: Boolean? = null
+            when (initialPhase) {
+                ArmedStreamPhase.READY -> {
+                    lastEmittedConnected = true
+                    reportReadyOnce()
+                    send(TurnEvent.StreamConnected)
+                }
+                ArmedStreamPhase.DISCONNECTED -> {
+                    lastEmittedConnected = false
+                    send(TurnEvent.StreamDisconnected)
+                }
+                ArmedStreamPhase.CONNECTING -> {
+                    // Initial handshake is in flight; await live READY or DISCONNECTED transition.
                 }
             }
-            val collector = launch(start = CoroutineStart.UNDISPATCHED) {
-                activeTurnEvents.collect { event ->
-                    send(event)
-                    if (event === TurnEvent.StreamConnected) {
+            for (item in liveBuffer) {
+                if (item.seq <= snapshotSeq) continue
+                when (val event = item.event) {
+                    TurnEvent.StreamConnected -> {
+                        if (lastEmittedConnected == true) continue
+                        lastEmittedConnected = true
                         reportReadyOnce()
+                        send(TurnEvent.StreamConnected)
                     }
+                    TurnEvent.StreamDisconnected -> {
+                        if (lastEmittedConnected == false) continue
+                        lastEmittedConnected = false
+                        send(TurnEvent.StreamDisconnected)
+                    }
+                    else -> send(event)
                 }
             }
-            send(if (currentlyConnected) TurnEvent.StreamConnected else TurnEvent.StreamDisconnected)
-            if (currentlyConnected) {
-                if (readySignal.isCompleted) {
-                    if (!readySignal.isCancelled) {
-                        reportReadyOnce()
-                    }
-                } else {
-                    try {
-                        readySignal.await()
-                        val stillConnected = synchronized(stateLock) { isStreamConnected }
-                        if (stillConnected) {
-                            reportReadyOnce()
-                        }
-                    } catch (ce: CancellationException) {
-                        if (!currentCoroutineContext().isActive) throw ce
-                    }
-                }
-            } else if (!readySignal.isCompleted) {
-                // Initial handshake is still in flight; await it without firing on a stale post-drop signal.
-                try {
-                    readySignal.await()
-                    val nowConnected = synchronized(stateLock) { isStreamConnected }
-                    if (nowConnected) {
-                        reportReadyOnce()
-                    }
-                } catch (ce: CancellationException) {
-                    if (!currentCoroutineContext().isActive) throw ce
-                }
-            }
-            collector.join()
+        } finally {
+            collector.cancel()
+            liveBuffer.close()
         }
     }
 
@@ -1467,7 +1490,10 @@ internal class SessionResponseController(
         targetGen: Long,
     ): Job {
         val readySignal = CompletableDeferred<Unit>()
+        val streamToken = Any()
         armedStreamReady = readySignal
+        armedStreamToken = streamToken
+        streamPhase = ArmedStreamPhase.CONNECTING
         isStreamConnected = false
         streamServerUrl = session.serverUrl
         streamSessionId = session.pinnedSession.sessionId
@@ -1476,34 +1502,50 @@ internal class SessionResponseController(
                 eventStreamClient.observeTurnEvents(
                     serverUrl = session.serverUrl,
                     targetSessionId = session.pinnedSession.sessionId,
+                    notifyReadyOnReconnect = true,
                     onReady = {
-                        val shouldEmitConnected = synchronized(stateLock) {
-                            if (armedStreamReady === readySignal && !isStreamConnected) {
+                        var becameReady = false
+                        synchronized(stateLock) {
+                            val currentGen = armed &&
+                                armedStreamToken === streamToken &&
+                                boundSession?.sessionKey == session.sessionKey &&
+                                sessionGeneration == targetGen
+                            if (currentGen && streamPhase != ArmedStreamPhase.READY) {
+                                streamPhase = ArmedStreamPhase.READY
                                 isStreamConnected = true
-                                true
-                            } else {
-                                false
+                                activeTurnEvents.tryEmit(
+                                    SequencedTurnEvent(++streamEventSeq, TurnEvent.StreamConnected),
+                                )
+                                becameReady = true
                             }
                         }
                         readySignal.complete(Unit)
-                        if (shouldEmitConnected) {
-                            activeTurnEvents.tryEmit(TurnEvent.StreamConnected)
+                        if (becameReady) {
+                            onStreamConnected?.invoke()
                         }
                     },
                 ).collect { event ->
-                    var emitEvent = false
+                    if (event === TurnEvent.StreamConnected) {
+                        // StreamConnected is published atomically in onReady once the ready frame arrives.
+                        return@collect
+                    }
                     var loopTokenToStart: Any? = null
                     var syncReason: String? = null
                     synchronized(stateLock) {
                         val currentGen = armed &&
+                            armedStreamToken === streamToken &&
                             boundSession?.sessionKey == session.sessionKey &&
                             sessionGeneration == targetGen
                         if (currentGen) {
-                            emitEvent = true
-                            if (event === TurnEvent.StreamConnected) {
-                                isStreamConnected = true
-                            } else if (event === TurnEvent.StreamDisconnected) {
-                                isStreamConnected = false
+                            if (event === TurnEvent.StreamDisconnected) {
+                                if (streamPhase != ArmedStreamPhase.DISCONNECTED) {
+                                    streamPhase = ArmedStreamPhase.DISCONNECTED
+                                    isStreamConnected = false
+                                    activeTurnEvents.tryEmit(
+                                        SequencedTurnEvent(++streamEventSeq, TurnEvent.StreamDisconnected),
+                                    )
+                                }
+                                return@synchronized
                             }
                             val curWatermark = watermark
                             if (curWatermark is AutoSpeakWatermark.Uninitialized) {
@@ -1543,13 +1585,9 @@ internal class SessionResponseController(
                                     loopTokenToStart = Any().also { activeSyncLoopToken = it }
                                 }
                             }
+                            activeTurnEvents.tryEmit(SequencedTurnEvent(++streamEventSeq, event))
                         }
                     }
-                    if (!emitEvent) return@collect
-                    if (event === TurnEvent.StreamConnected) {
-                        onStreamConnected?.invoke()
-                    }
-                    activeTurnEvents.tryEmit(event)
                     val token = loopTokenToStart
                     val reason = syncReason
                     if (token != null && reason != null) {
@@ -1564,6 +1602,15 @@ internal class SessionResponseController(
                     onUnauthorized?.invoke(session.serverId)
                 }
             } finally {
+                synchronized(stateLock) {
+                    if (armedStreamToken === streamToken && streamPhase != ArmedStreamPhase.DISCONNECTED) {
+                        streamPhase = ArmedStreamPhase.DISCONNECTED
+                        isStreamConnected = false
+                        activeTurnEvents.tryEmit(
+                            SequencedTurnEvent(++streamEventSeq, TurnEvent.StreamDisconnected),
+                        )
+                    }
+                }
                 readySignal.cancel()
             }
         }
@@ -1574,11 +1621,17 @@ internal class SessionResponseController(
     private fun detachArmedStreamLocked(): Pair<Job?, CompletableDeferred<Unit>?> {
         val job = armedStreamJob
         val ready = armedStreamReady
+        val hadActiveStream = job != null || streamPhase != ArmedStreamPhase.DISCONNECTED
         armedStreamJob = null
         armedStreamReady = null
+        armedStreamToken = null
+        streamPhase = ArmedStreamPhase.DISCONNECTED
         isStreamConnected = false
         streamServerUrl = null
         streamSessionId = null
+        if (hadActiveStream) {
+            activeTurnEvents.tryEmit(SequencedTurnEvent(++streamEventSeq, TurnEvent.StreamDisconnected))
+        }
         return job to ready
     }
 

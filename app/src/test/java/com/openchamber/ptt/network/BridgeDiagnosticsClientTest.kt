@@ -131,17 +131,19 @@ class BridgeDiagnosticsClientTest {
         val ttsInner = """{"rows":[{"id":"tts-bridge","dot":"success","value":"OK"}]}"""
         val decisionsInner = """{"defaultModel":"gemini-decision-2","auth":{"configured":true},"stats":{"healthy":true}}"""
         val hitCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val bothProbesStarted = java.util.concurrent.CountDownLatch(2)
+        val releaseProbes = java.util.concurrent.CountDownLatch(1)
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
             override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
                 hitCount.incrementAndGet()
+                bothProbesStarted.countDown()
+                releaseProbes.await(3, TimeUnit.SECONDS)
                 return when (request.path) {
                     BridgeDiagnosticsClient.GUEST_TTS_SERVICE_REQUEST_PATH ->
                         MockResponse().setResponseCode(200)
-                            .setBodyDelay(150, TimeUnit.MILLISECONDS)
                             .setBody(wrapInner(200, ttsInner))
                     BridgeDiagnosticsClient.GUEST_DECISIONS_SERVICE_REQUEST_PATH ->
                         MockResponse().setResponseCode(200)
-                            .setBodyDelay(150, TimeUnit.MILLISECONDS)
                             .setBody(wrapInner(200, decisionsInner))
                     else -> MockResponse().setResponseCode(404)
                 }
@@ -150,11 +152,20 @@ class BridgeDiagnosticsClientTest {
 
         val client = BridgeDiagnosticsClient(OpenChamberHttp.createClient())
         val baseUrl = server.url("/").toString().trimEnd('/')
-        val results = listOf(
-            async { client.refreshServerStatus(baseUrl, checkTtsBridge = true, force = true) },
-            async { client.refreshServerStatus("$baseUrl/", checkTtsBridge = true, force = true) },
-            async { client.refreshServerStatus(baseUrl, checkTtsBridge = true, force = false) },
-        ).awaitAll()
+        val callers = listOf(
+            async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                client.refreshServerStatus(baseUrl, checkTtsBridge = true, force = true)
+            },
+            async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                client.refreshServerStatus("$baseUrl/", checkTtsBridge = true, force = true)
+            },
+            async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                client.refreshServerStatus(baseUrl, checkTtsBridge = true, force = false)
+            },
+        )
+        assertTrue(bothProbesStarted.await(3, TimeUnit.SECONDS))
+        releaseProbes.countDown()
+        val results = callers.awaitAll()
 
         assertEquals(2, hitCount.get())
         results.forEach {
@@ -184,13 +195,14 @@ class BridgeDiagnosticsClientTest {
         val stateHits = java.util.concurrent.atomic.AtomicInteger(0)
         val statusHits = java.util.concurrent.atomic.AtomicInteger(0)
         val stateStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseState = java.util.concurrent.CountDownLatch(1)
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
             override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse = when (request.path) {
                 BridgeDiagnosticsClient.GUEST_DECISIONS_SERVICE_REQUEST_PATH -> {
                     stateHits.incrementAndGet()
                     stateStarted.countDown()
+                    releaseState.await(3, TimeUnit.SECONDS)
                     MockResponse().setResponseCode(200)
-                        .setBodyDelay(150, TimeUnit.MILLISECONDS)
                         .setBody(wrapInner(200, """{"defaultModel":"gemini-decision-2","auth":{"configured":true},"stats":{"healthy":true}}"""))
                 }
                 BridgeDiagnosticsClient.GUEST_TTS_SERVICE_REQUEST_PATH -> {
@@ -204,13 +216,14 @@ class BridgeDiagnosticsClientTest {
 
         val client = BridgeDiagnosticsClient(OpenChamberHttp.createClient())
         val baseUrl = server.url("/").toString().trimEnd('/')
-        val decisionsOnly = async(kotlinx.coroutines.Dispatchers.IO) {
+        val decisionsOnly = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             client.refreshServerStatus(baseUrl, checkTtsBridge = false, force = true)
         }
         assertTrue(stateStarted.await(3, TimeUnit.SECONDS))
-        val upgraded = async(kotlinx.coroutines.Dispatchers.IO) {
+        val upgraded = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             client.refreshServerStatus(baseUrl, checkTtsBridge = true, force = true)
         }
+        releaseState.countDown()
 
         val firstResult = decisionsOnly.await()
         val upgradedResult = upgraded.await()

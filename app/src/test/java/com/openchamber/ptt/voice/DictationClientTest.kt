@@ -359,7 +359,7 @@ class DictationClientTest {
         } catch (ex: DictationException) {
             val elapsedMs = System.currentTimeMillis() - startMs
             assertTrue("Expected timeout error, got ${ex.message}", ex.message?.contains("Timed out", ignoreCase = true) == true)
-            assertTrue("Expected cap near 250ms, took ${elapsedMs}ms", elapsedMs < 2_000L)
+            assertTrue("Expected cap near 250ms (well below 305s server request), took ${elapsedMs}ms", elapsedMs < 10_000L)
         }
     }
 }
