@@ -279,4 +279,25 @@ class VoicePipelineDefaultsTest {
         val allDisabled = VoicePipelineDefaults.defaultTtsPipeline.map { it.copy(enabled = false) }
         assertEquals("TTS disabled", VoiceRoleResolver.formatRoleSummaryLabel(VoiceRole.AGENT, allDisabled, RoleVoiceProfileMap()))
     }
+
+    @Test
+    fun `defaultTtsPipeline disables LOCAL_KOKORO by default and omits port 4005 copy`() {
+        val enabledEngines = VoicePipelineDefaults.defaultTtsPipeline
+            .filter { it.enabled }
+            .map { it.engine }
+        assertEquals(
+            listOf(TtsEngine.GEMINI_BRIDGE, TtsEngine.MLKIT_GENAI, TtsEngine.ANDROID_SYSTEM),
+            enabledEngines,
+        )
+        assertEquals(
+            false,
+            VoicePipelineDefaults.defaultTtsPipeline.first { it.engine == TtsEngine.LOCAL_KOKORO }.enabled,
+        )
+        assertEquals(
+            false,
+            VoicePipelineDefaults.defaultTtsPipeline.first { it.engine == TtsEngine.OPENAI_CLOUD }.enabled,
+        )
+        assertEquals(false, TtsEngine.GEMINI_BRIDGE.subtitle.contains("4005"))
+        assertEquals(false, TtsInputMode.SANITIZED.subtitle.contains("/api/text/summarize"))
+    }
 }

@@ -44,7 +44,7 @@ internal data class VoicePreviewRequest(
     val text: String,
     val engine: TtsEngine,
     val voiceId: String? = null,
-    val kokoroSpeakerId: Int = TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+    val kokoroSpeakerId: Int? = null,
     val role: VoiceRole = VoiceRole.AGENT,
 )
 

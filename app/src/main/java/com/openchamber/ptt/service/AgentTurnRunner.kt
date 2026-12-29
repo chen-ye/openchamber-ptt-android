@@ -105,6 +105,9 @@ internal class AgentTurnRunner(
     private val stillWorkingCueDelayMs: Long = DEFAULT_STILL_WORKING_DELAY_MS,
     private val speakPreview: (suspend (VoicePreviewRequest) -> Unit)? = null,
     private val isPlaybackFocusGranted: () -> Boolean = { true },
+    private val disconnectedPollIntervalMs: Long = DEFAULT_DISCONNECTED_POLL_INTERVAL_MS,
+    private val connectedHeartbeatPollIntervalMs: Long = DEFAULT_CONNECTED_HEARTBEAT_POLL_INTERVAL_MS,
+    private val maxContinuousUnreachableMs: Long = DEFAULT_MAX_CONTINUOUS_UNREACHABLE_MS,
 ) {
     private val turnLock = Any()
     private var activeTurnJob: Job? = null
@@ -370,6 +373,8 @@ internal class AgentTurnRunner(
 
             coroutineScope {
                 val wsReady = CompletableDeferred<Unit>()
+                val sawExplicitConnectionEvent = AtomicBoolean(false)
+                val liveWsConnected = AtomicBoolean(false)
                 val turnEvents = Channel<TurnEvent>(Channel.UNLIMITED)
                 val acceptEvents = AtomicBoolean(false)
                 val eventCollectorJob = launch(ioDispatcher) {
@@ -380,8 +385,26 @@ internal class AgentTurnRunner(
                         ) {
                             wsReady.complete(Unit)
                         }.collect { event ->
-                            if (acceptEvents.get()) {
-                                turnEvents.trySend(event)
+                            when (event) {
+                                TurnEvent.StreamConnected -> {
+                                    sawExplicitConnectionEvent.set(true)
+                                    liveWsConnected.set(true)
+                                    if (acceptEvents.get()) {
+                                        turnEvents.trySend(event)
+                                    }
+                                }
+                                TurnEvent.StreamDisconnected -> {
+                                    sawExplicitConnectionEvent.set(true)
+                                    liveWsConnected.set(false)
+                                    if (acceptEvents.get()) {
+                                        turnEvents.trySend(event)
+                                    }
+                                }
+                                else -> {
+                                    if (acceptEvents.get()) {
+                                        turnEvents.trySend(event)
+                                    }
+                                }
                             }
                         }
                     } finally {
@@ -395,9 +418,15 @@ internal class AgentTurnRunner(
                     withTimeoutOrNull(eventStreamReadyTimeoutMs) {
                         wsReady.await()
                     }
-                    while (turnEvents.tryReceive().isSuccess) {
-                        // Drain any stale buffered event before arming prompt acceptance.
+                    // Drain only stale non-connection events before arming prompt acceptance.
+                    val preservedConnectionEvents = mutableListOf<TurnEvent>()
+                    while (true) {
+                        val drained = turnEvents.tryReceive().getOrNull() ?: break
+                        if (drained === TurnEvent.StreamConnected || drained === TurnEvent.StreamDisconnected) {
+                            preservedConnectionEvents += drained
+                        }
                     }
+                    preservedConnectionEvents.forEach { turnEvents.trySend(it) }
                     setActivePromptTurn(true)
                     acceptEvents.set(true)
 
@@ -474,8 +503,95 @@ internal class AgentTurnRunner(
                     }
 
                     var pendingEvent: TurnEvent? = null
+                    var wsConnected = if (sawExplicitConnectionEvent.get()) {
+                        liveWsConnected.get()
+                    } else {
+                        wsReady.isCompleted
+                    }
+                    var unreachableSinceElapsedMs: Long? = if (wsConnected) null else clockElapsedMs()
+
+                    suspend fun reconcileWithFlushLagRetries(
+                        reconciler: suspend (sentUserMessageId: String?, preSendLatestRecordId: String?) -> PromptTurnSettlement,
+                    ): PromptTurnSettlement {
+                        var settlement = reconciler.invoke(sentUserMessageId, preSendLatestRecordId)
+                        if (settlement == PromptTurnSettlement.FlushLagRetryNeeded) {
+                            delay(FLUSH_LAG_RETRY_1_MS)
+                            settlement = reconciler.invoke(sentUserMessageId, preSendLatestRecordId)
+                            if (settlement == PromptTurnSettlement.FlushLagRetryNeeded) {
+                                delay(FLUSH_LAG_RETRY_2_MS)
+                                settlement = reconciler.invoke(sentUserMessageId, preSendLatestRecordId)
+                            }
+                        }
+                        return settlement
+                    }
+
+                    suspend fun tryReconcileSettlement(reason: String): Boolean {
+                        val reconciler = syncForPromptTurnCompletion ?: return false
+                        val settlement = try {
+                            reconcileWithFlushLagRetries(reconciler)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            if (PttForegroundService.isUnauthorizedError(t)) {
+                                throw t
+                            }
+                            // Start or advance the offline escape clock on ANY non-401 reconciliation HTTP failure,
+                            // including half-open TCP blackholes or 502 proxy loops where WS has not timed out yet.
+                            val nowElapsed = clockElapsedMs()
+                            val since = unreachableSinceElapsedMs ?: nowElapsed.also {
+                                unreachableSinceElapsedMs = it
+                            }
+                            if (nowElapsed - since >= maxContinuousUnreachableMs) {
+                                stillWorkingJob?.cancel()
+                                stillWorkingJob = null
+                                permissionDelayJob?.cancel()
+                                permissionDelayJob = null
+                                speechCoordinator.cancelPermissionAlert()
+                                onCancelPermissionAlertNotification()
+                                voiceUxLogger.log(
+                                    category = VoiceUxLogger.CAT_TURN,
+                                    event = "unreachable_timeout",
+                                    sessionKey = sessionKey,
+                                    metrics = mapOf(
+                                        "reason" to reason,
+                                        "turnMs" to (nowElapsed - turnStartedMs),
+                                        "unreachableMs" to (nowElapsed - since),
+                                    ),
+                                )
+                                onError("Lost connection to OpenChamber host while waiting for reply", false)
+                                return true
+                            }
+                            return false
+                        }
+                        unreachableSinceElapsedMs = null
+                        return when (settlement) {
+                            PromptTurnSettlement.ReadyToSpeak -> settleReadyToSpeak()
+                            PromptTurnSettlement.SettledNoSpeech -> settleNoSpeech(settlement)
+                            PromptTurnSettlement.TurnStillRunning,
+                            PromptTurnSettlement.FlushLagRetryNeeded,
+                            -> false
+                        }
+                    }
 
                     suspend fun handleTurnEvent(turnEvent: TurnEvent): Boolean = when (turnEvent) {
+                        TurnEvent.StreamConnected -> {
+                            wsConnected = true
+                            unreachableSinceElapsedMs = null
+                            if (syncForPromptTurnCompletion != null) {
+                                tryReconcileSettlement("ws_reconnect")
+                            } else {
+                                false
+                            }
+                        }
+
+                        TurnEvent.StreamDisconnected -> {
+                            wsConnected = false
+                            if (unreachableSinceElapsedMs == null) {
+                                unreachableSinceElapsedMs = clockElapsedMs()
+                            }
+                            false
+                        }
+
                         is TurnEvent.PermissionAsked -> {
                             stillWorkingJob?.cancel()
                             stillWorkingJob = null
@@ -508,24 +624,7 @@ internal class AgentTurnRunner(
 
                         TurnEvent.Completed -> {
                             if (syncForPromptTurnCompletion != null) {
-                                var settlement = syncForPromptTurnCompletion.invoke(
-                                    sentUserMessageId,
-                                    preSendLatestRecordId,
-                                )
-                                if (settlement == PromptTurnSettlement.FlushLagRetryNeeded) {
-                                    delay(FLUSH_LAG_RETRY_1_MS)
-                                    settlement = syncForPromptTurnCompletion.invoke(
-                                        sentUserMessageId,
-                                        preSendLatestRecordId,
-                                    )
-                                    if (settlement == PromptTurnSettlement.FlushLagRetryNeeded) {
-                                        delay(FLUSH_LAG_RETRY_2_MS)
-                                        settlement = syncForPromptTurnCompletion.invoke(
-                                            sentUserMessageId,
-                                            preSendLatestRecordId,
-                                        )
-                                    }
-                                }
+                                val settlement = reconcileWithFlushLagRetries(syncForPromptTurnCompletion)
 
                                 when (settlement) {
                                     PromptTurnSettlement.TurnStillRunning -> {
@@ -682,6 +781,22 @@ internal class AgentTurnRunner(
                         val turnEvent = if (buffered != null) {
                             pendingEvent = null
                             buffered
+                        } else if (syncForPromptTurnCompletion != null) {
+                            val pollMs = if (wsConnected) {
+                                connectedHeartbeatPollIntervalMs
+                            } else {
+                                disconnectedPollIntervalMs
+                            }
+                            val timed = withTimeoutOrNull(pollMs) {
+                                turnEvents.receiveCatching()
+                            }
+                            if (timed == null) {
+                                val reason = if (wsConnected) "heartbeat" else "disconnected_poll"
+                                if (tryReconcileSettlement(reason)) break
+                                continue
+                            }
+                            if (timed.isClosed) break
+                            timed.getOrNull() ?: break
                         } else {
                             val received = turnEvents.receiveCatching()
                             if (received.isClosed) break
@@ -1047,6 +1162,9 @@ internal class AgentTurnRunner(
         internal const val TTS_KIND_CONTROL = "control_plane"
         internal const val EVENT_STREAM_READY_TIMEOUT_MS = 5_000L
         internal const val DEFAULT_STILL_WORKING_DELAY_MS = 8_000L
+        internal const val DEFAULT_DISCONNECTED_POLL_INTERVAL_MS = 5_000L
+        internal const val DEFAULT_CONNECTED_HEARTBEAT_POLL_INTERVAL_MS = 15_000L
+        internal const val DEFAULT_MAX_CONTINUOUS_UNREACHABLE_MS = 45_000L
         internal const val FLUSH_LAG_RETRY_1_MS = 250L
         internal const val FLUSH_LAG_RETRY_2_MS = 650L
     }

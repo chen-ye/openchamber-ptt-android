@@ -104,7 +104,7 @@ internal fun resolveCloudVoiceName(resolved: ResolvedEngineVoice): String =
     }
 
 internal fun displayCueVoiceId(resolved: ResolvedEngineVoice): String? = when (resolved.engine) {
-    TtsEngine.LOCAL_KOKORO -> "#${resolved.kokoroSpeakerId}"
+    TtsEngine.LOCAL_KOKORO -> resolved.kokoroSpeakerId?.let { "#$it" } ?: "Host"
     TtsEngine.GEMINI_BRIDGE, TtsEngine.OPENAI_CLOUD -> resolveCloudVoiceName(resolved)
     TtsEngine.MLKIT_GENAI, TtsEngine.ANDROID_SYSTEM -> resolved.voiceId
 }
@@ -122,6 +122,7 @@ class VocalCuePackWarmer internal constructor(
     private val availableSystemVoicesProvider: () -> List<String> = { emptyList() },
     private val voiceUxLogger: VoiceUxLogger? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val shouldSkipEngine: (serverUrl: String, engine: TtsEngine) -> Boolean = { _, _ -> false },
 ) {
     private val lock = Any()
     private val warmMutex = Mutex()
@@ -244,7 +245,7 @@ class VocalCuePackWarmer internal constructor(
             }
 
             val baseUrl = signature.normalizedServerUrl
-            if (baseUrl.isNullOrBlank()) {
+            if (baseUrl.isNullOrBlank() || shouldSkipEngine(baseUrl, resolved.engine)) {
                 _state.value = CuePackWarmState(
                     isWarming = false,
                     warmedCount = 0,
@@ -387,6 +388,7 @@ class CuePlayer internal constructor(
     private val voiceUxLogger: VoiceUxLogger? = null,
     private val sessionKeyProvider: () -> String? = { null },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val shouldSkipEngine: (serverUrl: String, engine: TtsEngine) -> Boolean = { _, _ -> false },
 ) {
     private val lock = Any()
     private val decodedClipCache = ConcurrentHashMap<String, PcmClip>()
@@ -445,6 +447,11 @@ class CuePlayer internal constructor(
         }
 
         val baseUrl = OpenChamberHttp.normalizeBaseUrl(rawUrl)
+        if (shouldSkipEngine(baseUrl, resolved.engine)) {
+            cancelPendingCloudCue()
+            cue.fallbackEarcon?.let(earconPlayer::play)
+            return
+        }
         val cloudVoice = resolveCloudVoiceName(resolved)
         val cacheKey = ttsCache.audioCacheKey(
             serverUrl = baseUrl,

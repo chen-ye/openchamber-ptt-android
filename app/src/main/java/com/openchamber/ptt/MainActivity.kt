@@ -417,6 +417,7 @@ private fun OpenChamberPttScreen(
                 refreshMlKitSttStatuses(force = false)
                 cockpit.refreshMlKitTtsStatus(force = false)
                 cockpit.refreshSystemVoices(force = false)
+                cockpit.refreshBridgeStatus(force = false)
             }
             is MainRoute.VoicePicker -> {
                 cockpit.ensureVoiceCatalogLoaded()
@@ -470,7 +471,13 @@ private fun OpenChamberPttScreen(
                 cockpit.syncServerStateFromStore()
                 if (prevActiveId != profile.id) {
                     cockpit.clearVoicesCache()
-                    boundService?.onActiveSessionOrServerChanged()
+                    if (boundService != null) {
+                        boundService.onActiveSessionOrServerChanged()
+                    } else {
+                        cockpit.refreshBridgeStatus(force = true)
+                    }
+                } else {
+                    cockpit.refreshBridgeStatus(force = true)
                 }
                 cockpit.refreshSessions()
             } catch (ce: CancellationException) {
@@ -912,6 +919,10 @@ private fun OpenChamberPttScreen(
                     onRemoveServer = { targetServer ->
                         cockpit.removeServer(targetServer)
                     },
+                    bridgeStatus = cockpit.bridgeStatus,
+                    onRefreshBridgeStatus = {
+                        cockpit.refreshBridgeStatus(force = true)
+                    },
                     isUsingCustomServerVoice = cockpit.customServerId != null,
                     onToggleCustomServerVoice = { useCustom ->
                         cockpit.toggleCustomServerVoice(useCustom)
@@ -1076,7 +1087,8 @@ private fun OpenChamberPttScreen(
                     geminiVoices = cockpit.voices,
                     isLoadingGemini = cockpit.isLoadingVoices,
                     geminiError = cockpit.voicesError,
-                    onRefreshGemini = { cockpit.refreshVoices() },
+                    ttsBridgeReadiness = cockpit.bridgeStatus.ttsBridge,
+                    onRefreshGemini = { cockpit.refreshGeminiVoicesAndBridge() },
                     onEnsureGeminiLoaded = { cockpit.refreshVoicesIfNeeded() },
                     onSelectGeminiVoice = { role, voiceId -> cockpit.selectRoleGeminiVoice(role, voiceId) },
                     mlKitStatus = cockpit.mlKitTtsStatus,
@@ -1100,8 +1112,7 @@ private fun OpenChamberPttScreen(
                             role = role,
                             engine = engine,
                             voiceId = voiceId,
-                            kokoroSpeakerId = cockpit.roleVoiceProfiles[role].kokoroSpeakerId
-                                ?: TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+                            kokoroSpeakerId = cockpit.roleVoiceProfiles[role].kokoroSpeakerId,
                         )
                     },
                     onOpenTtsSettings = if (!currentRoute.openedFromSettings) {

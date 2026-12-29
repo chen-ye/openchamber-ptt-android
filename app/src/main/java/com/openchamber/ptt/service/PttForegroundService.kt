@@ -44,7 +44,10 @@ import com.openchamber.ptt.diagnostics.AudioDebugRegistry
 import com.openchamber.ptt.diagnostics.AudioPlatformDiagnosticMonitor
 import com.openchamber.ptt.logging.VoiceUxLogger
 import com.openchamber.ptt.logging.VoiceUxSummary
+import com.openchamber.ptt.network.BridgeDiagnosticsClient
+import com.openchamber.ptt.network.BridgeDiagnosticsException
 import com.openchamber.ptt.network.OpenChamberHttp
+import com.openchamber.ptt.network.ServerBridgeStatus
 import com.openchamber.ptt.session.SessionApiException
 import com.openchamber.ptt.storage.PinnedSession
 import com.openchamber.ptt.storage.StagedDraft
@@ -122,6 +125,7 @@ class PttForegroundService : Service() {
     private val _sendGraceRemainingMs = MutableStateFlow<Long?>(null)
     private val _isOrganizingDraft = MutableStateFlow(false)
     private val _isStandalonePlayback = MutableStateFlow(false)
+    private val _bridgeStatus = MutableStateFlow(ServerBridgeStatus(serverUrl = ""))
 
     val state: StateFlow<PttState> = stateMachine.state
     val statusText: StateFlow<String> = _statusText.asStateFlow()
@@ -142,6 +146,7 @@ class PttForegroundService : Service() {
         get() = sessionResponseController.feedState
     val cuePackWarmState: StateFlow<CuePackWarmState>
         get() = vocalCuePackWarmer.state
+    val bridgeStatus: StateFlow<ServerBridgeStatus> = _bridgeStatus.asStateFlow()
 
     private lateinit var audioOutputCoordinator: AudioOutputCoordinator
     private lateinit var earconPlayer: EarconPlayer
@@ -162,6 +167,7 @@ class PttForegroundService : Service() {
 
     private lateinit var tokenStore: TokenStore
     private lateinit var sessionClient: SessionClient
+    private lateinit var bridgeDiagnosticsClient: BridgeDiagnosticsClient
     private lateinit var ttsCache: TtsCache
     private lateinit var ttsPlayer: TtsPlayer
     private lateinit var voiceUxLogger: VoiceUxLogger
@@ -369,14 +375,34 @@ class PttForegroundService : Service() {
             tokenForUrlProvider = { url -> tokenStore.getTokenForUrl(url) },
             directoryForUrlProvider = { url -> tokenStore.getDirectoryForUrl(url) },
         )
+        bridgeDiagnosticsClient = BridgeDiagnosticsClient(httpClient)
         val dictationClient = DictationClient(httpClient)
         val mlKitSttClient = MlKitSttClient()
         sessionClient = SessionClient(httpClient)
         val eventStreamClient = EventStreamClient(httpClient)
         ttsCache = TtsCache(applicationContext)
-        val ttsClient = TtsClient(httpClient, ttsCache = ttsCache)
+        val ttsClient = TtsClient(
+            httpClient = httpClient,
+            ttsCache = ttsCache,
+            shouldSkipGeminiBridge = { url -> bridgeDiagnosticsClient.shouldSkipTtsBridge(url) },
+        )
         val promptOrganizer = PromptOrganizer(httpClient)
-        val voiceControlPlane = VoiceControlPlane(httpClient)
+        val voiceControlPlane = VoiceControlPlane(
+            httpClient = httpClient,
+            shouldSkipDecisionBridge = { url -> bridgeDiagnosticsClient.shouldSkipDecisionsBridge(url) },
+        )
+        serviceScope.launch {
+            bridgeDiagnosticsClient.statuses.collect { map ->
+                val activeUrl = tokenStore.getActiveServer()?.serverUrl
+                    ?.let { OpenChamberHttp.normalizeBaseUrl(it) }
+                    .orEmpty()
+                _bridgeStatus.value = if (activeUrl.isNotEmpty()) {
+                    map[activeUrl] ?: ServerBridgeStatus(serverUrl = activeUrl)
+                } else {
+                    ServerBridgeStatus(serverUrl = "")
+                }
+            }
+        }
         ttsPlayer = TtsPlayer(
             context = applicationContext,
             ttsClient = ttsClient,
@@ -441,6 +467,9 @@ class PttForegroundService : Service() {
             availableMlKitVoicesProvider = { ttsPlayer.mlKitTtsSpeaker?.availableVoices.orEmpty() },
             availableSystemVoicesProvider = { ttsPlayer.systemTtsSpeaker.availableVoices },
             voiceUxLogger = voiceUxLogger,
+            shouldSkipEngine = { url, engine ->
+                engine == TtsEngine.GEMINI_BRIDGE && bridgeDiagnosticsClient.shouldSkipTtsBridge(url)
+            },
         )
 
         cuePlayer = CuePlayer(
@@ -461,6 +490,9 @@ class PttForegroundService : Service() {
             systemTtsSpeaker = ttsPlayer.systemTtsSpeaker,
             voiceUxLogger = voiceUxLogger,
             sessionKeyProvider = { activeSessionKey() },
+            shouldSkipEngine = { url, engine ->
+                engine == TtsEngine.GEMINI_BRIDGE && bridgeDiagnosticsClient.shouldSkipTtsBridge(url)
+            },
         )
 
         audioBurstRecorder = AudioBurstRecorder(
@@ -524,8 +556,21 @@ class PttForegroundService : Service() {
                     null
                 }
             },
+            lookupCachedSpokenSummaryInMemory = { rawText ->
+                val mode = tokenStore.getEffectiveTtsInputMode()
+                if (mode == TtsInputMode.SUMMARIZED) {
+                    val detail = tokenStore.getEffectiveSpokenDetailLevel()
+                    ttsCache.getPreparedTextIfCachedInMemory(rawText, mode, detail)
+                } else {
+                    null
+                }
+            },
+            onStreamConnected = {
+                refreshBridgeStatus(force = true)
+            },
             onUnauthorized = { failedServerId ->
                 if (failedServerId == tokenStore.getActiveServer()?.id) {
+                    tokenStore.getServer(failedServerId)?.serverUrl?.let { bridgeDiagnosticsClient.clear(it) }
                     serviceScope.launch(Dispatchers.Main) {
                         if (failedServerId == tokenStore.getActiveServer()?.id &&
                             stateMachine.currentState != PttState.DISARMED &&
@@ -1110,6 +1155,7 @@ class PttForegroundService : Service() {
                 runCatching { startForegroundWithState(transition.current) }
             }
             sessionResponseController.setArmed(true)
+            refreshBridgeStatus(force = false)
             vocalCuePackWarmer.ensureWarmedAsync()
             if (transition.changed) {
                 sessionResponseController.requestBackgroundSync(
@@ -1317,7 +1363,7 @@ class PttForegroundService : Service() {
         role: VoiceRole,
         engine: TtsEngine,
         voiceId: String?,
-        kokoroSpeakerId: Int = TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+        kokoroSpeakerId: Int? = null,
     ) {
         if (stateMachine.currentState.isBusyWithTurn || stateMachine.currentState == PttState.PAUSED_TTS) {
             Toast.makeText(
@@ -1383,12 +1429,67 @@ class PttForegroundService : Service() {
         }
     }
 
+    fun refreshBridgeStatus(force: Boolean = false, requireTtsCheck: Boolean = false) {
+        if (!::bridgeDiagnosticsClient.isInitialized) return
+        val active = tokenStore.getActiveServer() ?: run {
+            _bridgeStatus.value = ServerBridgeStatus(serverUrl = "")
+            return
+        }
+        val normalizedUrl = OpenChamberHttp.normalizeBaseUrl(active.serverUrl)
+        if (normalizedUrl.isEmpty() || active.token.isNullOrBlank()) {
+            _bridgeStatus.value = ServerBridgeStatus(serverUrl = normalizedUrl)
+            return
+        }
+        val pipeline = tokenStore.getEffectiveTtsPipeline(active.id)
+        val profiles = tokenStore.getEffectiveRoleVoiceProfiles(active.id)
+        val checkTtsBridge = requireTtsCheck ||
+            pipeline.any { it.engine == TtsEngine.GEMINI_BRIDGE && it.enabled } ||
+            listOf(profiles.agent, profiles.operator, profiles.cue).any {
+                it.preferredEngine == TtsEngine.GEMINI_BRIDGE
+            }
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val status = bridgeDiagnosticsClient.refreshServerStatus(
+                    serverUrl = normalizedUrl,
+                    checkTtsBridge = checkTtsBridge,
+                    force = force,
+                )
+                if (tokenStore.getActiveServer()?.id == active.id) {
+                    _bridgeStatus.value = status
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (isUnauthorizedError(t)) {
+                    bridgeDiagnosticsClient.clear(normalizedUrl)
+                    tokenStore.clearAuth(active.id)
+                    if (tokenStore.getActiveServer()?.id == active.id) {
+                        serviceScope.launch(Dispatchers.Main) {
+                            if (stateMachine.currentState != PttState.DISARMED &&
+                                stateMachine.currentState != PttState.ERROR
+                            ) {
+                                onError("Session expired — please sign in again", isAuthExpired = true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun onActiveSessionOrServerChanged() {
         stopVoicePreview()
         gestureDetector.cancelPending()
         agentTurnRunner.cancelOrganize()
         lastPlaybackProgress = null
         pendingSkipTargetItem.set(null)
+        if (::bridgeDiagnosticsClient.isInitialized) {
+            val activeUrl = tokenStore.getActiveServer()?.serverUrl
+                ?.let { OpenChamberHttp.normalizeBaseUrl(it) }
+                .orEmpty()
+            _bridgeStatus.value = bridgeDiagnosticsClient.statusFor(activeUrl)
+            refreshBridgeStatus(force = true)
+        }
         val currentState = stateMachine.currentState
         if (currentState == PttState.PAUSED_TTS) {
             stopPlayback()
@@ -3147,6 +3248,7 @@ class PttForegroundService : Service() {
                 is TtsException -> t.statusCode
                 is DictationException -> t.statusCode
                 is PromptOrganizerException -> t.statusCode
+                is BridgeDiagnosticsException -> t.statusCode
                 else -> null
             }
             return statusCode == 401

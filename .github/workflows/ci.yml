@@ -21,6 +21,42 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve debug version metadata
+        id: meta
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          short_sha="$(git rev-parse --short HEAD)"
+          base_tag="$(git tag --merged HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          if [ -n "$base_tag" ]; then
+            base_ver="${base_tag#v}"
+            commits_since="$(git rev-list --count "${base_tag}..HEAD")"
+          else
+            base_ver="0.0.0"
+            commits_since="$(git rev-list --count HEAD)"
+          fi
+          version_name="${base_ver}-ci.${commits_since}+${short_sha}"
+
+          if printf '%s' "$base_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            major="$(printf '%s' "$base_ver" | cut -d. -f1)"
+            minor="$(printf '%s' "$base_ver" | cut -d. -f2)"
+            patch="$(printf '%s' "$base_ver" | cut -d. -f3)"
+            offset=$(( 10#$commits_since > 999 ? 999 : 10#$commits_since ))
+            version_code=$((10#$major * 10000000 + 10#$minor * 100000 + 10#$patch * 1000 + offset))
+            if [ "$version_code" -le 0 ]; then
+              version_code="$GITHUB_RUN_NUMBER"
+            fi
+          else
+            version_code="$GITHUB_RUN_NUMBER"
+          fi
+
+          {
+            echo "version_name=$version_name"
+            echo "version_code=$version_code"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Check signing configuration
         id: signing
@@ -87,6 +123,8 @@ jobs:
           OPENCHAMBER_KEYSTORE_PASSWORD: ${{ steps.signing.outputs.has_signing == 'true' && secrets.KEYSTORE_PASSWORD || '' }}
           OPENCHAMBER_KEY_ALIAS: ${{ steps.signing.outputs.has_signing == 'true' && secrets.KEY_ALIAS || '' }}
           OPENCHAMBER_KEY_PASSWORD: ${{ steps.signing.outputs.has_signing == 'true' && secrets.KEY_PASSWORD || '' }}
+          OPENCHAMBER_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          OPENCHAMBER_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: ./gradlew testDebugUnitTest lintDebug assembleDebug --console=plain
 
       - name: Verify debug APK signature

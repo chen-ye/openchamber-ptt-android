@@ -53,8 +53,9 @@ sealed interface VoiceControlDecision {
 }
 
 /**
- * Lightweight turn-based Voice Control Plane backed by `gemini-decision-1`
- * (via OpenChamber's `gemini-decisions-bridge` guest proxy) and `/api/small-model/generate`.
+ * Lightweight turn-based Voice Control Plane backed by OpenChamber's `gemini-decisions-bridge`
+ * guest proxy (`/evaluate`, deferring model choice to the server's configured `defaultModel`) and
+ * `/api/small-model/generate`.
  *
  * Evaluates `{ utterance, replyContext, currentSettings }` and fails open to [VoiceRoute.PASS_THROUGH]
  * on any timeout or unavailability so coding prompts are never dropped.
@@ -64,6 +65,7 @@ class VoiceControlPlane(
     private val decisionTimeoutMs: Long = DEFAULT_DECISION_TIMEOUT_MS,
     private val answerTimeoutMs: Long = DEFAULT_ANSWER_TIMEOUT_MS,
     private val json: Json = DefaultJson,
+    private val shouldSkipDecisionBridge: (serverUrl: String) -> Boolean = { false },
 ) {
     private val decisionClient: OkHttpClient = httpClient.newBuilder()
         .callTimeout(decisionTimeoutMs, TimeUnit.MILLISECONDS)
@@ -273,6 +275,9 @@ class VoiceControlPlane(
         currentCueMode: AudioCueMode = AudioCueMode.HYBRID,
     ): RouteClassification {
         val baseUrl = OpenChamberHttp.normalizeBaseUrl(serverUrl)
+        if (shouldSkipDecisionBridge(baseUrl)) {
+            return RouteClassification(VoiceRoute.PASS_THROUGH)
+        }
         val hasLastReply = allowDirectAnswer && formattedContext?.hasLastReply == true
         val hasPendingUnread = allowDirectAnswer && formattedContext?.hasPendingUnread == true
         val stateJson = buildMap<String, JsonElement> {
@@ -369,22 +374,23 @@ class VoiceControlPlane(
         }
 
         val systemOneBody = SystemOneRequest(
-            model = DECISION_MODEL,
             state = JsonObject(stateJson),
             questions = questionsMap,
         )
+        val encodedSystemOneBody = json.encodeToString(SystemOneRequest.serializer(), systemOneBody)
         val guestPayload = json.encodeToString(
             GuestServiceRequest(
                 method = "POST",
                 path = SYSTEM_ONE_PATH,
-                body = json.encodeToJsonElement(SystemOneRequest.serializer(), systemOneBody),
+                body = encodedSystemOneBody,
             ),
         )
-        val request = Request.Builder()
-            .url("$baseUrl$GUEST_DECISIONS_SERVICE_REQUEST_PATH")
-            .post(guestPayload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", "application/json")
-            .build()
+        val request = OpenChamberHttp.omitDirectoryHeaders(
+            Request.Builder()
+                .url("$baseUrl$GUEST_DECISIONS_SERVICE_REQUEST_PATH")
+                .post(guestPayload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json"),
+        ).build()
 
         return try {
             val (status, respText) = OpenChamberHttp.executeText(decisionClient, request)
@@ -399,7 +405,9 @@ class VoiceControlPlane(
                 return RouteClassification(VoiceRoute.PASS_THROUGH)
             }
             val decisionObj = json.parseToJsonElement(innerBody).jsonObject
-            val answers = decisionObj["answers"]?.jsonObject ?: return RouteClassification(VoiceRoute.PASS_THROUGH)
+            val answers = decisionObj["response"]?.jsonObject?.get("answers")?.jsonObject
+                ?: decisionObj["answers"]?.jsonObject
+                ?: return RouteClassification(VoiceRoute.PASS_THROUGH)
             val routeChoice = answers["route"]?.jsonObject?.get("choice")?.jsonPrimitive?.contentOrNull
             val detailChoice = answers["tuning_detail"]?.jsonObject?.get("choice")?.jsonPrimitive?.contentOrNull
             val modeChoice = answers["tuning_mode"]?.jsonObject?.get("choice")?.jsonPrimitive?.contentOrNull
@@ -477,11 +485,12 @@ class VoiceControlPlane(
                 system = ANSWER_DIRECTLY_SYSTEM_PROMPT,
             ),
         )
-        val request = Request.Builder()
-            .url("$baseUrl${OpenChamberHttp.SMALL_MODEL_GENERATE_PATH}")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", "application/json")
-            .build()
+        val request = OpenChamberHttp.omitDirectoryHeaders(
+            Request.Builder()
+                .url("$baseUrl${OpenChamberHttp.SMALL_MODEL_GENERATE_PATH}")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json"),
+        ).build()
 
         return try {
             val (status, respText) = OpenChamberHttp.executeText(answerClient, request)
@@ -500,12 +509,11 @@ class VoiceControlPlane(
     private data class GuestServiceRequest(
         val method: String,
         val path: String,
-        val body: JsonElement,
+        val body: String? = null,
     )
 
     @Serializable
     private data class SystemOneRequest(
-        val model: String,
         val state: JsonObject,
         val questions: Map<String, SystemOneQuestion>,
     )
@@ -525,8 +533,7 @@ class VoiceControlPlane(
 
     companion object {
         const val GUEST_DECISIONS_SERVICE_REQUEST_PATH = "/api/guests/gemini-decisions-bridge/service/request"
-        const val SYSTEM_ONE_PATH = "/v1/systemone"
-        const val DECISION_MODEL = "gemini-decision-1"
+        const val SYSTEM_ONE_PATH = "/evaluate"
         const val DEFAULT_DECISION_TIMEOUT_MS = 1_800L
         const val DEFAULT_ANSWER_TIMEOUT_MS = 5_000L
         internal const val MAX_REPLY_CONTEXT_CHARS = 8_000

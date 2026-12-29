@@ -6,6 +6,8 @@ import com.openchamber.ptt.tts.SpokenDetailLevel
 import com.openchamber.ptt.tts.TtsInputMode
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -14,6 +16,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -32,14 +35,27 @@ class VoiceControlPlaneTest {
         server.shutdown()
     }
 
+    private fun parseGuestInnerBody(rawRequestBody: String): Pair<JsonObject, JsonObject> {
+        val outer = Json.parseToJsonElement(rawRequestBody).jsonObject
+        val bodyEl = outer["body"]!!
+        assertTrue("Expected GuestServiceRequest.body to be a JSON string", bodyEl is JsonPrimitive && bodyEl.isString)
+        val inner = Json.parseToJsonElement(bodyEl.jsonPrimitive.content).jsonObject
+        return outer to inner
+    }
+
+    private fun wrapInner(innerJson: String): String =
+        """{"status":200,"body":"${innerJson.replace("\"", "\\\"")}"}"""
+
     @Test
-    fun `evaluateTurn routes answer_directly to small-model using focusedReply`() = runTest {
-        val decisionInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}"""
-        val escapedInner = decisionInner.replace("\"", "\\\"")
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":200,"body":"$escapedInner"}"""))
+    fun `evaluateTurn uses stringified body, evaluate path, omitted model, and no directory header`() = runTest {
+        val decisionInner = """{"response":{"answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}}"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(decisionInner)))
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"text":"Option two uses **Kokoro** locally."}"""))
 
-        val vcp = VoiceControlPlane(OpenChamberHttp.createClient())
+        val client = OpenChamberHttp.createClient(
+            directoryForUrlProvider = { "/nodes/abcdef012345/home/user/repo" },
+        )
+        val vcp = VoiceControlPlane(client)
         val baseUrl = server.url("/").toString().trimEnd('/')
 
         val decision = vcp.evaluateTurn(
@@ -60,8 +76,15 @@ class VoiceControlPlaneTest {
         assertEquals(2, server.requestCount)
         val decisionReq = server.takeRequest()
         assertEquals("/api/guests/gemini-decisions-bridge/service/request", decisionReq.path)
-        val decisionState = Json.parseToJsonElement(decisionReq.body.readUtf8())
-            .jsonObject["body"]!!.jsonObject["state"]!!.jsonObject
+        assertNull(decisionReq.getHeader("x-opencode-directory"))
+        assertNull(decisionReq.getHeader("x-opencode-directory-encoding"))
+
+        val (outer, inner) = parseGuestInnerBody(decisionReq.body.readUtf8())
+        assertEquals("POST", outer["method"]?.jsonPrimitive?.content)
+        assertEquals("/evaluate", outer["path"]?.jsonPrimitive?.content)
+        assertFalse("model must be omitted so server uses defaultModel", inner.containsKey("model"))
+
+        val decisionState = inner["state"]!!.jsonObject
         assertEquals(false, decisionState["has_pending_unread"]?.jsonPrimitive?.booleanOrNull)
         assertEquals(
             "Option 1: Gemini. Option 2: Local Kokoro.",
@@ -71,16 +94,33 @@ class VoiceControlPlaneTest {
 
         val answerReq = server.takeRequest()
         assertEquals("/api/small-model/generate", answerReq.path)
+        assertNull(answerReq.getHeader("x-opencode-directory"))
         val answerPrompt = Json.parseToJsonElement(answerReq.body.readUtf8())
             .jsonObject["prompt"]!!.jsonPrimitive.content
         assertTrue(answerPrompt.contains("Focused assistant reply:\nOption 1: Gemini. Option 2: Local Kokoro."))
     }
 
     @Test
+    fun `evaluateTurn fast-skips network when decision bridge is marked unavailable`() = runTest {
+        val vcp = VoiceControlPlane(
+            httpClient = OpenChamberHttp.createClient(),
+            shouldSkipDecisionBridge = { true },
+        )
+        val decision = vcp.evaluateTurn(
+            serverUrl = server.url("/").toString().trimEnd('/'),
+            utterance = "Switch to detailed mode",
+            replyContext = VoiceReplyContext(focusedReply = "Prior reply."),
+            currentDetailLevel = SpokenDetailLevel.BALANCED,
+            currentInputMode = TtsInputMode.SUMMARIZED,
+        )
+        assertEquals(VoiceControlDecision.PassThrough, decision)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
     fun `evaluateTurn routes live_tuning to SpokenDetailLevel without calling small-model`() = runTest {
-        val decisionInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"detailed"}}}"""
-        val escapedInner = decisionInner.replace("\"", "\\\"")
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":200,"body":"$escapedInner"}"""))
+        val decisionInner = """{"answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"detailed"}}}"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(decisionInner)))
 
         val vcp = VoiceControlPlane(OpenChamberHttp.createClient())
         val decision = vcp.evaluateTurn(
@@ -115,24 +155,12 @@ class VoiceControlPlaneTest {
 
     @Test
     fun `evaluateTurn parses tuning_mode and combines confirmation speech cleanly`() = runTest {
-        val rawInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"raw"}}}"""
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${rawInner.replace("\"", "\\\"")}"}"""),
-        )
-        val bothInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"essentials"},"tuning_mode":{"choice":"sanitized"}}}"""
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${bothInner.replace("\"", "\\\"")}"}"""),
-        )
-        val noneInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"none"}}}"""
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${noneInner.replace("\"", "\\\"")}"}"""),
-        )
+        val rawInner = """{"answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"raw"}}}"""
+        val bothInner = """{"answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"essentials"},"tuning_mode":{"choice":"sanitized"}}}"""
+        val noneInner = """{"answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"none"}}}"""
+        listOf(rawInner, bothInner, noneInner).forEach {
+            server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(it)))
+        }
 
         val vcp = VoiceControlPlane(OpenChamberHttp.createClient())
         val baseUrl = server.url("/").toString().trimEnd('/')
@@ -171,12 +199,8 @@ class VoiceControlPlaneTest {
 
     @Test
     fun `evaluateTurn budgets siblings and unread previews within 8000 chars and populates state`() = runTest {
-        val decisionInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}"""
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${decisionInner.replace("\"", "\\\"")}"}"""),
-        )
+        val decisionInner = """{"response":{"answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}}"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(decisionInner)))
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -210,8 +234,7 @@ class VoiceControlPlaneTest {
         assertTrue(decision is VoiceControlDecision.AnswerDirectly)
         assertEquals(2, server.requestCount)
 
-        val decisionReqBody = Json.parseToJsonElement(server.takeRequest().body.readUtf8())
-            .jsonObject["body"]!!.jsonObject
+        val (_, decisionReqBody) = parseGuestInnerBody(server.takeRequest().body.readUtf8())
         val state = decisionReqBody["state"]!!.jsonObject
         assertEquals(true, state["has_pending_unread"]?.jsonPrimitive?.booleanOrNull)
 
@@ -236,12 +259,8 @@ class VoiceControlPlaneTest {
 
     @Test
     fun `evaluateTurn allows focusedReply up to 8000 chars when siblings and unread are empty`() = runTest {
-        val decisionInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"pass_through"},"tuning_detail":{"choice":"none"}}}"""
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${decisionInner.replace("\"", "\\\"")}"}"""),
-        )
+        val decisionInner = """{"answers":{"route":{"choice":"pass_through"},"tuning_detail":{"choice":"none"}}}"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(decisionInner)))
 
         val vcp = VoiceControlPlane(OpenChamberHttp.createClient())
         val decision = vcp.evaluateTurn(
@@ -253,8 +272,8 @@ class VoiceControlPlaneTest {
         )
 
         assertEquals(VoiceControlDecision.PassThrough, decision)
-        val state = Json.parseToJsonElement(server.takeRequest().body.readUtf8())
-            .jsonObject["body"]!!.jsonObject["state"]!!.jsonObject
+        val (_, inner) = parseGuestInnerBody(server.takeRequest().body.readUtf8())
+        val state = inner["state"]!!.jsonObject
         val lastReplyState = state["last_assistant_reply"]!!.jsonPrimitive.content
         assertEquals(8_000, lastReplyState.length)
         assertEquals(false, state["has_pending_unread"]?.jsonPrimitive?.booleanOrNull)
@@ -262,12 +281,8 @@ class VoiceControlPlaneTest {
 
     @Test
     fun `evaluateTurn routes queue-only question to answer_directly when focusedReply is null`() = runTest {
-        val decisionInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}"""
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${decisionInner.replace("\"", "\\\"")}"}"""),
-        )
+        val decisionInner = """{"answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(decisionInner)))
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -298,8 +313,8 @@ class VoiceControlPlaneTest {
             (decision as VoiceControlDecision.AnswerDirectly).spokenAnswer,
         )
         assertEquals(2, server.requestCount)
-        val state = Json.parseToJsonElement(server.takeRequest().body.readUtf8())
-            .jsonObject["body"]!!.jsonObject["state"]!!.jsonObject
+        val (_, inner) = parseGuestInnerBody(server.takeRequest().body.readUtf8())
+        val state = inner["state"]!!.jsonObject
         assertEquals(true, state["has_pending_unread"]?.jsonPrimitive?.booleanOrNull)
         assertFalse(state.containsKey("last_assistant_reply"))
         assertEquals(
@@ -315,12 +330,8 @@ class VoiceControlPlaneTest {
 
     @Test
     fun `evaluateTurn bypasses answer_directly when both focusedReply and pendingUnreadPreviews are empty`() = runTest {
-        val decisionInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}"""
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${decisionInner.replace("\"", "\\\"")}"}"""),
-        )
+        val decisionInner = """{"answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(decisionInner)))
 
         val vcp = VoiceControlPlane(OpenChamberHttp.createClient())
         val decision = vcp.evaluateTurn(
@@ -337,18 +348,10 @@ class VoiceControlPlaneTest {
 
     @Test
     fun `evaluateTurn with allowDirectAnswer false omits reply context and answer_directly option while keeping live_tuning active`() = runTest {
-        val answerInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}"""
-        val liveInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"essentials"},"tuning_mode":{"choice":"none"}}}"""
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${answerInner.replace("\"", "\\\"")}"}"""),
-        )
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"${liveInner.replace("\"", "\\\"")}"}"""),
-        )
+        val answerInner = """{"answers":{"route":{"choice":"answer_directly"},"tuning_detail":{"choice":"none"}}}"""
+        val liveInner = """{"answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"essentials"},"tuning_mode":{"choice":"none"}}}"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(answerInner)))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(liveInner)))
 
         val vcp = VoiceControlPlane(OpenChamberHttp.createClient())
         val baseUrl = server.url("/").toString().trimEnd('/')
@@ -379,10 +382,8 @@ class VoiceControlPlaneTest {
         assertTrue(tuning is VoiceControlDecision.LiveTuning)
         assertEquals(SpokenDetailLevel.ESSENTIALS, (tuning as VoiceControlDecision.LiveTuning).detailLevel)
 
-        // Ensure neither call triggered /api/small-model/generate and reply context / answer_directly criteria were omitted
         assertEquals(2, server.requestCount)
-        val firstBody = Json.parseToJsonElement(server.takeRequest().body.readUtf8())
-            .jsonObject["body"]!!.jsonObject
+        val (_, firstBody) = parseGuestInnerBody(server.takeRequest().body.readUtf8())
         val firstState = firstBody["state"]!!.jsonObject
         assertFalse(firstState.containsKey("last_assistant_reply"))
         assertFalse(firstState.containsKey("pending_unread_replies"))
@@ -395,15 +396,11 @@ class VoiceControlPlaneTest {
 
     @Test
     fun `evaluateTurn parses tuning_cues and formats cue mode confirmation speech`() = runTest {
-        val vocalInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"none"},"tuning_cues":{"choice":"vocal"}}}"""
-        val tonesInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"none"},"tuning_cues":{"choice":"tones"}}}"""
-        val combinedInner = """{"model":"gemini-decision-1","answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"raw"},"tuning_cues":{"choice":"hybrid"}}}"""
+        val vocalInner = """{"answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"none"},"tuning_cues":{"choice":"vocal"}}}"""
+        val tonesInner = """{"answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"none"},"tuning_cues":{"choice":"tones"}}}"""
+        val combinedInner = """{"answers":{"route":{"choice":"live_tuning"},"tuning_detail":{"choice":"none"},"tuning_mode":{"choice":"raw"},"tuning_cues":{"choice":"hybrid"}}}"""
         listOf(vocalInner, tonesInner, combinedInner).forEach { inner ->
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody("""{"status":200,"body":"${inner.replace("\"", "\\\"")}"}"""),
-            )
+            server.enqueue(MockResponse().setResponseCode(200).setBody(wrapInner(inner)))
         }
 
         val vcp = VoiceControlPlane(OpenChamberHttp.createClient())
@@ -445,8 +442,7 @@ class VoiceControlPlaneTest {
         assertEquals(AudioCueMode.HYBRID, combined.cueMode)
         assertEquals("Switched to Raw mode and Hybrid cues.", combined.confirmationSpeech)
 
-        val reqBody = Json.parseToJsonElement(server.takeRequest().body.readUtf8())
-            .jsonObject["body"]!!.jsonObject
+        val (_, reqBody) = parseGuestInnerBody(server.takeRequest().body.readUtf8())
         assertEquals("HYBRID", reqBody["state"]!!.jsonObject["current_cue_mode"]!!.jsonPrimitive.content)
         val tuningCuesQ = reqBody["questions"]!!.jsonObject["tuning_cues"]!!.jsonObject
         assertTrue(tuningCuesQ["criteria"]!!.jsonObject.containsKey("vocal"))

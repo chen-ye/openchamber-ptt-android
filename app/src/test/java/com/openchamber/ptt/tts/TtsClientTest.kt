@@ -9,18 +9,20 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 class TtsClientTest {
     @get:Rule
@@ -40,76 +42,56 @@ class TtsClientTest {
         server.shutdown()
     }
 
-    @Test
-    fun `sanitizeForTts posts mode tts to summarize endpoint and returns summary`() = runTest {
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"summary":"The build passed with zero warnings."}"""),
-        )
+    private fun wrapPreviewWav(wavBytes: ByteArray, contentType: String = "audio/wav"): String {
+        val b64 = Base64.getEncoder().encodeToString(wavBytes)
+        val inner = """{"audioBase64":"$b64","contentType":"$contentType"}"""
+        return """{"status":200,"body":"${inner.replace("\"", "\\\"")}"}"""
+    }
 
-        val httpClient = OpenChamberHttp.createClient(tokenProvider = { "oc_secret" })
-        val ttsClient = TtsClient(httpClient = httpClient)
+    @Test
+    fun `sanitizeForTts runs locally in-process with zero network calls`() = runTest {
+        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient(tokenProvider = { "oc_secret" }))
         val baseUrl = server.url("/").toString().trimEnd('/')
 
         val result = ttsClient.sanitizeForTts(
             serverUrl = baseUrl,
-            text = "```bash\n./gradlew test\n```\nBuild passed with 0 warnings.",
+            text = "```bash\n./gradlew test\n```\nBuild **passed** with 0 warnings.",
         )
 
-        assertEquals("The build passed with zero warnings.", result)
-        val req = server.takeRequest()
-        assertEquals("POST", req.method)
-        assertEquals("/api/text/summarize", req.path)
-        assertEquals("Bearer oc_secret", req.getHeader("Authorization"))
-        val body = json.parseToJsonElement(req.body.readUtf8()).jsonObject
-        assertEquals("tts", body["mode"]?.jsonPrimitive?.content)
-        assertTrue(body["text"]?.jsonPrimitive?.content?.contains("Build passed") == true)
+        assertTrue(result.contains("Build passed with 0 warnings."))
+        assertFalse(result.contains("```"))
+        assertFalse(result.contains("**"))
+        assertEquals(0, server.requestCount)
     }
 
     @Test
-    fun `sanitizeForTts falls back to trimmed text on HTTP error`() = runTest {
-        server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":"model unavailable"}"""))
-
-        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
-        val baseUrl = server.url("/").toString().trimEnd('/')
-
-        val result = ttsClient.sanitizeForTts(
-            serverUrl = baseUrl,
-            text = "  Raw assistant reply.  ",
-        )
-
-        assertEquals("Raw assistant reply.", result)
-    }
-
-    @Test
-    fun `ttsHttpClient enforces readTimeout of at least 60 seconds`() {
+    fun `ttsHttpClient and guestPreviewHttpClient enforce bounded timeouts`() {
         val defaultClient = OpenChamberHttp.createClient()
         assertEquals(30_000, defaultClient.readTimeoutMillis)
 
         val ttsClient = TtsClient(httpClient = defaultClient)
-        assertTrue(
-            "Expected readTimeoutMillis >= 60_000, got ${ttsClient.ttsHttpClient.readTimeoutMillis}",
-            ttsClient.ttsHttpClient.readTimeoutMillis >= 60_000,
-        )
+        assertEquals(20_000, ttsClient.ttsHttpClient.readTimeoutMillis)
+        assertEquals(20_000, ttsClient.ttsHttpClient.callTimeoutMillis)
+        assertEquals(15_000, ttsClient.guestPreviewHttpClient.readTimeoutMillis)
+        assertEquals(15_000, ttsClient.guestPreviewHttpClient.callTimeoutMillis)
+        assertEquals(6_000, ttsClient.summarizeHttpClient.readTimeoutMillis)
+        assertEquals(6_000, ttsClient.summarizeHttpClient.callTimeoutMillis)
     }
 
     @Test
-    fun `synthesizeWithEngine GEMINI_BRIDGE posts expected payload to tts speak and returns audio`() = runTest {
+    fun `synthesizeWithEngine GEMINI_BRIDGE routes through guest preview with stringified body and no directory header`() = runTest {
         val wavBytes = WavParserTest.buildStandardWav(
             sampleRate = 24000,
             channels = 1,
             bitsPerSample = 16,
             pcm = byteArrayOf(1, 2, 3, 4),
         )
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapPreviewWav(wavBytes)))
 
-        val httpClient = OpenChamberHttp.createClient(tokenProvider = { "oc_tok" })
+        val httpClient = OpenChamberHttp.createClient(
+            tokenProvider = { "oc_tok" },
+            directoryForUrlProvider = { "/nodes/abcdef012345/home/user/repo" },
+        )
         val ttsClient = TtsClient(httpClient = httpClient)
         val baseUrl = server.url("/").toString().trimEnd('/')
 
@@ -124,61 +106,133 @@ class TtsClientTest {
 
         val req = server.takeRequest()
         assertEquals("POST", req.method)
-        assertEquals("/api/tts/speak", req.path)
+        assertEquals(TtsClient.GUEST_TTS_SERVICE_REQUEST_PATH, req.path)
         assertEquals("Bearer oc_tok", req.getHeader("Authorization"))
+        assertNull(req.getHeader("x-opencode-directory"))
+        assertNull(req.getHeader("x-opencode-directory-encoding"))
 
-        val body = json.parseToJsonElement(req.body.readUtf8()).jsonObject
-        assertEquals("Hello pilot", body["text"]?.jsonPrimitive?.content)
-        assertEquals("http://127.0.0.1:4005/v1", body["baseURL"]?.jsonPrimitive?.content)
-        assertEquals("Kore", body["voice"]?.jsonPrimitive?.content)
-        assertEquals("google/gemini-3.8-flash-lite-tts", body["model"]?.jsonPrimitive?.content)
-        assertEquals(1.0, body["speed"]!!.jsonPrimitive.double, 0.0001)
+        val outer = json.parseToJsonElement(req.body.readUtf8()).jsonObject
+        assertEquals("POST", outer["method"]?.jsonPrimitive?.content)
+        assertEquals("/preview", outer["path"]?.jsonPrimitive?.content)
+        val innerRaw = outer["body"]!!.jsonPrimitive.content
+        val inner = json.parseToJsonElement(innerRaw).jsonObject
+        assertEquals("Kore", inner["voice"]?.jsonPrimitive?.content)
+        assertEquals("Hello pilot", inner["input"]?.jsonPrimitive?.content)
+        assertEquals(1.0, inner["speed"]!!.jsonPrimitive.double, 0.0001)
+        assertFalse(inner.containsKey("baseURL"))
+        assertFalse(inner.containsKey("model"))
     }
 
     @Test
-    fun `synthesizeWithEngine LOCAL_KOKORO posts speakerId 0 to dictation tts speak`() = runTest {
-        val kokoroWav = WavParserTest.buildStandardWav(
-            sampleRate = 24000,
-            channels = 1,
-            bitsPerSample = 16,
-            pcm = byteArrayOf(9, 8, 7, 6),
-        )
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav; charset=binary")
-                .setBody(Buffer().write(kokoroWav)),
-        )
+    fun `synthesizeWithEngine GEMINI_BRIDGE splits long text on sentence boundaries and concatenates WAVs`() = runTest {
+        val pcm1 = byteArrayOf(1, 0, 2, 0)
+        val pcm2 = byteArrayOf(3, 0, 4, 0)
+        val wav1 = WavParserTest.buildStandardWav(24000, 1, 16, pcm1)
+        val wav2 = WavParserTest.buildStandardWav(24000, 1, 16, pcm2)
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapPreviewWav(wav1)))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapPreviewWav(wav2)))
+
+        val sentenceA = "First sentence is long enough to fill most of the chunk window. ".repeat(14).trim()
+        val sentenceB = "Second sentence finishes the spoken briefing cleanly. ".repeat(14).trim()
+        val longText = "$sentenceA $sentenceB"
+        assertTrue(longText.length > TtsClient.GEMINI_PREVIEW_CHUNK_MAX_CHARS)
 
         val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
         val baseUrl = server.url("/").toString().trimEnd('/')
 
         val audio = ttsClient.synthesizeWithEngine(
             serverUrl = baseUrl,
-            text = "Kokoro check",
-            engine = TtsEngine.LOCAL_KOKORO,
+            text = longText,
+            engine = TtsEngine.GEMINI_BRIDGE,
         )
 
+        assertEquals(2, server.requestCount)
         assertEquals("audio/wav", audio.contentType)
-        assertArrayEquals(kokoroWav, audio.bytes)
+        val combined = WavParser.parse(audio.bytes)
+        assertEquals(24000, combined.sampleRate)
+        assertEquals(1, combined.channels)
+        assertEquals(16, combined.bitsPerSample)
+        assertArrayEquals(pcm1 + pcm2, combined.pcmData)
+    }
 
-        val req = server.takeRequest()
-        assertEquals("POST", req.method)
-        assertEquals("/api/dictation/tts/speak", req.path)
-        val body = json.parseToJsonElement(req.body.readUtf8()).jsonObject
-        assertEquals("Kokoro check", body["text"]?.jsonPrimitive?.content)
-        assertEquals(0, body["speakerId"]!!.jsonPrimitive.int)
-        assertEquals(1.0, body["speed"]!!.jsonPrimitive.double, 0.0001)
+    @Test
+    fun `synthesizeWithEngine GEMINI_BRIDGE surfaces inner 503 and fast-skips when bridge unavailable`() = runTest {
+        val unconfInner = """{"error":"targetUrl unconfigured"}"""
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"status":503,"body":"${unconfInner.replace("\"", "\\\"")}"}"""),
+        )
+
+        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        try {
+            ttsClient.synthesizeWithEngine(baseUrl, "Test 503", engine = TtsEngine.GEMINI_BRIDGE)
+            fail("Expected TtsException(503)")
+        } catch (ex: TtsException) {
+            assertEquals(503, ex.statusCode)
+            assertTrue(ex.message?.contains("targetUrl unconfigured") == true)
+        }
+
+        val skippingClient = TtsClient(
+            httpClient = OpenChamberHttp.createClient(),
+            shouldSkipGeminiBridge = { true },
+        )
+        try {
+            skippingClient.synthesizeWithEngine(baseUrl, "Should skip", engine = TtsEngine.GEMINI_BRIDGE)
+            fail("Expected TtsException(503) fast-skip")
+        } catch (ex: TtsException) {
+            assertEquals(503, ex.statusCode)
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `synthesizeWithEngine LOCAL_KOKORO omits speakerId when null and includes it when pinned`() = runTest {
+        val kokoroWav = WavParserTest.buildStandardWav(24000, 1, 16, byteArrayOf(9, 8, 7, 6))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "audio/wav; charset=binary")
+                .setBody(Buffer().write(kokoroWav)),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "audio/wav")
+                .setBody(Buffer().write(kokoroWav)),
+        )
+
+        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        val audioDefault = ttsClient.synthesizeWithEngine(
+            serverUrl = baseUrl,
+            text = "Kokoro host default",
+            engine = TtsEngine.LOCAL_KOKORO,
+            kokoroSpeakerId = null,
+        )
+        assertEquals("audio/wav", audioDefault.contentType)
+        assertArrayEquals(kokoroWav, audioDefault.bytes)
+
+        val reqDefault = server.takeRequest()
+        assertEquals("/api/dictation/tts/speak", reqDefault.path)
+        val bodyDefault = json.parseToJsonElement(reqDefault.body.readUtf8()).jsonObject
+        assertFalse("speakerId must be omitted when null", bodyDefault.containsKey("speakerId"))
+        assertEquals(1.0, bodyDefault["speed"]!!.jsonPrimitive.double, 0.0001)
+
+        ttsClient.synthesizeWithEngine(
+            serverUrl = baseUrl,
+            text = "Kokoro pinned speaker",
+            engine = TtsEngine.LOCAL_KOKORO,
+            kokoroSpeakerId = 3,
+        )
+        val bodyPinned = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        assertEquals(3, bodyPinned["speakerId"]!!.jsonPrimitive.int)
     }
 
     @Test
     fun `synthesizeWithEngine OPENAI_CLOUD defaults non-OpenAI voice to alloy and omits baseURL`() = runTest {
-        val wavBytes = WavParserTest.buildStandardWav(
-            sampleRate = 24000,
-            channels = 1,
-            bitsPerSample = 16,
-            pcm = byteArrayOf(4, 3, 2, 1),
-        )
+        val wavBytes = WavParserTest.buildStandardWav(24000, 1, 16, byteArrayOf(4, 3, 2, 1))
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -186,7 +240,11 @@ class TtsClientTest {
                 .setBody(Buffer().write(wavBytes)),
         )
 
-        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
+        val ttsClient = TtsClient(
+            httpClient = OpenChamberHttp.createClient(
+                directoryForUrlProvider = { "/nodes/abcdef012345/home/user/repo" },
+            ),
+        )
         val baseUrl = server.url("/").toString().trimEnd('/')
 
         val audio = ttsClient.synthesizeWithEngine(
@@ -199,6 +257,7 @@ class TtsClientTest {
         assertArrayEquals(wavBytes, audio.bytes)
         val req = server.takeRequest()
         assertEquals("/api/tts/speak", req.path)
+        assertNull(req.getHeader("x-opencode-directory"))
         val body = json.parseToJsonElement(req.body.readUtf8()).jsonObject
         assertEquals("alloy", body["voice"]?.jsonPrimitive?.content)
         assertEquals("gpt-4o-mini-tts", body["model"]?.jsonPrimitive?.content)
@@ -206,7 +265,7 @@ class TtsClientTest {
     }
 
     @Test
-    fun `synthesizeWithEngine throws TtsException with HTTP statusCode on failure`() = runTest {
+    fun `synthesizeWithEngine throws TtsException with HTTP statusCode on outer 401`() = runTest {
         server.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
 
         val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
@@ -225,12 +284,47 @@ class TtsClientTest {
     }
 
     @Test
-    fun `fetchVoices parses guest service proxy response`() = runTest {
+    fun `inner guest 401 and 403 map to non-401 upstream status so OpenChamber auth is never cleared`() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
+
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"status":401,"body":"{\"error\":\"invalid gemini api key\"}"}"""),
+        )
+        try {
+            ttsClient.synthesizeWithEngine(baseUrl, "Preview", engine = TtsEngine.GEMINI_BRIDGE)
+            fail("Expected TtsException for inner 401")
+        } catch (ex: TtsException) {
+            assertEquals(502, ex.statusCode)
+            assertTrue(ex.message?.contains("invalid gemini api key") == true)
+        }
+
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setBody("""{"status":403,"body":"{\"error\":\"forbidden\"}"}"""),
+        )
+        try {
+            ttsClient.fetchVoices(baseUrl)
+            fail("Expected TtsException for inner 403")
+        } catch (ex: TtsException) {
+            assertEquals(502, ex.statusCode)
+            assertTrue(ex.message?.contains("403") == true)
+        }
+    }
+
+    @Test
+    fun `fetchVoices parses guest service proxy response and omits directory header`() = runTest {
         val innerJson = """{"object":"list","default_voice":"Kore","voices":[{"id":"Kore","name":"Kore","display_name":"Kore","category":"featured","language":"en-US","language_label":"English (US)","gender":"female","accent":"American","style":"Firm","pitch":"medium","description":"Grounded"},{"id":"Puck","name":"Puck","display_name":"Puck","category":"featured","language":"en-US","language_label":"English (US)","gender":"male","accent":"American","style":"Upbeat","pitch":"medium","description":"Upbeat"}]}"""
         val escaped = innerJson.replace("\"", "\\\"")
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":200,"body":"$escaped"}"""))
 
-        val client = TtsClient(OpenChamberHttp.createClient(tokenProvider = { "oc_client_test" }))
+        val client = TtsClient(
+            OpenChamberHttp.createClient(
+                tokenProvider = { "oc_client_test" },
+                directoryForUrlProvider = { "/nodes/abcdef012345/home/user/repo" },
+            ),
+        )
         val catalog = client.fetchVoices(server.url("/").toString().trimEnd('/'))
 
         assertEquals("Kore", catalog.defaultVoice)
@@ -239,12 +333,13 @@ class TtsClientTest {
 
         val req = server.takeRequest()
         assertEquals("/api/guests/gemini-tts-bridge/service/request", req.path)
+        assertNull(req.getHeader("x-opencode-directory"))
         assertTrue(req.body.readUtf8().contains("/v1/audio/voices"))
     }
 
     @Test
     fun `prepareTextForTts SUMMARIZED translates via small-model and skips destructive server sanitize`() = runTest {
-        val longReply = "Detailed build output: ".repeat(15) // >= 180 chars
+        val longReply = "Detailed build output: ".repeat(15)
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -266,22 +361,38 @@ class TtsClientTest {
     }
 
     @Test
-    fun `prepareTextForTts SUMMARIZED falls back to sanitized original on 404 and skips network for short plain text`() = runTest {
-        val longReply = "Long reply text. ".repeat(20)
+    fun `prepareTextForTts SUMMARIZED falls back locally on 404 without calling retired summarize and activates 60s cooldown`() = runTest {
+        var nowMs = 1_000L
+        val longReply = "Long **reply** text. ".repeat(20)
         server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"No small model"}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Fallback sanitized long reply."}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"text":"Recovered spoken summary."}"""))
 
-        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
+        val ttsClient = TtsClient(
+            httpClient = OpenChamberHttp.createClient(),
+            smallModelCooldownMs = 60_000L,
+            clockMs = { nowMs },
+        )
         val baseUrl = server.url("/").toString().trimEnd('/')
 
-        assertEquals(
-            "Fallback sanitized long reply.",
-            ttsClient.prepareTextForTts(baseUrl, longReply, TtsInputMode.SUMMARIZED),
-        )
+        // 1st call gets 404 -> falls back in-process immediately (zero /api/text/summarize call)
+        val first = ttsClient.prepareTextForTts(baseUrl, longReply, TtsInputMode.SUMMARIZED)
+        assertFalse(first.contains("**"))
+        assertEquals(1, server.requestCount)
         assertEquals("/api/small-model/generate", server.takeRequest().path)
-        assertEquals("/api/text/summarize", server.takeRequest().path)
 
-        // Short plain prose skips both network calls
+        // 2nd call within 60s cooldown skips network completely
+        nowMs = 30_000L
+        val second = ttsClient.prepareTextForTts(baseUrl, longReply, TtsInputMode.SUMMARIZED)
+        assertFalse(second.contains("**"))
+        assertEquals(1, server.requestCount)
+
+        // 3rd call after 60s cooldown retries /api/small-model/generate cleanly
+        nowMs = 62_000L
+        val third = ttsClient.prepareTextForTts(baseUrl, longReply, TtsInputMode.SUMMARIZED)
+        assertEquals("Recovered spoken summary.", third)
+        assertEquals(2, server.requestCount)
+
+        // Short plain prose skips network calls
         assertEquals(
             "Short reply.",
             ttsClient.prepareTextForTts(baseUrl, "Short **reply**.", TtsInputMode.SUMMARIZED),
@@ -290,47 +401,12 @@ class TtsClientTest {
     }
 
     @Test
-    fun `prepareTextForTts SUMMARIZED translates short text with code backticks or markdown lists`() = runTest {
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"text":"Updated TtsClient dot kt. Want me to run tests?"}"""),
-        )
-
-        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
-        val baseUrl = server.url("/").toString().trimEnd('/')
-
-        val prepared = ttsClient.prepareTextForTts(
-            serverUrl = baseUrl,
-            text = "Updated `TtsClient.kt`.",
-            inputMode = TtsInputMode.SUMMARIZED,
-            detailLevel = SpokenDetailLevel.DETAILED,
-        )
-        assertEquals("Updated TtsClient dot kt. Want me to run tests?", prepared)
-        val req = server.takeRequest()
-        assertEquals("/api/small-model/generate", req.path)
-        val sys = json.parseToJsonElement(req.body.readUtf8()).jsonObject["system"]?.jsonPrimitive?.content.orEmpty()
-        assertTrue(sys.contains("Abstraction level — Detailed"))
-        assertTrue(sys.contains("openui-lang"))
-        assertTrue(sys.contains("NEVER omit"))
-    }
-
-    @Test
-    fun `normalizeSpokenOutput inserts period after unpunctuated headers, strips italics and pause tags, and preserves symbols`() {
-        val raw = "Session: Bluetooth Controls\n\n*Important* note about `TtsClient.kt` <short pause> and **bold** text."
-        val cleaned = TtsClient.normalizeSpokenOutput(raw)
-        assertEquals(
-            "Session: Bluetooth Controls. Important note about TtsClient.kt and bold text.",
-            cleaned,
-        )
-    }
-
-    @Test
-    fun `prepareTextForTts SUMMARIZED propagates 401 and RAW skips network calls`() = runTest {
+    fun `prepareTextForTts SUMMARIZED propagates 401 without setting cooldown`() = runTest {
         val longReply = "Auth check reply. ".repeat(20)
         server.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"text":"Back online."}"""))
 
-        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient())
+        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient(), clockMs = { 10_000L })
         val baseUrl = server.url("/").toString().trimEnd('/')
 
         assertEquals(
@@ -345,110 +421,76 @@ class TtsClientTest {
         } catch (ex: TtsException) {
             assertEquals(401, ex.statusCode)
         }
+
+        // Next call is NOT blocked by cooldown after 401
+        val after = ttsClient.prepareTextForTts(baseUrl, longReply, TtsInputMode.SUMMARIZED)
+        assertEquals("Back online.", after)
+        assertEquals(2, server.requestCount)
     }
 
     @Test
-    fun `prepareTextForTts SUMMARIZED includes Session context and abstraction guidance for ESSENTIALS`() = runTest {
-        val longReply = "Test run completed with 3 snapshot mismatches. ".repeat(10)
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"text":"Payments session -- three snapshot tests FAILED. Want me to update them?"}"""),
-        )
-
-        val ttsClient = TtsClient(httpClient = OpenChamberHttp.createClient(tokenProvider = { "oc_tok" }))
-        val baseUrl = server.url("/").toString().trimEnd('/')
-
-        val prepared = ttsClient.prepareTextForTts(
-            serverUrl = baseUrl,
-            text = longReply,
-            inputMode = TtsInputMode.SUMMARIZED,
-            sessionLabel = "Payments",
-            detailLevel = SpokenDetailLevel.ESSENTIALS,
-        )
-        assertEquals("Payments session -- three snapshot tests FAILED. Want me to update them?", prepared)
-
-        val smallModelReq = server.takeRequest()
-        val smallBody = json.parseToJsonElement(smallModelReq.body.readUtf8()).jsonObject
-        val systemPrompt = smallBody["system"]?.jsonPrimitive?.content.orEmpty()
-        assertTrue(systemPrompt.contains("written-to-spoken translator"))
-        assertTrue(systemPrompt.contains("Abstraction level — Essentials"))
-        assertEquals(
-            "Session: Payments\n\nAssistant reply:\n${longReply.trim()}",
-            smallBody["prompt"]?.jsonPrimitive?.content,
-        )
-    }
-
-    @Test
-    fun `summarizeForSpeech uses bounded summarizeTimeoutMs instead of 90s TTS timeout`() = runTest {
+    fun `summarizeForSpeech uses bounded summarizeTimeoutMs and sets cooldown on timeout`() = runTest {
+        var nowMs = 5_000L
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
                 .setBody("""{"text":"Delayed response"}""")
-                .setBodyDelay(500, java.util.concurrent.TimeUnit.MILLISECONDS),
+                .setBodyDelay(500, TimeUnit.MILLISECONDS),
         )
 
         val ttsClient = TtsClient(
             httpClient = OpenChamberHttp.createClient(),
             summarizeTimeoutMs = 150L,
+            smallModelCooldownMs = 60_000L,
+            clockMs = { nowMs },
         )
         assertEquals(150, ttsClient.summarizeHttpClient.readTimeoutMillis)
-        assertEquals(TtsClient.DEFAULT_TTS_READ_TIMEOUT_MS.toInt(), ttsClient.ttsHttpClient.readTimeoutMillis)
+        assertEquals(TtsClient.DEFAULT_TTS_TIMEOUT_MS.toInt(), ttsClient.ttsHttpClient.readTimeoutMillis)
 
         val baseUrl = server.url("/").toString().trimEnd('/')
-        val res = ttsClient.summarizeForSpeech(baseUrl, "Long text ".repeat(30))
-        org.junit.Assert.assertNull(res)
+        assertNull(ttsClient.summarizeForSpeech(baseUrl, "Long text ".repeat(30)))
+        assertEquals(1, server.requestCount)
+
+        // Within cooldown window, skips immediately
+        nowMs = 10_000L
+        assertNull(ttsClient.summarizeForSpeech(baseUrl, "Long text ".repeat(30)))
+        assertEquals(1, server.requestCount)
     }
 
     @Test
-    fun `fetchVoices uses bounded voicesTimeoutMs instead of 30s default`() = runTest {
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"status":200,"body":"{\"default_voice\":\"Kore\",\"voices\":[]}"}""")
-                .setBodyDelay(500, java.util.concurrent.TimeUnit.MILLISECONDS),
-        )
-
-        val ttsClient = TtsClient(
-            httpClient = OpenChamberHttp.createClient(),
-            voicesTimeoutMs = 150L,
-        )
-        assertEquals(150, ttsClient.voicesHttpClient.readTimeoutMillis)
-        assertEquals(150, ttsClient.voicesHttpClient.callTimeoutMillis)
-        assertEquals(12_000L, TtsClient.DEFAULT_VOICES_TIMEOUT_MS)
-
-        val baseUrl = server.url("/").toString().trimEnd('/')
-        try {
-            ttsClient.fetchVoices(baseUrl)
-            fail("Expected TtsException due to voicesTimeoutMs")
-        } catch (ex: TtsException) {
-            assertTrue(
-                "Expected timeout message, got: ${ex.message}",
-                ex.message?.contains("timeout", ignoreCase = true) == true,
-            )
-        }
+    fun `buildSpokenSystemPrompt contains no hardcoded workstation ports or model IDs`() {
+        val prompt = TtsClient.buildSpokenSystemPrompt(SpokenDetailLevel.DETAILED)
+        assertFalse(prompt.contains("4005"))
+        assertFalse(prompt.contains("4006"))
+        assertFalse(prompt.contains("4096"))
+        assertFalse(prompt.contains("openchamber_api35"))
+        assertFalse(prompt.contains("gemini-3.8-flash-lite-tts"))
     }
 
     @Test
     fun `prepareTextForTtsDetailed does not poison SUMMARIZED cache when small-model fails and caches genuine summaries`() = runTest {
+        var nowMs = 1_000L
         val longReply = "Detailed build output: ".repeat(15)
         server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":"transient"}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Sanitized fallback."}"""))
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"text":"Genuine spoken summary."}"""))
 
         val cache = TtsCache(tempFolder.newFolder("client_prep_cache"))
         try {
-            val client = TtsClient(httpClient = OpenChamberHttp.createClient(), ttsCache = cache)
+            val client = TtsClient(
+                httpClient = OpenChamberHttp.createClient(),
+                ttsCache = cache,
+                smallModelCooldownMs = 60_000L,
+                clockMs = { nowMs },
+            )
             val baseUrl = server.url("/").toString().trimEnd('/')
 
-            // 1st call fails small-model -> falls back to /api/text/summarize without poisoning SUMMARIZED cache
+            // 1st call fails small-model -> falls back locally without poisoning SUMMARIZED cache
             val first = client.prepareTextForTtsDetailed(baseUrl, longReply, TtsInputMode.SUMMARIZED)
-            assertEquals("Sanitized fallback.", first.text)
             assertFalse(first.cacheHit)
             assertEquals("/api/small-model/generate", server.takeRequest().path)
-            assertEquals("/api/text/summarize", server.takeRequest().path)
 
-            // 2nd call hits /api/small-model/generate cleanly and populates cache
+            // Advance past cooldown -> hits small-model cleanly and populates cache
+            nowMs = 65_000L
             val second = client.prepareTextForTtsDetailed(baseUrl, longReply, TtsInputMode.SUMMARIZED)
             assertEquals("Genuine spoken summary.", second.text)
             assertFalse(second.cacheHit)
@@ -458,34 +500,6 @@ class TtsClientTest {
             val third = client.prepareTextForTtsDetailed(baseUrl, longReply, TtsInputMode.SUMMARIZED)
             assertEquals("Genuine spoken summary.", third.text)
             assertTrue(third.cacheHit)
-            assertEquals(3, server.requestCount)
-        } finally {
-            cache.close()
-        }
-    }
-
-    @Test
-    fun `prepareTextForTtsDetailed SANITIZED does not poison cache on HTTP error and caches genuine 2xx`() = runTest {
-        val raw = "Markdown **reply** to sanitize."
-        server.enqueue(MockResponse().setResponseCode(503))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Clean sanitized reply."}"""))
-
-        val cache = TtsCache(tempFolder.newFolder("client_sanitize_cache"))
-        try {
-            val client = TtsClient(httpClient = OpenChamberHttp.createClient(), ttsCache = cache)
-            val baseUrl = server.url("/").toString().trimEnd('/')
-
-            val first = client.prepareTextForTtsDetailed(baseUrl, raw, TtsInputMode.SANITIZED)
-            assertEquals(raw, first.text)
-            assertFalse(first.cacheHit)
-
-            val second = client.prepareTextForTtsDetailed(baseUrl, raw, TtsInputMode.SANITIZED)
-            assertEquals("Clean sanitized reply.", second.text)
-            assertFalse(second.cacheHit)
-
-            val third = client.prepareTextForTtsDetailed(baseUrl, raw, TtsInputMode.SANITIZED)
-            assertEquals("Clean sanitized reply.", third.text)
-            assertTrue(third.cacheHit)
             assertEquals(2, server.requestCount)
         } finally {
             cache.close()
@@ -493,19 +507,26 @@ class TtsClientTest {
     }
 
     @Test
+    fun `prepareTextForTtsDetailed SANITIZED runs locally with zero network requests`() = runTest {
+        val raw = "Markdown **reply** to sanitize."
+        val cache = TtsCache(tempFolder.newFolder("client_sanitize_cache"))
+        try {
+            val client = TtsClient(httpClient = OpenChamberHttp.createClient(), ttsCache = cache)
+            val baseUrl = server.url("/").toString().trimEnd('/')
+
+            val first = client.prepareTextForTtsDetailed(baseUrl, raw, TtsInputMode.SANITIZED)
+            assertEquals("Markdown reply to sanitize.", first.text)
+            assertFalse(first.cacheHit)
+            assertEquals(0, server.requestCount)
+        } finally {
+            cache.close()
+        }
+    }
+
+    @Test
     fun `synthesizeWithEngineDetailed serves cached audio offline after server shutdown`() = runTest {
-        val wavBytes = WavParserTest.buildStandardWav(
-            sampleRate = 24000,
-            channels = 1,
-            bitsPerSample = 16,
-            pcm = byteArrayOf(11, 22, 33, 44),
-        )
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        val wavBytes = WavParserTest.buildStandardWav(24000, 1, 16, byteArrayOf(11, 22, 33, 44))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(wrapPreviewWav(wavBytes)))
 
         val cache = TtsCache(tempFolder.newFolder("client_audio_cache"))
         try {

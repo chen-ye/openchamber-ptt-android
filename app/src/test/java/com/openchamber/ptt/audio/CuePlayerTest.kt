@@ -55,6 +55,12 @@ class CuePlayerTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    private fun wrapGeminiPreview(wavBytes: ByteArray): String {
+        val b64 = java.util.Base64.getEncoder().encodeToString(wavBytes)
+        val inner = """{"audioBase64":"$b64","contentType":"audio/wav"}"""
+        return """{"status":200,"body":"${inner.replace("\"", "\\\"")}"}"""
+    }
+
     private lateinit var server: MockWebServer
 
     @Before
@@ -83,15 +89,17 @@ class CuePlayerTest {
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     requestCount.incrementAndGet()
-                    val body = request.body.readUtf8()
-                    val voice = Regex(""""voice":"([^"]+)"""").find(body)?.groupValues?.get(1).orEmpty()
-                    val text = Regex(""""text":"([^"]+)"""").find(body)?.groupValues?.get(1).orEmpty()
+                    val outer = request.body.readUtf8()
+                    val innerEscaped = Regex(""""body":"((?:\\.|[^"\\])*)"""").find(outer)?.groupValues?.get(1).orEmpty()
+                    val inner = innerEscaped.replace("\\\"", "\"").replace("\\\\", "\\")
+                    val voice = Regex(""""voice":"([^"]+)"""").find(inner)?.groupValues?.get(1).orEmpty()
+                    val text = Regex(""""input":"([^"]+)"""").find(inner)?.groupValues?.get(1).orEmpty()
                     synthesizedVoices += voice
                     synthesizedTexts += text
                     return MockResponse()
                         .setResponseCode(200)
-                        .setHeader("Content-Type", "audio/wav")
-                        .setBody(Buffer().write(wavBytes))
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(wrapGeminiPreview(wavBytes))
                 }
             }
 
@@ -220,8 +228,8 @@ class CuePlayerTest {
                 override fun dispatch(request: RecordedRequest): MockResponse =
                     MockResponse()
                         .setResponseCode(200)
-                        .setHeader("Content-Type", "audio/wav")
-                        .setBody(Buffer().write(wavBytes))
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(wrapGeminiPreview(wavBytes))
             }
 
             val cache = TtsCache(tempFolder.newFolder("cue_matrix_cache"))
@@ -341,8 +349,8 @@ class CuePlayerTest {
                     warmComplete.countDown()
                     return MockResponse()
                         .setResponseCode(200)
-                        .setHeader("Content-Type", "audio/wav")
-                        .setBody(Buffer().write(wavBytes))
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(wrapGeminiPreview(wavBytes))
                 }
             }
 

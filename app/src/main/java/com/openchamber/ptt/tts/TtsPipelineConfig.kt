@@ -11,7 +11,7 @@ enum class TtsEngine(
     GEMINI_BRIDGE(
         title = "Gemini Bridge",
         shortTitle = "Gemini",
-        subtitle = "Cloud via :4005 bridge",
+        subtitle = "Cloud neural voices",
     ),
     LOCAL_KOKORO(
         title = "Local Kokoro",
@@ -52,7 +52,7 @@ enum class TtsInputMode(
     ),
     SANITIZED(
         title = "Sanitized",
-        subtitle = "Strip markdown, code blocks, and URLs via /api/text/summarize",
+        subtitle = "Strip markdown, code blocks, and URLs locally",
     ),
     RAW(
         title = "Raw",
@@ -148,7 +148,7 @@ object VoicePipelineDefaults {
 
     val defaultTtsPipeline: List<TtsEngineOption> = listOf(
         TtsEngineOption(TtsEngine.GEMINI_BRIDGE, enabled = true),
-        TtsEngineOption(TtsEngine.LOCAL_KOKORO, enabled = true),
+        TtsEngineOption(TtsEngine.LOCAL_KOKORO, enabled = false),
         TtsEngineOption(TtsEngine.MLKIT_GENAI, enabled = true),
         TtsEngineOption(TtsEngine.ANDROID_SYSTEM, enabled = true),
         TtsEngineOption(TtsEngine.OPENAI_CLOUD, enabled = false),
@@ -295,7 +295,7 @@ data class RoleVoiceProfileMap(
 data class ResolvedEngineVoice(
     val engine: TtsEngine,
     val voiceId: String?,
-    val kokoroSpeakerId: Int = TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+    val kokoroSpeakerId: Int? = null,
     val isAutoAssigned: Boolean,
 )
 
@@ -448,7 +448,7 @@ object VoiceRoleResolver {
             ResolvedEngineVoice(
                 engine = engine,
                 voiceId = null,
-                kokoroSpeakerId = explicitId ?: TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+                kokoroSpeakerId = explicitId,
                 isAutoAssigned = explicitId == null,
             )
         }

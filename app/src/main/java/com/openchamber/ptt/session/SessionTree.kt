@@ -60,17 +60,23 @@ internal fun buildSessionTree(sessions: List<SessionSummary>): List<SessionRootN
         visited.add(rootSession.id)
         val flattenedChildren = ArrayList<SessionChildNode>()
 
-        fun dfs(parentId: String, parentDirectory: String, depth: Int) {
-            val siblings = sortedChildrenByParentId[parentId].orEmpty()
+        fun dfs(parent: SessionSummary, depth: Int) {
+            val siblings = sortedChildrenByParentId[parent.id].orEmpty()
             for (child in siblings) {
                 if (child.id in visited || child.id in emittedIds) continue
                 visited.add(child.id)
                 emittedIds.add(child.id)
-                val resolvedDirectory = child.directory.ifBlank { parentDirectory }
-                val resolvedChild = if (resolvedDirectory == child.directory) {
+                val inheritsDir = child.directory.isBlank() && parent.directory.isNotBlank()
+                val resolvedChild = if (!inheritsDir) {
                     child
                 } else {
-                    child.copy(directory = resolvedDirectory)
+                    child.copy(
+                        directory = parent.directory,
+                        nodeId = child.nodeId ?: parent.nodeId,
+                        machineName = child.machineName ?: parent.machineName,
+                        machineReach = child.machineReach ?: parent.machineReach,
+                        displayDirectory = child.displayDirectory.ifBlank { parent.displayDirectory },
+                    )
                 }
                 flattenedChildren.add(
                     SessionChildNode(
@@ -79,16 +85,14 @@ internal fun buildSessionTree(sessions: List<SessionSummary>): List<SessionRootN
                     ),
                 )
                 dfs(
-                    parentId = resolvedChild.id,
-                    parentDirectory = resolvedDirectory,
+                    parent = resolvedChild,
                     depth = depth + 1,
                 )
             }
         }
 
         dfs(
-            parentId = rootSession.id,
-            parentDirectory = rootSession.directory,
+            parent = rootSession,
             depth = 1,
         )
 
@@ -184,12 +188,18 @@ private fun childHasDistinctTokenMatch(
     val titleLower = child.title.lowercase(Locale.ROOT)
     val idLower = child.id.lowercase(Locale.ROOT)
     val childDirLower = child.directory.lowercase(Locale.ROOT)
+    val childDisplayDirLower = child.displayDirectory.lowercase(Locale.ROOT)
+    val childMachineLower = child.machineName?.lowercase(Locale.ROOT).orEmpty()
     val rootDirLower = rootDirectory.lowercase(Locale.ROOT)
     val hasDistinctDir = childDirLower.isNotEmpty() && childDirLower != rootDirLower
     return tokens.any { token ->
         titleLower.contains(token) ||
             idLower.contains(token) ||
-            (hasDistinctDir && childDirLower.contains(token))
+            (hasDistinctDir && (
+                childDirLower.contains(token) ||
+                    childDisplayDirLower.contains(token) ||
+                    childMachineLower.contains(token)
+                ))
     }
 }
 
@@ -199,6 +209,8 @@ private fun matchesSingleToken(
 ): Boolean {
     return session.title.lowercase(Locale.ROOT).contains(token) ||
         session.directory.lowercase(Locale.ROOT).contains(token) ||
+        session.displayDirectory.lowercase(Locale.ROOT).contains(token) ||
+        session.machineName?.lowercase(Locale.ROOT)?.contains(token) == true ||
         session.id.lowercase(Locale.ROOT).contains(token)
 }
 

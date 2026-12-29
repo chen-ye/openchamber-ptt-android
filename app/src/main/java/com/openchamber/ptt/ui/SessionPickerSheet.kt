@@ -177,6 +177,11 @@ internal fun SessionPickerSheet(
     val hasAnyVisibleContent = visibleGroups.any { group ->
         filteredTreeByServerId[group.server.id].orEmpty().isNotEmpty() || !group.error.isNullOrBlank()
     }
+    val hasHubMachines = remember(serverGroups) {
+        serverGroups.any { group ->
+            group.nodes.isNotEmpty() || group.sessions.any { !it.machineName.isNullOrBlank() }
+        }
+    }
     val hasActiveFilters = normalizedSearchQuery.isNotEmpty() || unreadOnly
 
     ModalBottomSheet(
@@ -189,6 +194,7 @@ internal fun SessionPickerSheet(
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val isCompactHeight = maxHeight < 420.dp
             val isCompactWidth = maxWidth < 300.dp
+            val isCompactMetadataWidth = maxWidth < 360.dp
 
             Column(
                 modifier = Modifier
@@ -233,7 +239,13 @@ internal fun SessionPickerSheet(
                             Text("+ Server")
                         }
                     }
-                    IconButton(onClick = onRefresh, enabled = !isLoading) {
+                    IconButton(
+                        onClick = onRefresh,
+                        enabled = !isLoading,
+                        modifier = Modifier.semantics {
+                            contentDescription = if (isLoading) "Refreshing sessions" else "Refresh sessions"
+                        },
+                    ) {
                         if (isLoading) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(20.dp),
@@ -242,7 +254,7 @@ internal fun SessionPickerSheet(
                         } else {
                             Icon(
                                 painter = painterResource(R.drawable.ic_refresh),
-                                contentDescription = "Refresh sessions",
+                                contentDescription = null,
                             )
                         }
                     }
@@ -255,7 +267,7 @@ internal fun SessionPickerSheet(
                     modifier = Modifier.fillMaxWidth(),
                     placeholder = {
                         Text(
-                            text = "Search name or path",
+                            text = if (hasHubMachines) "Search name, path, or machine" else "Search name or path",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -534,6 +546,7 @@ internal fun SessionPickerSheet(
                                             childCount = filteredRoot.visibleChildren.size,
                                             isExpanded = isExpanded,
                                             compactTitle = isCompactHeight,
+                                            compactWidth = isCompactMetadataWidth,
                                             onSelect = { onSelect(group.server, root) },
                                             onToggleExpand = { toggleExpand(rootKey, isExpanded) },
                                         )
@@ -551,6 +564,7 @@ internal fun SessionPickerSheet(
                                             SessionChildRow(
                                                 child = child,
                                                 rootDirectory = root.directory,
+                                                rootMachineName = root.machineName,
                                                 visualDepth = childNode.visualDepth,
                                                 selected = childSelected,
                                                 compactTitle = isCompactHeight,
@@ -604,6 +618,7 @@ private fun SessionRootRow(
     childCount: Int,
     isExpanded: Boolean,
     compactTitle: Boolean,
+    compactWidth: Boolean,
     onSelect: () -> Unit,
     onToggleExpand: () -> Unit,
 ) {
@@ -642,13 +657,14 @@ private fun SessionRootRow(
                         onClick = onSelect,
                     )
                     .semantics {
-                        if (root.isUnread) {
-                            stateDescription = when {
-                                selected && root.isUnreadWithError -> "Selected, unread, failed"
-                                selected -> "Selected, unread"
-                                root.isUnreadWithError -> "Not selected, unread, failed"
-                                else -> "Not selected, unread"
-                            }
+                        val desc = formatSessionRowStateDescription(
+                            selected = selected,
+                            isUnread = root.isUnread,
+                            isUnreadWithError = root.isUnreadWithError,
+                            reachIssueLabel = formatHubReachIssue(root.machineReach)?.label,
+                        )
+                        if (desc != null) {
+                            stateDescription = desc
                         }
                     }
                     .padding(
@@ -660,6 +676,12 @@ private fun SessionRootRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val machineName = root.machineName?.trim()?.takeIf { it.isNotEmpty() }
+                val reachIssue = formatHubReachIssue(root.machineReach)
+                val cleanDirectory = root.displayDirectory.trim()
+                val pathText = cleanDirectory.ifBlank { root.id }
+                val hasPath = cleanDirectory.isNotBlank()
+
                 if (root.isUnread) {
                     Box(
                         modifier = Modifier
@@ -668,7 +690,10 @@ private fun SessionRootRow(
                             .background(MaterialTheme.colorScheme.primary),
                     )
                 }
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     Text(
                         text = root.title.ifBlank { "Untitled session" },
                         style = MaterialTheme.typography.bodyLarge,
@@ -677,32 +702,99 @@ private fun SessionRootRow(
                         maxLines = if (compactTitle) 1 else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (root.isUnreadWithError) {
+                    val stackMachineRow = reachIssue != null ||
+                        (machineName != null && (compactWidth || root.isUnreadWithError))
+                    if (stackMachineRow) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (machineName != null) {
+                                Text(
+                                    text = machineName,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                            }
+                            if (reachIssue != null) {
+                                HubMachineReachBadge(issue = reachIssue)
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (root.isUnreadWithError) {
+                                Text(
+                                    text = "Failed · ",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
                             Text(
-                                text = "Failed · ",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
+                                text = pathText,
+                                style = if (hasPath) {
+                                    MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr)
+                                } else {
+                                    MaterialTheme.typography.bodySmall
+                                },
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
+                                overflow = if (hasPath) {
+                                    TextOverflow.StartEllipsis
+                                } else {
+                                    TextOverflow.Ellipsis
+                                },
+                                modifier = Modifier.weight(1f, fill = false),
                             )
                         }
-                        Text(
-                            text = root.directory.ifBlank { root.id },
-                            style = if (root.directory.isNotBlank()) {
-                                MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr)
-                            } else {
-                                MaterialTheme.typography.bodySmall
-                            },
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = if (root.directory.isNotBlank()) {
-                                TextOverflow.StartEllipsis
-                            } else {
-                                TextOverflow.Ellipsis
-                            },
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (root.isUnreadWithError) {
+                                Text(
+                                    text = "Failed · ",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (machineName != null) {
+                                Text(
+                                    text = machineName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 140.dp),
+                                )
+                                Text(
+                                    text = " · ",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                            Text(
+                                text = pathText,
+                                style = if (hasPath) {
+                                    MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr)
+                                } else {
+                                    MaterialTheme.typography.bodySmall
+                                },
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = if (hasPath) {
+                                    TextOverflow.StartEllipsis
+                                } else {
+                                    TextOverflow.Ellipsis
+                                },
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
                     }
                 }
                 if (selected) {
@@ -765,6 +857,7 @@ private fun SessionRootRow(
 private fun SessionChildRow(
     child: SessionSummary,
     rootDirectory: String,
+    rootMachineName: String?,
     visualDepth: Int,
     selected: Boolean,
     compactTitle: Boolean,
@@ -836,11 +929,16 @@ private fun SessionChildRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                     val hasDistinctChildDir = child.directory.isNotBlank() && child.directory != rootDirectory
+                    val cleanChildDir = child.displayDirectory.trim().ifBlank { child.directory }
+                    val distinctChildMachine = child.machineName?.trim()?.takeIf {
+                        it.isNotEmpty() && it != rootMachineName?.trim()
+                    }
                     Text(
-                        text = if (hasDistinctChildDir) {
-                            child.directory
-                        } else {
-                            "Subagent · ${child.id.takeLast(8)}"
+                        text = when {
+                            hasDistinctChildDir && distinctChildMachine != null ->
+                                "$distinctChildMachine · $cleanChildDir"
+                            hasDistinctChildDir -> cleanChildDir
+                            else -> "Subagent · ${child.id.takeLast(8)}"
                         },
                         style = if (hasDistinctChildDir) {
                             MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr)
@@ -849,7 +947,7 @@ private fun SessionChildRow(
                         },
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
-                        overflow = if (hasDistinctChildDir) {
+                        overflow = if (hasDistinctChildDir && distinctChildMachine == null) {
                             TextOverflow.StartEllipsis
                         } else {
                             TextOverflow.Ellipsis
@@ -866,5 +964,64 @@ private fun SessionChildRow(
                 }
             }
         }
+    }
+}
+
+internal data class HubReachIssue(
+    val label: String,
+    val isError: Boolean,
+)
+
+internal fun formatHubReachIssue(reach: String?): HubReachIssue? = when (reach?.trim()?.lowercase(Locale.ROOT)) {
+    "unreachable" -> HubReachIssue(label = "Unreachable", isError = true)
+    "refused" -> HubReachIssue(label = "Refused", isError = true)
+    "needs_update" -> HubReachIssue(label = "Needs update", isError = false)
+    else -> null
+}
+
+internal fun formatSessionRowStateDescription(
+    selected: Boolean,
+    isUnread: Boolean,
+    isUnreadWithError: Boolean,
+    reachIssueLabel: String?,
+): String? {
+    if (!isUnread && reachIssueLabel == null) return null
+    return buildList {
+        add(if (selected) "Selected" else "Not selected")
+        if (isUnread) add("unread")
+        if (isUnread && isUnreadWithError) add("failed")
+        if (!reachIssueLabel.isNullOrBlank()) add(reachIssueLabel.lowercase(Locale.ROOT))
+    }.joinToString(", ")
+}
+
+@Composable
+private fun HubMachineReachBadge(
+    issue: HubReachIssue,
+    modifier: Modifier = Modifier,
+) {
+    val containerColor = if (issue.isError) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.tertiaryContainer
+    }
+    val contentColor = if (issue.isError) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onTertiaryContainer
+    }
+    Surface(
+        color = containerColor,
+        contentColor = contentColor,
+        shape = RoundedCornerShape(50),
+        modifier = modifier,
+    ) {
+        Text(
+            text = issue.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
     }
 }

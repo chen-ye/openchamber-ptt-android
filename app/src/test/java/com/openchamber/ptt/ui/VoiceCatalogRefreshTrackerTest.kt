@@ -1,6 +1,8 @@
 package com.openchamber.ptt.ui
 
+import com.openchamber.ptt.network.BridgeReadiness
 import com.openchamber.ptt.tts.TtsEngine
+import com.openchamber.ptt.tts.VoiceRole
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,5 +63,86 @@ class VoiceCatalogRefreshTrackerTest {
         assertFalse(shouldAutoLoadGeminiVoices(TtsEngine.GEMINI_BRIDGE, geminiVoicesEmpty = true, isLoadingGemini = true))
         assertFalse(shouldAutoLoadGeminiVoices(TtsEngine.ANDROID_SYSTEM, geminiVoicesEmpty = true, isLoadingGemini = false))
         assertFalse(shouldAutoLoadGeminiVoices(TtsEngine.MLKIT_GENAI, geminiVoicesEmpty = true, isLoadingGemini = false))
+        assertFalse(
+            shouldAutoLoadGeminiVoices(
+                TtsEngine.GEMINI_BRIDGE,
+                geminiVoicesEmpty = true,
+                isLoadingGemini = false,
+                ttsBridgeReadiness = BridgeReadiness.Unconfigured(),
+            ),
+        )
+        assertFalse(
+            shouldAutoLoadGeminiVoices(
+                TtsEngine.GEMINI_BRIDGE,
+                geminiVoicesEmpty = true,
+                isLoadingGemini = false,
+                ttsBridgeReadiness = BridgeReadiness.NotInstalled,
+            ),
+        )
+        assertFalse(
+            shouldAutoLoadGeminiVoices(
+                TtsEngine.GEMINI_BRIDGE,
+                geminiVoicesEmpty = true,
+                isLoadingGemini = false,
+                ttsBridgeReadiness = BridgeReadiness.Checking,
+            ),
+        )
+        assertTrue(
+            shouldAutoLoadGeminiVoices(
+                TtsEngine.GEMINI_BRIDGE,
+                geminiVoicesEmpty = true,
+                isLoadingGemini = false,
+                ttsBridgeReadiness = BridgeReadiness.Ready(),
+            ),
+        )
+    }
+
+    @Test
+    fun `shouldShowGeminiAutoRow hides Auto row for Operator and Cues when bridge is unavailable and no voices are cached`() {
+        assertFalse(
+            shouldShowGeminiAutoRow(
+                activeRole = VoiceRole.AGENT,
+                bridgeNoticePresent = false,
+                geminiVoicesEmpty = false,
+                query = "",
+                autoGeminiLabel = "Kore",
+            ),
+        )
+        assertFalse(
+            shouldShowGeminiAutoRow(
+                activeRole = VoiceRole.OPERATOR,
+                bridgeNoticePresent = true,
+                geminiVoicesEmpty = true,
+                query = "",
+                autoGeminiLabel = "Puck",
+            ),
+        )
+        assertFalse(
+            shouldShowGeminiAutoRow(
+                activeRole = VoiceRole.CUE,
+                bridgeNoticePresent = true,
+                geminiVoicesEmpty = true,
+                query = "",
+                autoGeminiLabel = "Zephyr",
+            ),
+        )
+        assertTrue(
+            shouldShowGeminiAutoRow(
+                activeRole = VoiceRole.OPERATOR,
+                bridgeNoticePresent = false,
+                geminiVoicesEmpty = true,
+                query = "",
+                autoGeminiLabel = "Puck",
+            ),
+        )
+        assertTrue(
+            shouldShowGeminiAutoRow(
+                activeRole = VoiceRole.CUE,
+                bridgeNoticePresent = true,
+                geminiVoicesEmpty = false,
+                query = "zeph",
+                autoGeminiLabel = "Zephyr",
+            ),
+        )
     }
 }

@@ -26,6 +26,19 @@ internal class SessionApiException(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
+internal data class HubNodeSummary(
+    val id: String,
+    val name: String,
+    val reach: String? = null,
+) {
+    val isReachIssue: Boolean
+        get() = reach != null && reach.lowercase() in REACH_ISSUE_VALUES
+
+    companion object {
+        private val REACH_ISSUE_VALUES = setOf("unreachable", "refused", "needs_update")
+    }
+}
+
 internal data class SessionSummary(
     val id: String,
     val title: String,
@@ -34,6 +47,10 @@ internal data class SessionSummary(
     val updatedAtMs: Long = 0L,
     val isUnread: Boolean = false,
     val isUnreadWithError: Boolean = false,
+    val nodeId: String? = null,
+    val machineName: String? = null,
+    val machineReach: String? = null,
+    val displayDirectory: String = directory,
 )
 
 internal data class ServerSessionsResult(
@@ -42,6 +59,14 @@ internal data class ServerSessionsResult(
     val roots: List<SessionRootNode> = buildSessionTree(sessions),
     val error: String? = null,
     val isUnauthorized: Boolean = false,
+    val nodes: List<HubNodeSummary> = emptyList(),
+)
+
+@Serializable
+internal data class HubNodeDto(
+    val id: String,
+    val name: String? = null,
+    val reach: String? = null,
 )
 
 @Serializable
@@ -81,6 +106,7 @@ internal data class SessionCursorDto(
 internal data class SessionsEnvelopeDto(
     val data: List<SessionDto> = emptyList(),
     val cursor: SessionCursorDto? = null,
+    val nodes: List<HubNodeDto> = emptyList(),
 )
 
 internal class SessionRepository(
@@ -100,11 +126,16 @@ internal class SessionRepository(
                     )
                 } else {
                     try {
-                        val (sessions, roots) = listSessionsWithTree(
+                        val fetched = listSessionsWithMetadata(
                             serverUrl = server.serverUrl,
                             directory = null,
                         )
-                        ServerSessionsResult(server = server, sessions = sessions, roots = roots)
+                        ServerSessionsResult(
+                            server = server,
+                            sessions = fetched.sessions,
+                            roots = fetched.roots,
+                            nodes = fetched.nodes,
+                        )
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (e: SessionApiException) {
@@ -128,20 +159,27 @@ internal class SessionRepository(
         }.awaitAll()
     }
 
+    private data class SessionsFetchResult(
+        val sessions: List<SessionSummary>,
+        val roots: List<SessionRootNode>,
+        val nodes: List<HubNodeSummary>,
+    )
+
     suspend fun listSessions(
         serverUrl: String,
         directory: String? = null,
-    ): List<SessionSummary> = listSessionsWithTree(serverUrl, directory).first
+    ): List<SessionSummary> = listSessionsWithMetadata(serverUrl, directory).sessions
 
-    private suspend fun listSessionsWithTree(
+    private suspend fun listSessionsWithMetadata(
         serverUrl: String,
         directory: String? = null,
-    ): Pair<List<SessionSummary>, List<SessionRootNode>> {
+    ): SessionsFetchResult {
         val baseUrl = OpenChamberHttp.normalizeBaseUrl(serverUrl)
         val collected = mutableListOf<SessionSummary>()
         val archivedIds = HashSet<String>()
         val seenCursors = HashSet<String>()
         val seenRawIds = HashSet<String>()
+        val nodesById = LinkedHashMap<String, HubNodeSummary>()
         var cursor: String? = null
         var page = 0
 
@@ -186,6 +224,12 @@ internal class SessionRepository(
                 } catch (e: Exception) {
                     throw SessionApiException(statusCode, "Invalid sessions JSON payload: ${e.message}", e)
                 }
+                for (nodeDto in envelope.nodes) {
+                    val cleanId = nodeDto.id.trim().takeIf { it.isNotEmpty() } ?: continue
+                    val cleanName = nodeDto.name?.trim()?.takeIf { it.isNotEmpty() } ?: cleanId
+                    val cleanReach = nodeDto.reach?.trim()?.takeIf { it.isNotEmpty() }
+                    nodesById[cleanId] = HubNodeSummary(id = cleanId, name = cleanName, reach = cleanReach)
+                }
                 if (envelope.data.isEmpty()) {
                     null
                 } else {
@@ -203,7 +247,7 @@ internal class SessionRepository(
                             pageArchived.add(dto.id)
                             continue
                         }
-                        pageActive.add(toSessionSummary(dto, isArchived = false))
+                        pageActive.add(toSessionSummary(dto, isArchived = false, nodesById = nodesById))
                     }
                     Triple(newRawCount, pageActive to pageArchived, envelope.cursor?.next?.takeIf { it.isNotBlank() })
                 }
@@ -223,17 +267,30 @@ internal class SessionRepository(
         }
 
         return withContext(Dispatchers.Default) {
-            val activeById = collected.associateBy { it.id }
-            val filtered = if (archivedIds.isEmpty()) {
+            val enriched = if (nodesById.isEmpty()) {
                 collected
             } else {
-                collected.filterNot { summary ->
+                collected.map { summary ->
+                    val nid = summary.nodeId ?: return@map summary
+                    val node = nodesById[nid] ?: return@map summary
+                    if (summary.machineName == node.name && summary.machineReach == node.reach) {
+                        summary
+                    } else {
+                        summary.copy(machineName = node.name, machineReach = node.reach)
+                    }
+                }
+            }
+            val activeById = enriched.associateBy { it.id }
+            val filtered = if (archivedIds.isEmpty()) {
+                enriched
+            } else {
+                enriched.filterNot { summary ->
                     hasArchivedAncestor(summary.parentId, archivedIds, activeById)
                 }
             }
             val sorted = filtered.sortedByDescending { it.updatedAtMs }
             val roots = buildSessionTree(sorted)
-            sorted to roots
+            SessionsFetchResult(sessions = sorted, roots = roots, nodes = nodesById.values.toList())
         }
     }
 
@@ -253,7 +310,11 @@ internal class SessionRepository(
         return false
     }
 
-    private fun toSessionSummary(dto: SessionDto, isArchived: Boolean): SessionSummary {
+    private fun toSessionSummary(
+        dto: SessionDto,
+        isArchived: Boolean,
+        nodesById: Map<String, HubNodeSummary> = emptyMap(),
+    ): SessionSummary {
         val resolvedDir = (dto.location?.directory ?: dto.directory)?.trim().orEmpty()
         val resolvedTitle = dto.title?.takeIf { it.isNotBlank() } ?: dto.id
         val parentId = dto.parentID?.trim()?.takeIf { it.isNotEmpty() }
@@ -270,6 +331,8 @@ internal class SessionRepository(
         val isUnread = canBeUnread && (hasUnseenTurn || hasUnreadMark)
         val isUnreadWithError = canBeUnread && hasUnseenTurn && dto.outcome == "failed"
 
+        val parsedHub = parseHubDirectory(resolvedDir, nodesById)
+
         return SessionSummary(
             id = dto.id,
             title = resolvedTitle,
@@ -278,6 +341,33 @@ internal class SessionRepository(
             updatedAtMs = updatedAtMs,
             isUnread = isUnread,
             isUnreadWithError = isUnreadWithError,
+            nodeId = parsedHub?.nodeId,
+            machineName = parsedHub?.machineName,
+            machineReach = parsedHub?.machineReach,
+            displayDirectory = parsedHub?.displayDirectory ?: resolvedDir,
+        )
+    }
+
+    private data class ParsedHubDirectory(
+        val nodeId: String,
+        val machineName: String,
+        val machineReach: String?,
+        val displayDirectory: String,
+    )
+
+    private fun parseHubDirectory(
+        rawDirectory: String,
+        nodesById: Map<String, HubNodeSummary>,
+    ): ParsedHubDirectory? {
+        val match = HUB_NODE_DIR_REGEX.matchEntire(rawDirectory) ?: return null
+        val nodeId = match.groupValues[1].takeIf { it.isNotEmpty() } ?: return null
+        val strippedPath = match.groupValues[2].ifEmpty { "/" }
+        val node = nodesById[nodeId]
+        return ParsedHubDirectory(
+            nodeId = nodeId,
+            machineName = node?.name ?: nodeId,
+            machineReach = node?.reach,
+            displayDirectory = strippedPath,
         )
     }
 
@@ -297,6 +387,7 @@ internal class SessionRepository(
     companion object {
         private const val PAGE_LIMIT = 500
         private const val MAX_PAGES = 20
+        private val HUB_NODE_DIR_REGEX = Regex("^/nodes/([^/]+)(/.*)?$")
 
         private val DefaultJson = Json {
             ignoreUnknownKeys = true

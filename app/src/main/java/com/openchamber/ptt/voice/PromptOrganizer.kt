@@ -186,11 +186,12 @@ class PromptOrganizer(
         val startedMs = clockMs()
         val baseUrl = OpenChamberHttp.normalizeBaseUrl(serverUrl)
         val body = json.encodeToString(SmallModelRequest(prompt = prompt, system = systemPrompt))
-        val request = Request.Builder()
-            .url("$baseUrl${OpenChamberHttp.SMALL_MODEL_GENERATE_PATH}")
-            .post(body.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", "application/json")
-            .build()
+        val request = OpenChamberHttp.omitDirectoryHeaders(
+            Request.Builder()
+                .url("$baseUrl${OpenChamberHttp.SMALL_MODEL_GENERATE_PATH}")
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json"),
+        ).build()
 
         return try {
             val (statusCode, responseBody) = OpenChamberHttp.executeText(client, request)

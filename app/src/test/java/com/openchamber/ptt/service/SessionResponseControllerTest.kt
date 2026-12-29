@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -219,6 +220,7 @@ class SessionResponseControllerTest {
                 }
                 val collector = async(Dispatchers.IO) {
                     ctrl.observeEventsForActiveTurn(baseUrl, "ses_1") { activeTurnReady.countDown() }
+                        .filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                         .take(1)
                         .toList()
                 }
@@ -760,7 +762,9 @@ class SessionResponseControllerTest {
                 val collected = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
                         readyCalled.countDown()
-                    }.take(1).toList()
+                    }.filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
+                        .take(1)
+                        .toList()
                 }
                 assertTrue(readyCalled.await(3, TimeUnit.SECONDS))
                 wsSocketRef.get()!!.send("""{"type":"event","eventId":"e9","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
@@ -1352,7 +1356,8 @@ class SessionResponseControllerTest {
                 // Start GET #1 ("arm") with fetchLiveSeq == 0
                 val ready = CountDownLatch(1)
                 val eventObserved = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { ready.countDown() }.first()
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { ready.countDown() }
+                        .first { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                 }
                 assertTrue(ready.await(3, TimeUnit.SECONDS))
 
@@ -1898,6 +1903,7 @@ class SessionResponseControllerTest {
                 val readyFence = CountDownLatch(1)
                 val threeCompleted = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
+                        .filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                         .take(3)
                         .toList()
                 }
@@ -2249,6 +2255,219 @@ class SessionResponseControllerTest {
                 controller.onUserBargeIn(audibleMsOverride = 1_600L)
                 assertEquals("a2", store.getReplyCursor(session.sessionKey)?.lastHeardMessageId)
                 assertTrue(controller.feedState.value.unreadQueue.isEmpty())
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `observeEventsForActiveTurn emits StreamDisconnected and does not invoke stale onReady after armed WS drops`() =
+        runBlocking {
+            val wsSocketRef = AtomicReference<WebSocket?>(null)
+            val wsReadyLatch = CountDownLatch(1)
+            val wsAttempts = AtomicInteger(0)
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/api/global/event/ws" -> {
+                        if (wsAttempts.getAndIncrement() == 0) {
+                            MockResponse().withWebSocketUpgrade(
+                                object : WebSocketListener() {
+                                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                                        wsSocketRef.set(webSocket)
+                                        webSocket.send("""{"type":"ready","scope":"global"}""")
+                                        wsReadyLatch.countDown()
+                                    }
+                                },
+                            )
+                        } else {
+                            // Keep subsequent reconnects failing so socket stays disconnected
+                            MockResponse().setResponseCode(503).setBody("down")
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val (_, _, controller) = createController(
+                    scope = scope,
+                    baseUrl = baseUrl,
+                    stateProvider = { PttState.ARMED_IDLE },
+                )
+                controller.setArmed(true)
+                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+
+                // First confirm armed stream is live
+                val initialReady = CountDownLatch(1)
+                val firstEvent = async(Dispatchers.IO) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
+                        initialReady.countDown()
+                    }.first()
+                }
+                assertEquals(TurnEvent.StreamConnected, firstEvent.await())
+                assertTrue(initialReady.await(3, TimeUnit.SECONDS))
+
+                // Drop the armed socket and wait briefly for StreamDisconnected propagation
+                val dropped = CountDownLatch(1)
+                val dropWatch = async(Dispatchers.IO) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") {}
+                        .first { it === TurnEvent.StreamDisconnected }
+                    dropped.countDown()
+                }
+                wsSocketRef.get()!!.close(1011, "drop")
+                assertTrue(dropped.await(3, TimeUnit.SECONDS))
+                dropWatch.await()
+
+                // New subscriber while disconnected MUST observe StreamDisconnected and MUST NOT get stale onReady()
+                val staleReadyCalled = AtomicInteger(0)
+                val postDropEvent = async(Dispatchers.IO) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
+                        staleReadyCalled.incrementAndGet()
+                    }.first()
+                }
+                assertEquals(TurnEvent.StreamDisconnected, postDropEvent.await())
+                assertEquals(0, staleReadyCalled.get())
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `spoken summary memory fast path, async disk hydration, non-clobber on mode or focus switch, and lock-free refresh`() =
+        runBlocking {
+            val messagesPath = "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}"
+            val body = """
+                {
+                  "data": [
+                    {"id":"idle_2","type":"idle","outcome":"succeeded","time":{"created":500}},
+                    {"id":"a2","type":"assistant","finish":"stop","time":{"created":450,"completed":480},"content":[{"type":"text","text":"RAW_A2"}]},
+                    {"id":"u2","type":"user","time":{"created":400},"text":"Two"},
+                    {"id":"idle_1","type":"idle","outcome":"succeeded","time":{"created":300}},
+                    {"id":"a1","type":"assistant","finish":"stop","time":{"created":200,"completed":250},"content":[{"type":"text","text":"RAW_A1"}]},
+                    {"id":"u1","type":"user","time":{"created":100},"text":"One"}
+                  ],
+                  "cursor":{}
+                }
+            """.trimIndent()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    messagesPath -> MockResponse().setResponseCode(200).setBody(body)
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val memCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+                val diskLookups = CopyOnWriteArrayList<String>()
+                val diskGate = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+                val diskEntered = java.util.concurrent.atomic.AtomicReference<CountDownLatch?>(null)
+                val store = TokenStore(InMemoryPrefs())
+                val srv = store.upsertServer(baseUrl, label = "Local", token = "tok_test", makeActive = true)
+                val pinned = PinnedSession("ses_1", "/repo", "Main")
+                store.updatePinnedSession(srv.id, pinned)
+                val session = BoundServerSession(srv.id, baseUrl, pinned, TokenStore.sessionKeyFor(srv.id, pinned))
+                val http = OpenChamberHttp.createClient(
+                    tokenForUrlProvider = { url -> store.getTokenForUrl(url) },
+                    directoryForUrlProvider = { url -> store.getDirectoryForUrl(url) },
+                )
+                val controller = SessionResponseController(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = SessionClient(http),
+                    eventStreamClient = EventStreamClient(http, initialReconnectDelayMs = 10L, maxReconnectDelayMs = 50L),
+                    currentState = { PttState.ARMED_IDLE },
+                    lookupCachedSpokenSummaryInMemory = { raw -> memCache[raw] },
+                    lookupCachedSpokenSummary = { raw ->
+                        diskLookups += raw
+                        diskEntered.get()?.countDown()
+                        diskGate.get()?.await(3, TimeUnit.SECONDS)
+                        when (raw) {
+                            "RAW_A1" -> "DISK_SUMMARY_A1"
+                            "RAW_A2" -> "DISK_SUMMARY_A2"
+                            else -> null
+                        }
+                    },
+                )
+                controller.bindSession(session, forceClear = true)
+                store.saveReplyCursor(
+                    session.sessionKey,
+                    SessionReplyCursor(armedBaselineMessageId = SessionTurnProjection.SESSION_START_BASELINE, updatedAtMs = 1L),
+                )
+
+                // 1) Memory hit skips disk lookup completely (a1 is focused first since both a1/a2 are unread)
+                memCache["RAW_A1"] = "MEM_SUMMARY_A1"
+                controller.syncSessionTurns("mem_hit")
+                assertEquals("a1", controller.feedState.value.focusedResponse?.messageId)
+                assertEquals("MEM_SUMMARY_A1", controller.feedState.value.spokenSummary?.text)
+                assertTrue(diskLookups.isEmpty())
+
+                // 2) Memory miss on a2 triggers async disk hydration and focus switch blocks stale clobber
+                val a2Entered = CountDownLatch(1)
+                val a2Release = CountDownLatch(1)
+                diskEntered.set(a2Entered)
+                diskGate.set(a2Release)
+                controller.selectResponse("a2")
+                assertTrue(a2Entered.await(3, TimeUnit.SECONDS))
+                // Switch focus back to a1 before a2's disk read returns
+                controller.selectResponse("a1")
+                a2Release.countDown()
+                kotlinx.coroutines.delay(50L)
+                assertEquals("a1", controller.feedState.value.focusedResponse?.messageId)
+                assertEquals("MEM_SUMMARY_A1", controller.feedState.value.spokenSummary?.text)
+
+                // 3) Mode/config refresh clears summary when memory misses and does NOT hold stateLock during disk I/O
+                memCache.clear()
+                val refreshEntered = CountDownLatch(1)
+                val refreshRelease = CountDownLatch(1)
+                diskEntered.set(refreshEntered)
+                diskGate.set(refreshRelease)
+                val refreshJob = async(Dispatchers.IO) {
+                    controller.refreshFocusedSpokenSummaryFromCache()
+                }
+                assertTrue(refreshEntered.await(3, TimeUnit.SECONDS))
+                // Main-thread selectResponse MUST succeed immediately without blocking on stateLock!
+                val selectCompleted = CountDownLatch(1)
+                val selectJob = async(Dispatchers.Default) {
+                    controller.selectResponse("a2")
+                    selectCompleted.countDown()
+                }
+                assertTrue("selectResponse must not block while disk lookup runs", selectCompleted.await(1, TimeUnit.SECONDS))
+                selectJob.await()
+                refreshRelease.countDown()
+                refreshJob.await()
+                // Stale refresh result for a1 must NOT clobber current focus a2
+                assertEquals("a2", controller.feedState.value.focusedResponse?.messageId)
+                assertTrue(controller.feedState.value.spokenSummary?.messageId != "a1")
+
+                // 4) recordSpokenSummary advances epoch so in-flight disk hydration cannot overwrite it
+                val lateEntered = CountDownLatch(1)
+                val lateRelease = CountDownLatch(1)
+                diskEntered.set(lateEntered)
+                diskGate.set(lateRelease)
+                controller.selectResponse("a1")
+                assertTrue(lateEntered.await(3, TimeUnit.SECONDS))
+                controller.recordSpokenSummary("a1", "FRESH_LIVE_SUMMARY_A1")
+                lateRelease.countDown()
+                kotlinx.coroutines.delay(50L)
+                assertEquals("FRESH_LIVE_SUMMARY_A1", controller.feedState.value.spokenSummary?.text)
+
+                // 5) Clean memory miss -> async disk hydration populates spokenSummary
+                diskEntered.set(null)
+                diskGate.set(null)
+                controller.selectResponse("a2")
+                val deadline = System.currentTimeMillis() + 2_000L
+                while (controller.feedState.value.spokenSummary?.text != "DISK_SUMMARY_A2" &&
+                    System.currentTimeMillis() < deadline
+                ) {
+                    kotlinx.coroutines.delay(10L)
+                }
+                assertEquals("a2", controller.feedState.value.spokenSummary?.messageId)
+                assertEquals("DISK_SUMMARY_A2", controller.feedState.value.spokenSummary?.text)
             } finally {
                 scope.cancel()
             }

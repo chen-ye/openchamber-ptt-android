@@ -31,7 +31,7 @@ class OpenChamberHttpTest {
     }
 
     @Test
-    fun `websocket handshake includes Bearer, directory headers, and canonical Origin`() {
+    fun `websocket handshake includes Bearer and canonical Origin and omits implicit directory headers`() {
         val openLatch = CountDownLatch(1)
         val clientClosedLatch = CountDownLatch(1)
         val serverClosedLatch = CountDownLatch(1)
@@ -56,13 +56,13 @@ class OpenChamberHttpTest {
         val baseClient = OkHttpClient.Builder().build()
         val client = OpenChamberHttp.createClient(
             tokenProvider = { "oc_client_ws_token" },
-            directoryProvider = { "/workspace/openchamber" },
+            directoryProvider = { "/nodes/abcdef012345/home/user/repo" },
             baseClient = baseClient,
         )
 
-        val wsUrl = server.url("/ws/ptt").toString().replaceFirst("http://", "ws://")
-        val requestWithSpoofedOrigin = Request.Builder()
-            .url(wsUrl)
+        val wsUrl = server.url("/api/dictation/ws").toString().replaceFirst("http://", "ws://")
+        val requestWithSpoofedOrigin = OpenChamberHttp.buildWebSocketRequest(wsUrl)
+            .newBuilder()
             .header("Origin", "https://evil.example")
             .build()
 
@@ -88,8 +88,8 @@ class OpenChamberHttpTest {
 
             val recorded = server.takeRequest()
             assertEquals("Bearer oc_client_ws_token", recorded.getHeader("Authorization"))
-            assertEquals("%2Fworkspace%2Fopenchamber", recorded.getHeader("x-opencode-directory"))
-            assertEquals("uri", recorded.getHeader("x-opencode-directory-encoding"))
+            assertNull(recorded.getHeader("x-opencode-directory"))
+            assertNull(recorded.getHeader("x-opencode-directory-encoding"))
             assertEquals("http://${server.hostName}:${server.port}", recorded.getHeader("Origin"))
 
             ws.close(1000, "done")
@@ -99,6 +99,60 @@ class OpenChamberHttpTest {
             ws.cancel()
             client.dispatcher.executorService.shutdown()
             client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `explicit buildWebSocketRequest directory attaches directory headers`() {
+        val req = OpenChamberHttp.buildWebSocketRequest(
+            url = "ws://example.com:8080/api/custom/ws",
+            directory = "/workspace/openchamber",
+        )
+        assertEquals("%2Fworkspace%2Fopenchamber", req.header(OpenChamberHttp.HEADER_DIRECTORY))
+        assertEquals("uri", req.header(OpenChamberHttp.HEADER_DIRECTORY_ENCODING))
+        assertEquals("http://example.com:8080", req.header(OpenChamberHttp.HEADER_ORIGIN))
+    }
+
+    @Test
+    fun `implicit directory header injection applies only to session-scoped paths`() {
+        val hostPaths = listOf(
+            "/api/session",
+            "/api/session?limit=500",
+            "/api/guests/gemini-tts-bridge/service/request",
+            "/api/guests/gemini-decisions-bridge/service/request",
+            "/api/tts/speak",
+            "/api/dictation/tts/speak",
+            "/api/small-model/generate",
+            "/api/health",
+        )
+        for (path in hostPaths) {
+            server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+        }
+        server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+
+        val client = OpenChamberHttp.createClient(
+            tokenForUrlProvider = { "tok_hub" },
+            directoryForUrlProvider = { "/nodes/abcdef012345/home/user/repo" },
+        )
+
+        for (path in hostPaths) {
+            client.newCall(Request.Builder().url(server.url(path)).get().build()).execute().close()
+            val req = server.takeRequest()
+            assertEquals("Bearer tok_hub", req.getHeader("Authorization"))
+            assertNull("Expected no directory header on $path", req.getHeader("x-opencode-directory"))
+            assertNull("Expected no directory encoding header on $path", req.getHeader("x-opencode-directory-encoding"))
+        }
+
+        // Session-scoped paths DO receive implicit directory injection
+        for (path in listOf("/api/session/ses_123", "/api/session/ses_123/message?limit=50")) {
+            client.newCall(Request.Builder().url(server.url(path)).get().build()).execute().close()
+            val req = server.takeRequest()
+            assertEquals(
+                "%2Fnodes%2Fabcdef012345%2Fhome%2Fuser%2Frepo",
+                req.getHeader("x-opencode-directory"),
+            )
+            assertEquals("uri", req.getHeader("x-opencode-directory-encoding"))
         }
     }
 
@@ -140,8 +194,8 @@ class OpenChamberHttpTest {
             server.enqueue(MockResponse().setResponseCode(200).setBody("okA"))
             serverB.enqueue(MockResponse().setResponseCode(200).setBody("okB"))
 
-            val urlA = server.url("/api/session").toString()
-            val urlB = serverB.url("/auth/session").toString()
+            val urlA = server.url("/api/session/ses_a/message").toString()
+            val urlB = serverB.url("/api/session/ses_b/message").toString()
             val client = OpenChamberHttp.createClient(
                 tokenProvider = { "active_token_should_not_leak" },
                 directoryProvider = { "/active/dir/should_not_leak" },
@@ -175,7 +229,7 @@ class OpenChamberHttpTest {
         )
 
         val request = OpenChamberHttp.omitDirectoryHeaders(
-            Request.Builder().url(server.url("/api/session")).get(),
+            Request.Builder().url(server.url("/api/session/ses_123/message")).get(),
         ).build()
         client.newCall(request).execute().close()
 

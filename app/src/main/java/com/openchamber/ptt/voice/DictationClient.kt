@@ -57,6 +57,7 @@ class DictationClient(
     private val json: Json = DefaultJson,
     private val readyTimeoutMs: Long = DEFAULT_READY_TIMEOUT_MS,
     private val defaultFinalTimeoutMs: Long = DEFAULT_FINAL_TIMEOUT_MS,
+    private val maxClientFinalTimeoutMs: Long = MAX_CLIENT_FINAL_TIMEOUT_MS,
 ) {
     suspend fun startSession(
         serverUrl: String,
@@ -76,6 +77,7 @@ class DictationClient(
             finalDeferred = finalDeferred,
             finishAcceptedDeferred = finishAcceptedDeferred,
             defaultFinalTimeoutMs = defaultFinalTimeoutMs,
+            maxClientFinalTimeoutMs = maxClientFinalTimeoutMs,
         )
 
         val listener = object : WebSocketListener() {
@@ -242,6 +244,7 @@ class DictationClient(
         private val finalDeferred: CompletableDeferred<String>,
         private val finishAcceptedDeferred: CompletableDeferred<Long>,
         private val defaultFinalTimeoutMs: Long,
+        private val maxClientFinalTimeoutMs: Long,
     ) : DictationSession {
         private val lock = Any()
 
@@ -358,7 +361,9 @@ class DictationClient(
         }
 
         private suspend fun awaitFinalWithAdaptiveTimeout(): String = withContext(Dispatchers.IO) {
-            var deadlineMs = System.currentTimeMillis() + defaultFinalTimeoutMs
+            val startedMs = System.currentTimeMillis()
+            val hardCapDeadlineMs = startedMs + maxClientFinalTimeoutMs
+            var deadlineMs = minOf(startedMs + defaultFinalTimeoutMs, hardCapDeadlineMs)
             var acceptedHandled = false
 
             while (true) {
@@ -375,7 +380,7 @@ class DictationClient(
                                 acceptedHandled = true
                                 val serverDeadline = System.currentTimeMillis() +
                                     max(defaultFinalTimeoutMs, serverTimeoutMs + SERVER_TIMEOUT_GRACE_MS)
-                                deadlineMs = max(deadlineMs, serverDeadline)
+                                deadlineMs = minOf(max(deadlineMs, serverDeadline), hardCapDeadlineMs)
                                 null
                             }
                         }
@@ -453,6 +458,7 @@ class DictationClient(
     companion object {
         const val DICTATION_WS_PATH = "/api/dictation/ws"
         const val PCM_16K_16BIT_FORMAT = "audio/pcm;rate=16000;bits=16"
+        const val MAX_CLIENT_FINAL_TIMEOUT_MS = 30_000L
         private const val DEFAULT_READY_TIMEOUT_MS = 10_000L
         private const val DEFAULT_FINAL_TIMEOUT_MS = 15_000L
         private const val SERVER_TIMEOUT_GRACE_MS = 5_000L

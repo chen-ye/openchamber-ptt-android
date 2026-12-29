@@ -138,7 +138,7 @@ class SessionRepositoryTest {
 
         val directoryScopedHttpClient = OpenChamberHttp.createClient(
             tokenForUrlProvider = { "tok_shared" },
-            directoryForUrlProvider = { "/repo/pinned" },
+            directoryForUrlProvider = { "/nodes/abcdef012345/repo/pinned" },
         )
 
         val baseUrl = server.url("/").toString().trimEnd('/')
@@ -152,7 +152,7 @@ class SessionRepositoryTest {
                     label = "Server 1",
                     serverUrl = baseUrl,
                     token = "tok_shared",
-                    lastPinnedSession = PinnedSession("ses_1", "/repo/pinned", "Pinned"),
+                    lastPinnedSession = PinnedSession("ses_1", "/nodes/abcdef012345/repo/pinned", "Pinned"),
                 ),
             ),
         )
@@ -164,14 +164,84 @@ class SessionRepositoryTest {
         val normalReq = server.takeRequest()
         assertEquals("/api/health", normalReq.path)
         assertEquals("Bearer tok_shared", normalReq.getHeader("Authorization"))
-        assertEquals("%2Frepo%2Fpinned", normalReq.getHeader("x-opencode-directory"))
-        assertEquals("uri", normalReq.getHeader("x-opencode-directory-encoding"))
+        assertNull(normalReq.getHeader("x-opencode-directory"))
+        assertNull(normalReq.getHeader("x-opencode-directory-encoding"))
 
         val sessionReq = server.takeRequest()
         assertEquals("/api/session?limit=500", sessionReq.path)
         assertEquals("Bearer tok_shared", sessionReq.getHeader("Authorization"))
         assertNull(sessionReq.getHeader("x-opencode-directory"))
         assertNull(sessionReq.getHeader("x-opencode-directory-encoding"))
+    }
+
+    @Test
+    fun `listAllServerSessions parses Hub nodes metadata and strips node prefix for display while preserving raw directory`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "nodes": [
+                        { "id": "abcdef012345", "name": "dev-box", "reach": "connected" },
+                        { "id": "deadbeef1234", "name": "lab-rig", "reach": "unreachable" }
+                      ],
+                      "data": [
+                        {
+                          "id": "ses_local",
+                          "title": "Local Session",
+                          "location": { "directory": "/home/cye/app" },
+                          "time": { "updated": 300 }
+                        },
+                        {
+                          "id": "ses_remote_ok",
+                          "title": "Remote Dev",
+                          "location": { "directory": "/nodes/abcdef012345/home/dev/repo" },
+                          "time": { "updated": 200 }
+                        },
+                        {
+                          "id": "ses_remote_down",
+                          "title": "Lab Offline",
+                          "location": { "directory": "/nodes/deadbeef1234/srv/lab" },
+                          "time": { "updated": 100 }
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val repository = SessionRepository(httpClient = OpenChamberHttp.createClient(tokenProvider = { "tok" }))
+        val results = repository.listAllServerSessions(
+            listOf(ServerProfile(id = "hub", label = "Hub", serverUrl = baseUrl, token = "tok")),
+        )
+
+        assertEquals(2, results[0].nodes.size)
+        val byId = results[0].sessions.associateBy { it.id }
+
+        val local = byId.getValue("ses_local")
+        assertNull(local.nodeId)
+        assertNull(local.machineName)
+        assertNull(local.machineReach)
+        assertEquals("/home/cye/app", local.displayDirectory)
+
+        val remoteOk = byId.getValue("ses_remote_ok")
+        assertEquals("abcdef012345", remoteOk.nodeId)
+        assertEquals("dev-box", remoteOk.machineName)
+        assertEquals("connected", remoteOk.machineReach)
+        assertEquals("/nodes/abcdef012345/home/dev/repo", remoteOk.directory)
+        assertEquals("/home/dev/repo", remoteOk.displayDirectory)
+
+        val remoteDown = byId.getValue("ses_remote_down")
+        assertEquals("deadbeef1234", remoteDown.nodeId)
+        assertEquals("lab-rig", remoteDown.machineName)
+        assertEquals("unreachable", remoteDown.machineReach)
+        assertEquals("/nodes/deadbeef1234/srv/lab", remoteDown.directory)
+        assertEquals("/srv/lab", remoteDown.displayDirectory)
+        assertTrue(results[0].nodes[1].isReachIssue)
+        assertFalse(results[0].nodes[0].isReachIssue)
     }
 
     @Test

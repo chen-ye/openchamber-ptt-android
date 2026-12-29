@@ -69,6 +69,8 @@ internal class SessionResponseController(
     private val lookupCachedSpokenSummary: ((String) -> String?)? = null,
     private val clockElapsedMs: () -> Long = { defaultElapsedMs() },
     private val onUnauthorized: ((serverId: String) -> Unit)? = null,
+    private val lookupCachedSpokenSummaryInMemory: ((String) -> String?)? = null,
+    private val onStreamConnected: (() -> Unit)? = null,
 ) {
     private sealed interface ActiveSpeechProgress {
         val messageId: String
@@ -107,10 +109,14 @@ internal class SessionResponseController(
 
     private var armedStreamJob: Job? = null
     private var armedStreamReady: CompletableDeferred<Unit>? = null
+    private var isStreamConnected: Boolean = false
     private var streamServerUrl: String? = null
     private var streamSessionId: String? = null
 
     private var activeSyncLoopToken: Any? = null
+    private val hydrationLock = Any()
+    private var spokenSummaryHydrationJob: Job? = null
+    private var summaryHydrationEpoch: Long = 0L
     private var resyncRequested: Boolean = false
     private var pendingTriggerAutoSpeak: Boolean = false
     private var pendingForceFocusLatest: Boolean = false
@@ -123,6 +129,7 @@ internal class SessionResponseController(
         var newStreamJob: Job? = null
         var oldWaiters: List<CompletableDeferred<Result<ResponseFeedState>>> = emptyList()
         var notifyFeed: ResponseFeedState? = null
+        var pendingHydration: PendingSummaryHydration? = null
 
         synchronized(stateLock) {
             if (session == null) {
@@ -185,7 +192,9 @@ internal class SessionResponseController(
                                 .map { it.messageId },
                         )
                         initialSyncDoneForSession = true
-                        hydrateFocusedSpokenSummaryLocked(projected)
+                        val hydrated = hydrateFocusedSpokenSummaryLocked(projected)
+                        pendingHydration = hydrated.second
+                        hydrated.first
                     } else {
                         ResponseFeedState()
                     }
@@ -206,6 +215,7 @@ internal class SessionResponseController(
         val switchedFeed = notifyFeed ?: _feedState.value
         oldWaiters.forEach { it.complete(Result.success(switchedFeed)) }
         notifyFeed?.let(onFeedUpdated)
+        pendingHydration?.let(::launchAsyncSpokenSummaryHydration)
     }
 
     fun setArmed(armed: Boolean) {
@@ -266,15 +276,15 @@ internal class SessionResponseController(
         sessionId: String,
         onReady: () -> Unit,
     ): Flow<TurnEvent> {
-        val readySignal = synchronized(stateLock) {
+        val (readySignal, currentlyConnected) = synchronized(stateLock) {
             if (armed &&
                 armedStreamJob?.isActive == true &&
                 streamServerUrl == serverUrl &&
                 streamSessionId == sessionId
             ) {
-                armedStreamReady
+                armedStreamReady to isStreamConnected
             } else {
-                null
+                null to false
             }
         }
         if (readySignal == null) {
@@ -285,19 +295,45 @@ internal class SessionResponseController(
             )
         }
         return channelFlow {
+            val readyReported = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun reportReadyOnce() {
+                if (readyReported.compareAndSet(false, true)) {
+                    onReady()
+                }
+            }
             val collector = launch(start = CoroutineStart.UNDISPATCHED) {
                 activeTurnEvents.collect { event ->
                     send(event)
+                    if (event === TurnEvent.StreamConnected) {
+                        reportReadyOnce()
+                    }
                 }
             }
-            if (readySignal.isCompleted) {
-                if (!readySignal.isCancelled) {
-                    onReady()
+            send(if (currentlyConnected) TurnEvent.StreamConnected else TurnEvent.StreamDisconnected)
+            if (currentlyConnected) {
+                if (readySignal.isCompleted) {
+                    if (!readySignal.isCancelled) {
+                        reportReadyOnce()
+                    }
+                } else {
+                    try {
+                        readySignal.await()
+                        val stillConnected = synchronized(stateLock) { isStreamConnected }
+                        if (stillConnected) {
+                            reportReadyOnce()
+                        }
+                    } catch (ce: CancellationException) {
+                        if (!currentCoroutineContext().isActive) throw ce
+                    }
                 }
-            } else {
+            } else if (!readySignal.isCompleted) {
+                // Initial handshake is still in flight; await it without firing on a stale post-drop signal.
                 try {
                     readySignal.await()
-                    onReady()
+                    val nowConnected = synchronized(stateLock) { isStreamConnected }
+                    if (nowConnected) {
+                        reportReadyOnce()
+                    }
                 } catch (ce: CancellationException) {
                     if (!currentCoroutineContext().isActive) throw ce
                 }
@@ -685,6 +721,8 @@ internal class SessionResponseController(
         if (cleaned.isEmpty()) return
         var notifyFeed: ResponseFeedState? = null
         synchronized(stateLock) {
+            summaryHydrationEpoch += 1L
+            cancelSpokenSummaryHydrationLocked()
             val cur = _feedState.value
             val updated = cur.copy(
                 spokenSummary = SpokenSummaryState(messageId = messageId, text = cleaned),
@@ -716,6 +754,7 @@ internal class SessionResponseController(
 
     fun selectResponse(messageId: String) {
         var notifyFeed: ResponseFeedState? = null
+        var pendingHydration: PendingSummaryHydration? = null
         synchronized(stateLock) {
             val cur = _feedState.value
             val inspectable = cur.inspectableResponses
@@ -723,18 +762,21 @@ internal class SessionResponseController(
             if (idx < 0) return
             lastInterruptedMessageId = null
             userNavigatedFocus = !(cur.unreadQueue.isEmpty() && idx == inspectable.lastIndex)
-            val updated = hydrateFocusedSpokenSummaryLocked(cur.copy(focusedMessageId = messageId))
+            val (updated, miss) = hydrateFocusedSpokenSummaryLocked(cur.copy(focusedMessageId = messageId))
+            pendingHydration = miss
             if (updated != cur) {
                 _feedState.value = updated
                 notifyFeed = updated
             }
         }
         notifyFeed?.let(onFeedUpdated)
+        pendingHydration?.let(::launchAsyncSpokenSummaryHydration)
     }
 
     fun stepResponse(delta: Int) {
         if (delta == 0) return
         var notifyFeed: ResponseFeedState? = null
+        var pendingHydration: PendingSummaryHydration? = null
         synchronized(stateLock) {
             val cur = _feedState.value
             val inspectable = cur.inspectableResponses
@@ -747,32 +789,75 @@ internal class SessionResponseController(
             val targetId = inspectable[targetIdx].messageId
             lastInterruptedMessageId = null
             userNavigatedFocus = !(cur.unreadQueue.isEmpty() && targetIdx == inspectable.lastIndex)
-            val updated = hydrateFocusedSpokenSummaryLocked(cur.copy(focusedMessageId = targetId))
+            val (updated, miss) = hydrateFocusedSpokenSummaryLocked(cur.copy(focusedMessageId = targetId))
+            pendingHydration = miss
             if (updated != cur) {
                 _feedState.value = updated
                 notifyFeed = updated
             }
         }
         notifyFeed?.let(onFeedUpdated)
+        pendingHydration?.let(::launchAsyncSpokenSummaryHydration)
     }
 
     fun refreshFocusedSpokenSummaryFromCache() {
-        val lookup = lookupCachedSpokenSummary ?: return
-        var notifyFeed: ResponseFeedState? = null
+        val diskLookup = lookupCachedSpokenSummary ?: return
+        val memLookup = lookupCachedSpokenSummaryInMemory
+        val targetGen: Long
+        val myEpoch: Long
+        val focused: AssistantResponseItem?
+        var immediateNotify: ResponseFeedState? = null
+        var resolvedFromMemory = false
         synchronized(stateLock) {
+            summaryHydrationEpoch += 1L
+            myEpoch = summaryHydrationEpoch
+            targetGen = sessionGeneration
+            cancelSpokenSummaryHydrationLocked()
             val cur = _feedState.value
-            val focused = cur.focusedResponse
-            val cached = focused?.let { lookup(it.assistantText) }?.trim()?.takeIf { it.isNotEmpty() }
-            val nextSummary = if (focused != null && cached != null) {
-                SpokenSummaryState(messageId = focused.messageId, text = cached)
+            focused = cur.focusedResponse
+            val memText = if (memLookup != null && focused != null) {
+                memLookup(focused.assistantText)?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            resolvedFromMemory = memText != null
+            val nextSummary = if (focused != null && memText != null) {
+                SpokenSummaryState(messageId = focused.messageId, text = memText)
             } else {
                 null
             }
             if (cur.spokenSummary != nextSummary) {
                 val updated = cur.copy(spokenSummary = nextSummary)
                 _feedState.value = updated
-                notifyFeed = updated
+                immediateNotify = updated
             }
+        }
+        immediateNotify?.let(onFeedUpdated)
+        if (focused == null || resolvedFromMemory) return
+
+        // Perform blocking disk lookup strictly outside stateLock so Main-thread UI actions never contend.
+        val cached = runCatching { diskLookup(focused.assistantText) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return
+        var notifyFeed: ResponseFeedState? = null
+        synchronized(stateLock) {
+            if (sessionGeneration != targetGen || summaryHydrationEpoch != myEpoch) {
+                return@synchronized
+            }
+            val cur = _feedState.value
+            if (cur.focusedResponse?.messageId != focused.messageId) {
+                return@synchronized
+            }
+            if (cur.spokenSummary?.messageId == focused.messageId && cur.spokenSummary.text.isNotBlank()) {
+                return@synchronized
+            }
+            val updated = cur.copy(
+                spokenSummary = SpokenSummaryState(messageId = focused.messageId, text = cached),
+            )
+            _feedState.value = updated
+            notifyFeed = updated
         }
         notifyFeed?.let(onFeedUpdated)
     }
@@ -944,6 +1029,7 @@ internal class SessionResponseController(
                     val window = fetchResult.getOrThrow()
                     var appliedFeed: ResponseFeedState? = null
                     var shouldFireAutoSpeak = false
+                    var pendingHydration: PendingSummaryHydration? = null
 
                     synchronized(stateLock) {
                         if (boundSession?.sessionKey == targetSession.sessionKey &&
@@ -957,8 +1043,9 @@ internal class SessionResponseController(
                                 forceFocusLatest = doForceFocus,
                                 triggerAutoSpeak = doAutoSpeak,
                             )
-                            appliedFeed = result.first
-                            shouldFireAutoSpeak = result.second
+                            appliedFeed = result.feed
+                            shouldFireAutoSpeak = result.shouldTriggerAutoSpeak
+                            pendingHydration = result.pendingHydration
                         }
                     }
 
@@ -966,6 +1053,7 @@ internal class SessionResponseController(
                     if (appliedFeed != null) {
                         onFeedUpdated(feedToReturn)
                     }
+                    pendingHydration?.let(::launchAsyncSpokenSummaryHydration)
                     iterationWaiters.forEach { it.complete(Result.success(feedToReturn)) }
                     activeWaiters = emptyList()
 
@@ -1000,6 +1088,19 @@ internal class SessionResponseController(
         orphanedWaiters.forEach { it.complete(Result.failure(cause)) }
     }
 
+    private data class PendingSummaryHydration(
+        val sessionGeneration: Long,
+        val hydrationEpoch: Long,
+        val messageId: String,
+        val rawText: String,
+    )
+
+    private data class ApplyWindowOutcome(
+        val feed: ResponseFeedState,
+        val shouldTriggerAutoSpeak: Boolean,
+        val pendingHydration: PendingSummaryHydration?,
+    )
+
     private fun applyWindowLocked(
         session: BoundServerSession,
         window: TurnsWindow,
@@ -1007,7 +1108,7 @@ internal class SessionResponseController(
         fetchLiveSeq: Long,
         forceFocusLatest: Boolean,
         triggerAutoSpeak: Boolean,
-    ): Pair<ResponseFeedState, Boolean> {
+    ): ApplyWindowOutcome {
         cacheWindowLocked(session.sessionKey, window)
 
         val curWatermark = watermark
@@ -1018,7 +1119,7 @@ internal class SessionResponseController(
 
         if (waitingForNewerResync) {
             val existingCursor = tokenStore.getReplyCursor(session.sessionKey)
-            val projected = hydrateFocusedSpokenSummaryLocked(
+            val (projected, miss) = hydrateFocusedSpokenSummaryLocked(
                 SessionTurnProjection.projectResponseFeed(
                     chronologicalRecords = window.records,
                     turns = window.turns,
@@ -1029,7 +1130,7 @@ internal class SessionResponseController(
                 ),
             )
             _feedState.value = projected
-            return projected to false
+            return ApplyWindowOutcome(projected, false, miss)
         }
 
         var cursor = tokenStore.getReplyCursor(session.sessionKey)
@@ -1150,7 +1251,7 @@ internal class SessionResponseController(
         val effectiveForceFocusLatest = forceFocusLatest ||
             (!playbackBusy && !userNavigatedFocus && newTurnOrResponseArrived)
 
-        val projected = hydrateFocusedSpokenSummaryLocked(
+        val (projected, miss) = hydrateFocusedSpokenSummaryLocked(
             SessionTurnProjection.projectResponseFeed(
                 chronologicalRecords = window.records,
                 turns = window.turns,
@@ -1179,7 +1280,7 @@ internal class SessionResponseController(
             !playbackBusy &&
             nextItemToAutoSpeakLocked(projected, window) != null
 
-        return projected to shouldTrigger
+        return ApplyWindowOutcome(projected, shouldTrigger, miss)
     }
 
     private fun markItemHeardLocked(
@@ -1221,7 +1322,7 @@ internal class SessionResponseController(
         val cursor = tokenStore.getReplyCursor(session.sessionKey)
         val cached = windowCache[session.sessionKey]
         val records = cached?.records ?: synthesizeRecordsFromTurns(cur.turns)
-        val projected = hydrateFocusedSpokenSummaryLocked(
+        val (projected, miss) = hydrateFocusedSpokenSummaryLocked(
             SessionTurnProjection.projectResponseFeed(
                 chronologicalRecords = records,
                 turns = cur.turns,
@@ -1234,6 +1335,7 @@ internal class SessionResponseController(
         if (projected.focusedMessageId == projected.inspectableResponses.lastOrNull()?.messageId) {
             userNavigatedFocus = false
         }
+        miss?.let(::launchAsyncSpokenSummaryHydration)
         return projected
     }
 
@@ -1244,7 +1346,7 @@ internal class SessionResponseController(
         val cached = windowCache[session.sessionKey] ?: return false
         if (cached.turns.none { it.responses.isNotEmpty() }) return false
         val cursor = tokenStore.getReplyCursor(session.sessionKey)
-        val projected = hydrateFocusedSpokenSummaryLocked(
+        val (projected, miss) = hydrateFocusedSpokenSummaryLocked(
             SessionTurnProjection.projectResponseFeed(
                 chronologicalRecords = cached.records,
                 turns = cached.turns,
@@ -1255,22 +1357,81 @@ internal class SessionResponseController(
             ),
         )
         _feedState.value = projected
+        miss?.let(::launchAsyncSpokenSummaryHydration)
         return true
     }
 
-    private fun hydrateFocusedSpokenSummaryLocked(feed: ResponseFeedState): ResponseFeedState {
-        val lookup = lookupCachedSpokenSummary ?: return feed
-        val focused = feed.focusedResponse ?: return feed
+    private fun hydrateFocusedSpokenSummaryLocked(
+        feed: ResponseFeedState,
+    ): Pair<ResponseFeedState, PendingSummaryHydration?> {
+        val fastLookup = lookupCachedSpokenSummaryInMemory ?: lookupCachedSpokenSummary ?: return feed to null
+        val focused = feed.focusedResponse ?: return feed to null
         if (feed.spokenSummary?.messageId == focused.messageId && feed.spokenSummary.text.isNotBlank()) {
-            return feed
+            return feed to null
         }
-        val cachedText = lookup(focused.assistantText)?.trim()?.takeIf { it.isNotEmpty() } ?: return feed
-        return feed.copy(
-            spokenSummary = SpokenSummaryState(
+        val cachedText = fastLookup(focused.assistantText)?.trim()?.takeIf { it.isNotEmpty() }
+        if (cachedText != null) {
+            return feed.copy(
+                spokenSummary = SpokenSummaryState(
+                    messageId = focused.messageId,
+                    text = cachedText,
+                ),
+            ) to null
+        }
+        // Only schedule async disk hydration when a separate non-blocking memory lookup was configured.
+        val miss = if (lookupCachedSpokenSummaryInMemory != null && lookupCachedSpokenSummary != null) {
+            summaryHydrationEpoch += 1L
+            PendingSummaryHydration(
+                sessionGeneration = sessionGeneration,
+                hydrationEpoch = summaryHydrationEpoch,
                 messageId = focused.messageId,
-                text = cachedText,
-            ),
-        )
+                rawText = focused.assistantText,
+            )
+        } else {
+            null
+        }
+        return feed to miss
+    }
+
+    private fun launchAsyncSpokenSummaryHydration(request: PendingSummaryHydration) {
+        val diskLookup = lookupCachedSpokenSummary ?: return
+        val job = scope.launch(ioDispatcher) {
+            val cached = runCatching { diskLookup(request.rawText) }
+                .getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: return@launch
+            var updatedFeed: ResponseFeedState? = null
+            synchronized(stateLock) {
+                if (sessionGeneration != request.sessionGeneration) return@synchronized
+                if (summaryHydrationEpoch != request.hydrationEpoch) return@synchronized
+                val cur = _feedState.value
+                if (cur.focusedResponse?.messageId != request.messageId) return@synchronized
+                if (cur.spokenSummary?.messageId == request.messageId && cur.spokenSummary.text.isNotBlank()) {
+                    return@synchronized
+                }
+                val next = cur.copy(
+                    spokenSummary = SpokenSummaryState(
+                        messageId = request.messageId,
+                        text = cached,
+                    ),
+                )
+                _feedState.value = next
+                updatedFeed = next
+            }
+            updatedFeed?.let(onFeedUpdated)
+        }
+        val prev = synchronized(hydrationLock) {
+            spokenSummaryHydrationJob.also { spokenSummaryHydrationJob = job }
+        }
+        prev?.cancel()
+    }
+
+    private fun cancelSpokenSummaryHydrationLocked() {
+        synchronized(hydrationLock) {
+            spokenSummaryHydrationJob?.cancel()
+            spokenSummaryHydrationJob = null
+        }
     }
 
     private fun nextItemToAutoSpeakLocked(
@@ -1307,6 +1468,7 @@ internal class SessionResponseController(
     ): Job {
         val readySignal = CompletableDeferred<Unit>()
         armedStreamReady = readySignal
+        isStreamConnected = false
         streamServerUrl = session.serverUrl
         streamSessionId = session.pinnedSession.sessionId
         val job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
@@ -1314,7 +1476,20 @@ internal class SessionResponseController(
                 eventStreamClient.observeTurnEvents(
                     serverUrl = session.serverUrl,
                     targetSessionId = session.pinnedSession.sessionId,
-                    onReady = { readySignal.complete(Unit) },
+                    onReady = {
+                        val shouldEmitConnected = synchronized(stateLock) {
+                            if (armedStreamReady === readySignal && !isStreamConnected) {
+                                isStreamConnected = true
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        readySignal.complete(Unit)
+                        if (shouldEmitConnected) {
+                            activeTurnEvents.tryEmit(TurnEvent.StreamConnected)
+                        }
+                    },
                 ).collect { event ->
                     var emitEvent = false
                     var loopTokenToStart: Any? = null
@@ -1325,6 +1500,11 @@ internal class SessionResponseController(
                             sessionGeneration == targetGen
                         if (currentGen) {
                             emitEvent = true
+                            if (event === TurnEvent.StreamConnected) {
+                                isStreamConnected = true
+                            } else if (event === TurnEvent.StreamDisconnected) {
+                                isStreamConnected = false
+                            }
                             val curWatermark = watermark
                             if (curWatermark is AutoSpeakWatermark.Uninitialized) {
                                 when (event) {
@@ -1366,6 +1546,9 @@ internal class SessionResponseController(
                         }
                     }
                     if (!emitEvent) return@collect
+                    if (event === TurnEvent.StreamConnected) {
+                        onStreamConnected?.invoke()
+                    }
                     activeTurnEvents.tryEmit(event)
                     val token = loopTokenToStart
                     val reason = syncReason
@@ -1393,6 +1576,7 @@ internal class SessionResponseController(
         val ready = armedStreamReady
         armedStreamJob = null
         armedStreamReady = null
+        isStreamConnected = false
         streamServerUrl = null
         streamSessionId = null
         return job to ready
@@ -1406,6 +1590,8 @@ internal class SessionResponseController(
         seenCompletedIds.clear()
         initialSyncDoneForSession = false
         activePromptTurn = false
+        summaryHydrationEpoch += 1L
+        cancelSpokenSummaryHydrationLocked()
     }
 
     private fun enqueueSyncRequestLocked(

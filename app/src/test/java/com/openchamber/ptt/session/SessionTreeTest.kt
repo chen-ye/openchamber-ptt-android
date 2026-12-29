@@ -440,4 +440,48 @@ class SessionTreeTest {
         assertTrue(mergedAfterRemovalAndSignOut[0].sessions.isEmpty())
         assertTrue(mergedAfterRemovalAndSignOut[0].roots.isEmpty())
     }
+
+    @Test
+    fun `filterSessionTree matches Hub machineName and displayDirectory while preserving raw directory`() {
+        val roots = buildSessionTree(
+            listOf(
+                SessionSummary(
+                    id = "hub_root",
+                    title = "CoreAudio DSP",
+                    directory = "/nodes/a1b2c3d4e5f6/Users/dev/studio-audio",
+                    nodeId = "a1b2c3d4e5f6",
+                    machineName = "studio-mac",
+                    machineReach = "direct",
+                    displayDirectory = "/Users/dev/studio-audio",
+                    updatedAtMs = 500L,
+                ),
+                SessionSummary(
+                    id = "hub_child",
+                    title = "DSP subagent",
+                    directory = "",
+                    parentId = "hub_root",
+                    updatedAtMs = 600L,
+                ),
+                SessionSummary(
+                    id = "local_root",
+                    title = "Local work",
+                    directory = "/home/dev/local",
+                    displayDirectory = "/home/dev/local",
+                    updatedAtMs = 400L,
+                ),
+            ),
+        )
+
+        val matchedByMachine = filterSessionTree(roots, query = "studio-mac", unreadOnly = false)
+        assertEquals(1, matchedByMachine.size)
+        assertEquals("hub_root", matchedByMachine[0].node.root.id)
+        assertEquals("/nodes/a1b2c3d4e5f6/Users/dev/studio-audio", matchedByMachine[0].node.root.directory)
+
+        // Child with blank directory inherits both raw directory and Hub metadata cleanly
+        val inheritedChild = roots.first { it.root.id == "hub_root" }.children.single().session
+        assertEquals("/nodes/a1b2c3d4e5f6/Users/dev/studio-audio", inheritedChild.directory)
+        assertEquals("/Users/dev/studio-audio", inheritedChild.displayDirectory)
+        assertEquals("studio-mac", inheritedChild.machineName)
+        assertEquals("direct", inheritedChild.machineReach)
+    }
 }

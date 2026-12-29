@@ -39,6 +39,18 @@ class TtsPlayerTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    private fun wrapGeminiPreview(wavBytes: ByteArray): String {
+        val b64 = java.util.Base64.getEncoder().encodeToString(wavBytes)
+        val inner = """{"audioBase64":"$b64","contentType":"audio/wav"}"""
+        return """{"status":200,"body":"${inner.replace("\"", "\\\"")}"}"""
+    }
+
+    private fun geminiPreviewResponse(wavBytes: ByteArray): MockResponse =
+        MockResponse()
+            .setResponseCode(200)
+            .setHeader("Content-Type", "application/json")
+            .setBody(wrapGeminiPreview(wavBytes))
+
     private lateinit var server: MockWebServer
 
     @Before
@@ -61,13 +73,7 @@ class TtsPlayerTest {
             bitsPerSample = 16,
             pcm = pcm,
         )
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Sanitized text."}"""))
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(geminiPreviewResponse(wavBytes))
 
         var playedWav: WavAudio? = null
         val fakeTrack = object : PcmTrackPlayer {
@@ -102,12 +108,12 @@ class TtsPlayerTest {
         assertArrayEquals(pcm, playedWav?.pcmData)
         assertTrue(spokenBySystemTts.isEmpty())
         assertFalse(player.isSpeaking)
+        assertEquals(1, server.requestCount)
+        assertEquals(TtsClient.GUEST_TTS_SERVICE_REQUEST_PATH, server.takeRequest().path)
     }
 
     @Test
     fun `speak falls back to Android TextToSpeech when all network TTS endpoints fail`() = runTest {
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Spoken fallback."}"""))
-        server.enqueue(MockResponse().setResponseCode(503))
         server.enqueue(MockResponse().setResponseCode(503))
 
         val spokenBySystemTts = mutableListOf<String>()
@@ -133,9 +139,10 @@ class TtsPlayerTest {
         )
 
         val baseUrl = server.url("/").toString().trimEnd('/')
-        player.speak(baseUrl, "Original text")
+        player.speak(baseUrl, "Original **text**")
 
-        assertEquals(listOf("Spoken fallback."), spokenBySystemTts)
+        assertEquals(listOf("Original text"), spokenBySystemTts)
+        assertEquals(1, server.requestCount)
     }
 
     @Test
@@ -146,13 +153,7 @@ class TtsPlayerTest {
             bitsPerSample = 16,
             pcm = byteArrayOf(1, 2, 3, 4),
         )
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Long response."}"""))
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(geminiPreviewResponse(wavBytes))
 
         val playbackStarted = CompletableDeferred<Unit>()
         val playbackGate = CompletableDeferred<Unit>()
@@ -215,7 +216,6 @@ class TtsPlayerTest {
             bitsPerSample = 16,
             pcm = byteArrayOf(0x05, 0x06, 0x07, 0x08),
         )
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Ordered audio."}"""))
         // 1st enabled engine is LOCAL_KOKORO -> fails with 503
         server.enqueue(MockResponse().setResponseCode(503))
         // 2nd enabled engine is OPENAI_CLOUD (GEMINI_BRIDGE is disabled!) -> succeeds without baseURL
@@ -259,7 +259,6 @@ class TtsPlayerTest {
         player.speak(baseUrl, "Ordered audio.")
 
         assertEquals(24000, playedWav?.sampleRate)
-        server.takeRequest() // summarize
         val firstSynth = server.takeRequest()
         assertEquals("/api/dictation/tts/speak", firstSynth.path)
         val secondSynth = server.takeRequest()
@@ -269,8 +268,6 @@ class TtsPlayerTest {
 
     @Test
     fun `falls back from ML Kit GenAI TTS to Android System TTS without replacing it`() = runTest {
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Hello on device."}"""))
-
         val fakeTrack = object : PcmTrackPlayer {
             override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
             override fun stopNow() = Unit
@@ -323,7 +320,6 @@ class TtsPlayerTest {
             bitsPerSample = 16,
             pcm = byteArrayOf(0x01, 0x02, 0x03, 0x04),
         )
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"OpenAI voice check."}"""))
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -358,7 +354,6 @@ class TtsPlayerTest {
         val baseUrl = server.url("/").toString().trimEnd('/')
         player.speak(baseUrl, "OpenAI voice check.", role = VoiceRole.AGENT)
 
-        server.takeRequest() // summarize
         val synthReq = server.takeRequest()
         assertEquals("POST", synthReq.method)
         assertEquals("/api/tts/speak", synthReq.path)
@@ -369,7 +364,6 @@ class TtsPlayerTest {
 
     @Test
     fun `speak preserves 401 statusCode when all enabled engines fail with 401`() = runTest {
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"summary":"Auth check."}"""))
         server.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
 
         val fakeTrack = object : PcmTrackPlayer {
@@ -419,12 +413,7 @@ class TtsPlayerTest {
             bitsPerSample = 16,
             pcm = byteArrayOf(0x01, 0x02, 0x03, 0x04),
         )
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(geminiPreviewResponse(wavBytes))
 
         val fakeTrack = object : PcmTrackPlayer {
             override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
@@ -450,7 +439,7 @@ class TtsPlayerTest {
 
         assertEquals(1, server.requestCount)
         val req = server.takeRequest()
-        assertEquals("/api/tts/speak", req.path)
+        assertEquals(TtsClient.GUEST_TTS_SERVICE_REQUEST_PATH, req.path)
         assertTrue(req.body.readUtf8().contains("Literal `code` text"))
     }
 
@@ -462,12 +451,7 @@ class TtsPlayerTest {
             bitsPerSample = 16,
             pcm = byteArrayOf(0x01, 0x02, 0x03, 0x04),
         )
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(geminiPreviewResponse(wavBytes))
 
         val stats = mutableListOf<TtsSpeakStats>()
         val synthesizedTexts = mutableListOf<String>()
@@ -497,7 +481,7 @@ class TtsPlayerTest {
         player.speak(baseUrl, draftText, inputModeOverride = TtsInputMode.RAW)
 
         assertEquals(1, server.requestCount)
-        assertEquals("/api/tts/speak", server.takeRequest().path)
+        assertEquals(TtsClient.GUEST_TTS_SERVICE_REQUEST_PATH, server.takeRequest().path)
         assertEquals(listOf(draftText.trim()), synthesizedTexts)
         assertEquals(1, stats.size)
         assertEquals(TtsInputMode.RAW, stats.first().inputMode)
@@ -657,19 +641,9 @@ class TtsPlayerTest {
         // 1. small-model summarize for longReply
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"text":"Build passed cleanly."}"""))
         // 2. synthesize Kore
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavKore)),
-        )
+        server.enqueue(geminiPreviewResponse(wavKore))
         // 3. synthesize Puck (no second small-model call!)
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavPuck)),
-        )
+        server.enqueue(geminiPreviewResponse(wavPuck))
 
         val playedWavs = mutableListOf<WavAudio>()
         val stats = mutableListOf<TtsSpeakStats>()
@@ -704,7 +678,7 @@ class TtsPlayerTest {
             player.speak(baseUrl, longReply, role = VoiceRole.AGENT)
             assertEquals(2, server.requestCount)
             assertEquals("/api/small-model/generate", server.takeRequest().path)
-            assertEquals("/api/tts/speak", server.takeRequest().path)
+            assertEquals(TtsClient.GUEST_TTS_SERVICE_REQUEST_PATH, server.takeRequest().path)
             assertFalse(stats[0].textCacheHit)
             assertFalse(stats[0].audioCacheHit)
             assertEquals(VoiceRole.AGENT, stats[0].role)
@@ -714,8 +688,8 @@ class TtsPlayerTest {
             player.speak(baseUrl, longReply, role = VoiceRole.OPERATOR)
             assertEquals(3, server.requestCount)
             val puckReq = server.takeRequest()
-            assertEquals("/api/tts/speak", puckReq.path)
-            assertTrue(puckReq.body.readUtf8().contains("\"voice\":\"Puck\""))
+            assertEquals(TtsClient.GUEST_TTS_SERVICE_REQUEST_PATH, puckReq.path)
+            assertTrue(puckReq.body.readUtf8().contains("Puck"))
             assertTrue(stats[1].textCacheHit)
             assertFalse(stats[1].audioCacheHit)
             assertEquals(VoiceRole.OPERATOR, stats[1].role)
@@ -741,7 +715,10 @@ class TtsPlayerTest {
             bitsPerSample = 16,
             pcm = byteArrayOf(0x01, 0x02, 0x03, 0x04),
         )
-        repeat(6) {
+        repeat(3) {
+            server.enqueue(geminiPreviewResponse(wavBytes))
+        }
+        repeat(3) {
             server.enqueue(
                 MockResponse()
                     .setResponseCode(200)
@@ -789,9 +766,9 @@ class TtsPlayerTest {
         geminiPlayer.speak(baseUrl, "Cue line", role = VoiceRole.CUE)
 
         val geminiBodies = (1..3).map { server.takeRequest().body.readUtf8() }
-        assertTrue(geminiBodies[0].contains("\"voice\":\"Kore\""))
-        assertTrue(geminiBodies[1].contains("\"voice\":\"Puck\""))
-        assertTrue(geminiBodies[2].contains("\"voice\":\"Zephyr\""))
+        assertTrue(geminiBodies[0].contains("Kore"))
+        assertTrue(geminiBodies[1].contains("Puck"))
+        assertTrue(geminiBodies[2].contains("Zephyr"))
         assertEquals(listOf("Kore", "Puck", "Zephyr"), stats.map { it.voiceId })
         assertEquals(listOf(VoiceRole.AGENT, VoiceRole.OPERATOR, VoiceRole.CUE), stats.map { it.role })
 
@@ -855,12 +832,7 @@ class TtsPlayerTest {
         // 1st attempt: pinned OPENAI_CLOUD -> fails 503
         server.enqueue(MockResponse().setResponseCode(503))
         // 2nd attempt: fallback to GEMINI_BRIDGE -> succeeds with Puck
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(geminiPreviewResponse(wavBytes))
 
         val fakeTrack = object : PcmTrackPlayer {
             override suspend fun play(wav: WavAudio, useCommunicationUsage: Boolean) = Unit
@@ -901,8 +873,8 @@ class TtsPlayerTest {
         assertTrue(firstReq.body.readUtf8().contains("\"voice\":\"sage\""))
 
         val secondReq = server.takeRequest()
-        assertEquals("/api/tts/speak", secondReq.path)
-        assertTrue(secondReq.body.readUtf8().contains("\"voice\":\"Puck\""))
+        assertEquals(TtsClient.GUEST_TTS_SERVICE_REQUEST_PATH, secondReq.path)
+        assertTrue(secondReq.body.readUtf8().contains("Puck"))
 
         assertEquals(1, stats.size)
         assertEquals(TtsEngine.GEMINI_BRIDGE, stats[0].engine)
@@ -935,7 +907,7 @@ class TtsPlayerTest {
                 text: String,
                 voice: String,
                 engine: TtsEngine,
-                kokoroSpeakerId: Int,
+                kokoroSpeakerId: Int?,
             ): SynthesizedSpeechAudio {
                 if (synthDelayMs > 0L) {
                     delay(synthDelayMs)
@@ -1057,7 +1029,7 @@ class TtsPlayerTest {
                 text: String,
                 voice: String,
                 engine: TtsEngine,
-                kokoroSpeakerId: Int,
+                kokoroSpeakerId: Int?,
             ): SynthesizedSpeechAudio {
                 delay(20_000L)
                 return SynthesizedSpeechAudio(
@@ -1106,12 +1078,7 @@ class TtsPlayerTest {
             pcm = byteArrayOf(0x0A, 0x0B, 0x0C, 0x0D),
         )
         // 1. Gemini preview succeeds
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(geminiPreviewResponse(wavBytes))
         // 2. OpenAI preview fails -> must throw without silently falling back to Android System TTS
         server.enqueue(MockResponse().setResponseCode(503))
 
@@ -1158,7 +1125,7 @@ class TtsPlayerTest {
             )
             assertEquals(1, server.requestCount)
             val reqBody = server.takeRequest().body.readUtf8()
-            assertTrue(reqBody.contains("\"voice\":\"Zephyr\""))
+            assertTrue(reqBody.contains("Zephyr"))
             assertTrue(reqBody.contains("Summarizing."))
             assertTrue(spokenSummaries.isEmpty())
             assertTrue(statusEvents.isEmpty())
@@ -1236,7 +1203,7 @@ class TtsPlayerTest {
                 text: String,
                 voice: String,
                 engine: TtsEngine,
-                kokoroSpeakerId: Int,
+                kokoroSpeakerId: Int?,
             ): SynthesizedSpeechAudio {
                 synthesizedOrder += text
                 return SynthesizedSpeechAudio(
@@ -1343,10 +1310,7 @@ class TtsPlayerTest {
                     stalledRequestArrived.complete(Unit)
                     MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
                 } else {
-                    MockResponse()
-                        .setResponseCode(200)
-                        .setHeader("Content-Type", "audio/wav")
-                        .setBody(Buffer().write(wavBytes))
+                    geminiPreviewResponse(wavBytes)
                 }
             }
         }
@@ -1433,10 +1397,7 @@ class TtsPlayerTest {
                     body.contains("Preview two") -> wav2
                     else -> wav3
                 }
-                return MockResponse()
-                    .setResponseCode(200)
-                    .setHeader("Content-Type", "audio/wav")
-                    .setBody(Buffer().write(bytes))
+                return geminiPreviewResponse(bytes)
             }
         }
 
@@ -1566,7 +1527,7 @@ class TtsPlayerTest {
                 text: String,
                 voice: String,
                 engine: TtsEngine,
-                kokoroSpeakerId: Int,
+                kokoroSpeakerId: Int?,
             ): SynthesizedSpeechAudio {
                 val p = playerRef[0]!!
                 assertTrue(p.isSpeaking)
@@ -1650,7 +1611,7 @@ class TtsPlayerTest {
                 text: String,
                 voice: String,
                 engine: TtsEngine,
-                kokoroSpeakerId: Int,
+                kokoroSpeakerId: Int?,
             ): SynthesizedSpeechAudio = SynthesizedSpeechAudio(
                 audio = TtsAudio(bytes = wavBytes, contentType = "audio/wav"),
                 cacheHit = true,
@@ -2057,12 +2018,7 @@ class TtsPlayerTest {
             bitsPerSample = 16,
             pcm = speechPcm,
         )
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(geminiPreviewResponse(wavBytes))
 
         val playEntered = CompletableDeferred<Unit>()
         val playGate = CompletableDeferred<Unit>()
@@ -2192,12 +2148,7 @@ class TtsPlayerTest {
         // 1. 24kHz mono PCM16, 10s = 480_000 bytes
         val speechPcm = ByteArray(480_000) { ((it / 2) and 0x7F).toByte() }
         val wavBytes = WavParserTest.buildStandardWav(24_000, 1, 16, speechPcm)
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "audio/wav")
-                .setBody(Buffer().write(wavBytes)),
-        )
+        server.enqueue(geminiPreviewResponse(wavBytes))
 
         val playEntered = CompletableDeferred<Unit>()
         val playGate = CompletableDeferred<Unit>()

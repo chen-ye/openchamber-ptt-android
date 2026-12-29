@@ -83,11 +83,22 @@ object OpenChamberHttp {
         directory: String? = null,
     ): Request {
         val builder = Request.Builder().url(url)
-        applyDirectoryHeaders(builder, directory)
+        if (directory.isNullOrBlank()) {
+            omitDirectoryHeaders(builder)
+        } else {
+            applyDirectoryHeaders(builder, directory)
+        }
         val built = builder.build()
         return built.newBuilder()
             .header(HEADER_ORIGIN, canonicalOrigin(built.url))
             .build()
+    }
+
+    internal fun isSessionScopedPath(encodedPath: String): Boolean {
+        val marker = "/api/session/"
+        val idx = encodedPath.indexOf(marker)
+        if (idx < 0) return false
+        return encodedPath.substring(idx + marker.length).trimStart('/').isNotEmpty()
     }
 
     fun canonicalOrigin(url: HttpUrl): String {
@@ -165,12 +176,14 @@ object OpenChamberHttp {
 
             if (original.tag(OmitDirectoryHeadersTag::class.java) == null) {
                 if (original.header(HEADER_DIRECTORY) == null) {
-                    val directory = if (directoryForUrlProvider != null) {
-                        directoryForUrlProvider.invoke(original.url)
-                    } else {
-                        directoryProvider?.invoke()
+                    if (isSessionScopedPath(original.url.encodedPath)) {
+                        val directory = if (directoryForUrlProvider != null) {
+                            directoryForUrlProvider.invoke(original.url)
+                        } else {
+                            directoryProvider?.invoke()
+                        }
+                        applyDirectoryHeaders(builder, directory)
                     }
-                    applyDirectoryHeaders(builder, directory)
                 } else if (original.header(HEADER_DIRECTORY_ENCODING) == null) {
                     builder.header(HEADER_DIRECTORY_ENCODING, DIRECTORY_ENCODING_URI)
                 }

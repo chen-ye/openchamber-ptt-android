@@ -40,9 +40,11 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -457,8 +459,10 @@ class AgentTurnRunnerTest {
                 assertFalse(h2.speakRequests[0].notifySpokenSummary)
                 assertEquals("Option two uses Kokoro locally.", h2.speakRequests[0].text)
 
-                val secondState = Json.parseToJsonElement(decisionPayloads[1])
-                    .jsonObject["body"]!!.jsonObject["state"]!!.jsonObject
+                val secondBodyRaw = Json.parseToJsonElement(decisionPayloads[1])
+                    .jsonObject["body"]!!.jsonPrimitive.content
+                val secondState = Json.parseToJsonElement(secondBodyRaw)
+                    .jsonObject["state"]!!.jsonObject
                 assertEquals(true, secondState["has_pending_unread"]?.jsonPrimitive?.booleanOrNull)
                 assertTrue(secondState["last_assistant_reply"]!!.jsonPrimitive.content.contains("Build worker"))
                 assertTrue(secondState["pending_unread_replies"]!!.jsonPrimitive.content.contains("[UNREAD · Lint]"))
@@ -2811,6 +2815,334 @@ class AgentTurnRunnerTest {
 
                 assertFalse("Pre-arm desktop reply must NOT be auto-spoken after resume", "a_pre_arm" in spokenIds)
                 assertEquals(listOf("a_0", "a_new1", "a_new2"), spokenIds.toList())
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `WAITING_AGENT settles via HTTP reconciliation poll when WebSocket disconnects mid-turn`() =
+        runBlocking<Unit> {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
+                val pollCount = AtomicInteger(0)
+                val completedLatch = CountDownLatch(1)
+                val completedHasTts = AtomicInteger(-1)
+
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                        "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}" ->
+                            MockResponse().setResponseCode(200).setBody("""{"data":[],"cursor":{}}""")
+                        "/api/session/ses_1/prompt" ->
+                            MockResponse().setResponseCode(200).setBody("""{"id":"u_1"}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+
+                val store = TokenStore(InMemoryPrefs())
+                val srv = store.upsertServer(baseUrl, label = "Host", token = "tok")
+                val pinned = PinnedSession("ses_1", "/proj", "Payments")
+                store.updatePinnedSession(srv.id, pinned)
+                val sm = PttStateMachine(initialState = PttState.WAITING_AGENT)
+                val httpClient = OpenChamberHttp.createClient()
+                val sessionClient = SessionClient(httpClient)
+                val runner = AgentTurnRunner(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = sessionClient,
+                    eventStreamClient = EventStreamClient(httpClient),
+                    promptOrganizer = PromptOrganizer(httpClient),
+                    voiceControlPlane = VoiceControlPlane(httpClient, shouldSkipDecisionBridge = { true }),
+                    voiceUxLogger = VoiceUxLogger(logFile = null),
+                    speakTts = { TtsPlaybackResult.COMPLETED },
+                    currentState = { sm.currentState },
+                    activeSessionKey = { TokenStore.sessionKeyFor(srv.id, pinned) },
+                    currentStagedDraft = { null },
+                    updateStagedDraft = {},
+                    currentPendingQuickTranscript = { null },
+                    clearPendingQuickTranscript = {},
+                    setPendingQuickTranscript = {},
+                    updateLastTranscript = {},
+                    updateLastSpokenSummary = {},
+                    updateStatusText = {},
+                    setOrganizingDraft = {},
+                    syncActiveBubble = {},
+                    onTranscriptReady = {},
+                    onDraftPreviewReady = { sm.dispatch(PttEvent.DraftPreviewReady) },
+                    onAgentCompleted = { hasTts ->
+                        completedHasTts.set(if (hasTts) 1 else 0)
+                        completedLatch.countDown()
+                    },
+                    onAgentInterrupted = {},
+                    onPermissionAsked = {},
+                    onPermissionResolved = {},
+                    onTtsFinished = {},
+                    onError = { _, _ -> },
+                    onPostPermissionAlertNotification = {},
+                    onCancelPermissionAlertNotification = {},
+                    observeTurnEvents = { _, _, onReady ->
+                        onReady()
+                        eventsFlow
+                    },
+                    syncForPromptTurnCompletion = { _, _ ->
+                        if (pollCount.incrementAndGet() >= 2) {
+                            PromptTurnSettlement.ReadyToSpeak
+                        } else {
+                            PromptTurnSettlement.TurnStillRunning
+                        }
+                    },
+                    disconnectedPollIntervalMs = 40L,
+                    connectedHeartbeatPollIntervalMs = 5_000L,
+                    maxContinuousUnreachableMs = 5_000L,
+                    clockElapsedMs = { System.currentTimeMillis() },
+                )
+
+                val turnJob = launch(Dispatchers.IO) {
+                    runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
+                }
+                delay(40L)
+                // WS drops mid-turn without ever emitting Completed
+                eventsFlow.emit(TurnEvent.StreamDisconnected)
+                assertTrue("Expected HTTP reconciliation to settle WAITING_AGENT", completedLatch.await(3, TimeUnit.SECONDS))
+                assertEquals(1, completedHasTts.get())
+                assertTrue(pollCount.get() >= 2)
+                turnJob.cancel()
+                turnJob.join()
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `WAITING_AGENT exits cleanly with error after continuous unreachable guard expires`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
+                val errorLatch = CountDownLatch(1)
+                val errorMessages = CopyOnWriteArrayList<String>()
+                var nowElapsedMs = 1_000L
+
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                        "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}" ->
+                            MockResponse().setResponseCode(200).setBody("""{"data":[],"cursor":{}}""")
+                        "/api/session/ses_1/prompt" ->
+                            MockResponse().setResponseCode(200).setBody("""{"id":"u_1"}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+
+                val store = TokenStore(InMemoryPrefs())
+                val srv = store.upsertServer(baseUrl, label = "Host", token = "tok")
+                val pinned = PinnedSession("ses_1", "/proj", "Payments")
+                store.updatePinnedSession(srv.id, pinned)
+                val sm = PttStateMachine(initialState = PttState.WAITING_AGENT)
+                val httpClient = OpenChamberHttp.createClient()
+                val sessionClient = SessionClient(httpClient)
+                val runner = AgentTurnRunner(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = sessionClient,
+                    eventStreamClient = EventStreamClient(httpClient),
+                    promptOrganizer = PromptOrganizer(httpClient),
+                    voiceControlPlane = VoiceControlPlane(httpClient, shouldSkipDecisionBridge = { true }),
+                    voiceUxLogger = VoiceUxLogger(logFile = null),
+                    speakTts = { TtsPlaybackResult.COMPLETED },
+                    currentState = { sm.currentState },
+                    activeSessionKey = { TokenStore.sessionKeyFor(srv.id, pinned) },
+                    currentStagedDraft = { null },
+                    updateStagedDraft = {},
+                    currentPendingQuickTranscript = { null },
+                    clearPendingQuickTranscript = {},
+                    setPendingQuickTranscript = {},
+                    updateLastTranscript = {},
+                    updateLastSpokenSummary = {},
+                    updateStatusText = {},
+                    setOrganizingDraft = {},
+                    syncActiveBubble = {},
+                    onTranscriptReady = {},
+                    onDraftPreviewReady = { sm.dispatch(PttEvent.DraftPreviewReady) },
+                    onAgentCompleted = {},
+                    onAgentInterrupted = {},
+                    onPermissionAsked = {},
+                    onPermissionResolved = {},
+                    onTtsFinished = {},
+                    onError = { msg, _ ->
+                        msg?.let { errorMessages += it }
+                        errorLatch.countDown()
+                    },
+                    onPostPermissionAlertNotification = {},
+                    onCancelPermissionAlertNotification = {},
+                    observeTurnEvents = { _, _, onReady ->
+                        onReady()
+                        eventsFlow
+                    },
+                    syncForPromptTurnCompletion = { _, _ ->
+                        nowElapsedMs += 25_000L
+                        throw java.io.IOException("Network unreachable")
+                    },
+                    clockElapsedMs = { nowElapsedMs },
+                    disconnectedPollIntervalMs = 30L,
+                    connectedHeartbeatPollIntervalMs = 5_000L,
+                    maxContinuousUnreachableMs = 45_000L,
+                )
+
+                val turnJob = launch(Dispatchers.IO) {
+                    runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
+                }
+                delay(30L)
+                eventsFlow.emit(TurnEvent.StreamDisconnected)
+                assertTrue("Expected unreachable guard to exit WAITING_AGENT", errorLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(errorMessages.any { it.contains("Lost connection", ignoreCase = true) })
+                turnJob.join()
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `WAITING_AGENT preserves pre-prompt StreamDisconnected, retries FlushLagRetryNeeded, and escapes half-open WS offline`() =
+        runBlocking<Unit> {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val baseUrl = server.url("/").toString().trimEnd('/')
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                        "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}" ->
+                            MockResponse().setResponseCode(200).setBody("""{"data":[],"cursor":{}}""")
+                        "/api/session/ses_1/prompt" ->
+                            MockResponse().setResponseCode(200).setBody("""{"id":"u_1"}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+                val store = TokenStore(InMemoryPrefs())
+                val srv = store.upsertServer(baseUrl, label = "Host", token = "tok")
+                val pinned = PinnedSession("ses_1", "/proj", "Payments")
+                store.updatePinnedSession(srv.id, pinned)
+                val sm = PttStateMachine(initialState = PttState.WAITING_AGENT)
+                val httpClient = OpenChamberHttp.createClient()
+
+                // Part A: StreamDisconnected emitted immediately before onReady triggers fast 5s polling (not 15s)
+                // and retries FlushLagRetryNeeded inline to settle immediately.
+                val pollCalls = AtomicInteger(0)
+                val settledLatch = CountDownLatch(1)
+                val runnerA = AgentTurnRunner(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = SessionClient(httpClient),
+                    eventStreamClient = EventStreamClient(httpClient),
+                    promptOrganizer = PromptOrganizer(httpClient),
+                    voiceControlPlane = VoiceControlPlane(httpClient, shouldSkipDecisionBridge = { true }),
+                    voiceUxLogger = VoiceUxLogger(logFile = null),
+                    speakTts = { TtsPlaybackResult.COMPLETED },
+                    currentState = { sm.currentState },
+                    activeSessionKey = { TokenStore.sessionKeyFor(srv.id, pinned) },
+                    currentStagedDraft = { null },
+                    updateStagedDraft = {},
+                    currentPendingQuickTranscript = { null },
+                    clearPendingQuickTranscript = {},
+                    setPendingQuickTranscript = {},
+                    updateLastTranscript = {},
+                    updateLastSpokenSummary = {},
+                    updateStatusText = {},
+                    setOrganizingDraft = {},
+                    syncActiveBubble = {},
+                    onTranscriptReady = {},
+                    onDraftPreviewReady = { sm.dispatch(PttEvent.DraftPreviewReady) },
+                    onAgentCompleted = { settledLatch.countDown() },
+                    onAgentInterrupted = {},
+                    onPermissionAsked = {},
+                    onPermissionResolved = {},
+                    onTtsFinished = {},
+                    onError = { _, _ -> },
+                    onPostPermissionAlertNotification = {},
+                    onCancelPermissionAlertNotification = {},
+                    observeTurnEvents = { _, _, onReady ->
+                        flow {
+                            emit(TurnEvent.StreamDisconnected)
+                            onReady()
+                            awaitCancellation()
+                        }
+                    },
+                    syncForPromptTurnCompletion = { _, _ ->
+                        if (pollCalls.incrementAndGet() == 1) {
+                            PromptTurnSettlement.FlushLagRetryNeeded
+                        } else {
+                            PromptTurnSettlement.ReadyToSpeak
+                        }
+                    },
+                    clockElapsedMs = { System.currentTimeMillis() },
+                    disconnectedPollIntervalMs = 40L,
+                    connectedHeartbeatPollIntervalMs = 10_000L,
+                    maxContinuousUnreachableMs = 5_000L,
+                )
+                val jobA = launch(Dispatchers.IO) {
+                    runnerA.runAgentTurn(srv.id, baseUrl, pinned, "hi", fromStagedDraft = false)
+                }
+                assertTrue("Expected fast disconnected poll + flush-lag retry settlement", settledLatch.await(2, TimeUnit.SECONDS))
+                assertEquals(2, pollCalls.get())
+                jobA.cancel()
+                jobA.join()
+
+                // Part B: Half-open WS (StreamConnected, never disconnected) with continuous HTTP failures still trips offline escape!
+                var nowElapsedMs = 1_000L
+                val errorLatch = CountDownLatch(1)
+                val runnerB = AgentTurnRunner(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = SessionClient(httpClient),
+                    eventStreamClient = EventStreamClient(httpClient),
+                    promptOrganizer = PromptOrganizer(httpClient),
+                    voiceControlPlane = VoiceControlPlane(httpClient, shouldSkipDecisionBridge = { true }),
+                    voiceUxLogger = VoiceUxLogger(logFile = null),
+                    speakTts = { TtsPlaybackResult.COMPLETED },
+                    currentState = { sm.currentState },
+                    activeSessionKey = { TokenStore.sessionKeyFor(srv.id, pinned) },
+                    currentStagedDraft = { null },
+                    updateStagedDraft = {},
+                    currentPendingQuickTranscript = { null },
+                    clearPendingQuickTranscript = {},
+                    setPendingQuickTranscript = {},
+                    updateLastTranscript = {},
+                    updateLastSpokenSummary = {},
+                    updateStatusText = {},
+                    setOrganizingDraft = {},
+                    syncActiveBubble = {},
+                    onTranscriptReady = {},
+                    onDraftPreviewReady = { sm.dispatch(PttEvent.DraftPreviewReady) },
+                    onAgentCompleted = {},
+                    onAgentInterrupted = {},
+                    onPermissionAsked = {},
+                    onPermissionResolved = {},
+                    onTtsFinished = {},
+                    onError = { _, _ -> errorLatch.countDown() },
+                    onPostPermissionAlertNotification = {},
+                    onCancelPermissionAlertNotification = {},
+                    observeTurnEvents = { _, _, onReady ->
+                        flow {
+                            emit(TurnEvent.StreamConnected)
+                            onReady()
+                            awaitCancellation()
+                        }
+                    },
+                    syncForPromptTurnCompletion = { _, _ ->
+                        nowElapsedMs += 25_000L
+                        throw java.io.IOException("502 proxy loop")
+                    },
+                    clockElapsedMs = { nowElapsedMs },
+                    disconnectedPollIntervalMs = 30L,
+                    connectedHeartbeatPollIntervalMs = 40L,
+                    maxContinuousUnreachableMs = 45_000L,
+                )
+                val jobB = launch(Dispatchers.IO) {
+                    runnerB.runAgentTurn(srv.id, baseUrl, pinned, "hi", fromStagedDraft = false)
+                }
+                assertTrue("Expected offline escape even with half-open WS", errorLatch.await(3, TimeUnit.SECONDS))
+                jobB.join()
             } finally {
                 scope.cancel()
             }

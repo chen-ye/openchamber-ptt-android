@@ -166,6 +166,38 @@ class TtsCacheTest {
     }
 
     @Test
+    fun `getPreparedTextIfCachedInMemory returns memory entries only without disk reads`() {
+        val root = tempFolder.newFolder("tts_mem_only")
+        val raw = "Detailed output: ".repeat(15)
+        val cache = TtsCache(rootDir = root)
+        try {
+            assertNull(cache.getPreparedTextIfCachedInMemory(raw, TtsInputMode.SUMMARIZED, SpokenDetailLevel.BALANCED))
+            cache.putPreparedText(raw, TtsInputMode.SUMMARIZED, SpokenDetailLevel.BALANCED, "Spoken summary.")
+            assertEquals(
+                "Spoken summary.",
+                cache.getPreparedTextIfCachedInMemory(raw, TtsInputMode.SUMMARIZED, SpokenDetailLevel.BALANCED),
+            )
+            // Fresh cache instance seeing only disk file must miss pure in-memory lookup
+            val cold = TtsCache(rootDir = root)
+            try {
+                assertNull(cold.getPreparedTextIfCachedInMemory(raw, TtsInputMode.SUMMARIZED, SpokenDetailLevel.BALANCED))
+                assertEquals(
+                    "Spoken summary.",
+                    cold.getPreparedText(raw, TtsInputMode.SUMMARIZED, SpokenDetailLevel.BALANCED),
+                )
+                assertEquals(
+                    "Spoken summary.",
+                    cold.getPreparedTextIfCachedInMemory(raw, TtsInputMode.SUMMARIZED, SpokenDetailLevel.BALANCED),
+                )
+            } finally {
+                cold.close()
+            }
+        } finally {
+            cache.close()
+        }
+    }
+
+    @Test
     fun `singleFlight shares one execution across concurrent callers and ref-counts cancellation`() = runBlocking {
         val root = tempFolder.newFolder("tts_singleflight")
         val cache = TtsCache(rootDir = root, ioDispatcher = Dispatchers.IO)

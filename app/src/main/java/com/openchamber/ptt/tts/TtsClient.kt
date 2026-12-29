@@ -9,9 +9,11 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -20,6 +22,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -87,14 +92,21 @@ open class TtsClient(
     private val summarizeTimeoutMs: Long = DEFAULT_SUMMARIZE_TIMEOUT_MS,
     private val voicesTimeoutMs: Long = DEFAULT_VOICES_TIMEOUT_MS,
     private val ttsCache: TtsCache? = null,
+    private val guestPreviewTimeoutMs: Long = DEFAULT_GUEST_PREVIEW_TIMEOUT_MS,
+    private val ttsCallTimeoutMs: Long = DEFAULT_TTS_TIMEOUT_MS,
+    private val smallModelCooldownMs: Long = DEFAULT_SMALL_MODEL_COOLDOWN_MS,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val shouldSkipGeminiBridge: (serverUrl: String) -> Boolean = { false },
 ) {
-    internal val ttsHttpClient: OkHttpClient = if (httpClient.readTimeoutMillis < MIN_TTS_READ_TIMEOUT_MS) {
-        httpClient.newBuilder()
-            .readTimeout(DEFAULT_TTS_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .build()
-    } else {
-        httpClient
-    }
+    internal val ttsHttpClient: OkHttpClient = httpClient.newBuilder()
+        .callTimeout(ttsCallTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(ttsCallTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
+
+    internal val guestPreviewHttpClient: OkHttpClient = httpClient.newBuilder()
+        .callTimeout(guestPreviewTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(guestPreviewTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
 
     internal val summarizeHttpClient: OkHttpClient = httpClient.newBuilder()
         .callTimeout(summarizeTimeoutMs, TimeUnit.MILLISECONDS)
@@ -105,6 +117,8 @@ open class TtsClient(
         .callTimeout(voicesTimeoutMs, TimeUnit.MILLISECONDS)
         .readTimeout(voicesTimeoutMs, TimeUnit.MILLISECONDS)
         .build()
+
+    private val smallModelCooldownUntilMs = ConcurrentHashMap<String, Long>()
 
     suspend fun prepareTextForTts(
         serverUrl: String,
@@ -132,28 +146,8 @@ open class TtsClient(
         return when (inputMode) {
             TtsInputMode.RAW -> PreparedSpeechText(text = trimmed, cacheHit = false)
             TtsInputMode.SANITIZED -> {
-                val cache = ttsCache
-                if (cache != null) {
-                    cache.getPreparedText(trimmed, TtsInputMode.SANITIZED, detailLevel)?.let { cached ->
-                        return PreparedSpeechText(text = cached, cacheHit = true)
-                    }
-                    val flightKey = "prep:${cache.textCacheKey(trimmed, TtsInputMode.SANITIZED, detailLevel)}"
-                    cache.singleFlight(flightKey) {
-                        cache.getPreparedText(trimmed, TtsInputMode.SANITIZED, detailLevel)?.let { cached ->
-                            return@singleFlight PreparedSpeechText(text = cached, cacheHit = true)
-                        }
-                        val (sanitized, isGenuine) = sanitizeForTtsInternal(serverUrl, trimmed)
-                        if (isGenuine) {
-                            cache.putPreparedText(trimmed, TtsInputMode.SANITIZED, detailLevel, sanitized)
-                        }
-                        PreparedSpeechText(text = sanitized, cacheHit = false)
-                    }
-                } else {
-                    PreparedSpeechText(
-                        text = sanitizeForTtsInternal(serverUrl, trimmed).first,
-                        cacheHit = false,
-                    )
-                }
+                val normalized = normalizeSpokenOutput(trimmed).ifEmpty { trimmed }
+                PreparedSpeechText(text = normalized, cacheHit = false)
             }
             TtsInputMode.SUMMARIZED -> {
                 if (!shouldTranslateForSpeech(trimmed)) {
@@ -181,9 +175,9 @@ open class TtsClient(
                             cache.putPreparedText(trimmed, TtsInputMode.SUMMARIZED, detailLevel, normalized)
                             PreparedSpeechText(text = normalized, cacheHit = false)
                         } else {
-                            // Do not poison SUMMARIZED cache with sanitized fallback on transient error.
+                            // Do not poison SUMMARIZED cache with local fallback on transient error.
                             PreparedSpeechText(
-                                text = sanitizeForTtsInternal(serverUrl, trimmed).first,
+                                text = normalizeSpokenOutput(trimmed).ifEmpty { trimmed },
                                 cacheHit = false,
                             )
                         }
@@ -202,7 +196,7 @@ open class TtsClient(
                         )
                     } else {
                         PreparedSpeechText(
-                            text = sanitizeForTtsInternal(serverUrl, trimmed).first,
+                            text = normalizeSpokenOutput(trimmed).ifEmpty { trimmed },
                             cacheHit = false,
                         )
                     }
@@ -220,6 +214,12 @@ open class TtsClient(
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return null
 
+        val baseUrl = OpenChamberHttp.normalizeBaseUrl(serverUrl)
+        val cooldownUntil = smallModelCooldownUntilMs[baseUrl] ?: 0L
+        if (cooldownUntil > clockMs()) {
+            return null
+        }
+
         val cleanLabel = sessionLabel?.trim()?.takeIf { it.isNotEmpty() }
         val prompt = if (cleanLabel != null) {
             "Session: $cleanLabel\n\nAssistant reply:\n$trimmed"
@@ -227,23 +227,27 @@ open class TtsClient(
             trimmed
         }
 
-        val baseUrl = OpenChamberHttp.normalizeBaseUrl(serverUrl)
         val payload = json.encodeToString(
             SmallModelGenerateRequest(
                 prompt = prompt,
                 system = buildSpokenSystemPrompt(detailLevel),
             ),
         )
-        val request = Request.Builder()
-            .url("$baseUrl$SMALL_MODEL_GENERATE_PATH")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", "application/json")
-            .build()
+        val request = OpenChamberHttp.omitDirectoryHeaders(
+            Request.Builder()
+                .url("$baseUrl$SMALL_MODEL_GENERATE_PATH")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json"),
+        ).build()
 
         return try {
             val response = executeBytes(summarizeHttpClient, request, "summarizing text for TTS")
             if (response.statusCode == 401) {
                 throw TtsException(statusCode = 401, message = "Unauthorized summarizing text for TTS")
+            }
+            if (response.statusCode == 404 || response.statusCode in 500..599) {
+                markSmallModelCooldown(baseUrl)
+                return null
             }
             if (response.statusCode !in 200..299 || response.bytes.isEmpty()) {
                 return null
@@ -252,64 +256,53 @@ open class TtsClient(
             if (bodyText.isEmpty()) return null
             val obj = runCatching { json.parseToJsonElement(bodyText) as? JsonObject }.getOrNull()
                 ?: return null
-            obj.stringOrNull("text")?.trim()?.takeIf { it.isNotEmpty() }
+            val generated = obj.stringOrNull("text")?.trim()?.takeIf { it.isNotEmpty() }
+            if (generated != null) {
+                smallModelCooldownUntilMs.remove(baseUrl)
+            }
+            generated
         } catch (ce: CancellationException) {
             throw ce
         } catch (te: TtsException) {
             if (te.statusCode == 401) throw te
+            if (isTimeoutError(te)) {
+                markSmallModelCooldown(baseUrl)
+            }
             null
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (isTimeoutError(t)) {
+                markSmallModelCooldown(baseUrl)
+            }
             null
         }
     }
 
+    private fun markSmallModelCooldown(baseUrl: String) {
+        if (smallModelCooldownMs > 0L) {
+            smallModelCooldownUntilMs[baseUrl] = clockMs() + smallModelCooldownMs
+        }
+    }
+
+    private fun isTimeoutError(t: Throwable): Boolean {
+        if (t is InterruptedIOException || t.cause is InterruptedIOException) return true
+        val msg = t.message.orEmpty()
+        val causeMsg = t.cause?.message.orEmpty()
+        return msg.contains("timeout", ignoreCase = true) ||
+            msg.contains("timed out", ignoreCase = true) ||
+            causeMsg.contains("timeout", ignoreCase = true) ||
+            causeMsg.contains("timed out", ignoreCase = true)
+    }
+
+    /**
+     * Local, zero-latency plain-text sanitizer replacing the retired `/api/text/summarize` (410) endpoint.
+     */
     suspend fun sanitizeForTts(
-        serverUrl: String,
+        @Suppress("UNUSED_PARAMETER") serverUrl: String,
         text: String,
     ): String {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return ""
-        return sanitizeForTtsInternal(serverUrl, trimmed).first
-    }
-
-    private suspend fun sanitizeForTtsInternal(
-        serverUrl: String,
-        trimmed: String,
-    ): Pair<String, Boolean> {
-        val baseUrl = OpenChamberHttp.normalizeBaseUrl(serverUrl)
-        val payload = json.encodeToString(SummarizeRequest(text = trimmed, mode = SUMMARIZE_MODE_TTS))
-        val request = Request.Builder()
-            .url("$baseUrl$SUMMARIZE_PATH")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", "application/json")
-            .build()
-
-        return try {
-            val response = executeBytes(httpClient, request, "sanitizing text for TTS")
-            if (response.statusCode == 401) {
-                throw TtsException(statusCode = 401, message = "Unauthorized sanitizing text for TTS")
-            }
-            if (response.statusCode !in 200..299 || response.bytes.isEmpty()) {
-                return trimmed to false
-            }
-            val bodyText = response.bytes.toString(Charsets.UTF_8).trim()
-            if (bodyText.isEmpty()) {
-                return trimmed to false
-            }
-            val extracted = extractSummaryText(bodyText)
-            if (extracted != null) {
-                extracted to true
-            } else {
-                trimmed to false
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (te: TtsException) {
-            if (te.statusCode == 401) throw te
-            trimmed to false
-        } catch (_: Throwable) {
-            trimmed to false
-        }
+        return normalizeSpokenOutput(trimmed).ifEmpty { trimmed }
     }
 
     suspend fun fetchVoices(
@@ -324,11 +317,12 @@ open class TtsClient(
                 query = mapOf("category" to category),
             ),
         )
-        val request = Request.Builder()
-            .url("$baseUrl$GUEST_TTS_SERVICE_REQUEST_PATH")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", "application/json")
-            .build()
+        val request = OpenChamberHttp.omitDirectoryHeaders(
+            Request.Builder()
+                .url("$baseUrl$GUEST_TTS_SERVICE_REQUEST_PATH")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json"),
+        ).build()
 
         val response = executeBytes(voicesHttpClient, request, "fetching TTS voices")
         if (response.statusCode !in 200..299 || response.bytes.isEmpty()) {
@@ -342,16 +336,17 @@ open class TtsClient(
         val wrapperObj = runCatching { json.parseToJsonElement(wrapperText) as? JsonObject }.getOrNull()
             ?: throw TtsException(statusCode = response.statusCode, message = "Invalid voices response")
         val innerStatus = wrapperObj["status"]?.jsonPrimitive?.intOrNull ?: response.statusCode
+        val safeInnerStatus = mapInnerGuestStatusCode(innerStatus)
         val innerBody = wrapperObj.stringOrNull("body")
-            ?: throw TtsException(statusCode = innerStatus, message = "Missing voices payload")
+            ?: throw TtsException(statusCode = safeInnerStatus, message = "Missing voices payload")
 
         if (innerStatus !in 200..299) {
-            throw TtsException(statusCode = innerStatus, message = "TTS bridge voices error ($innerStatus)")
+            throw TtsException(statusCode = safeInnerStatus, message = "TTS bridge voices error ($innerStatus)")
         }
 
         return runCatching { json.decodeFromString<VoiceCatalog>(innerBody) }
             .getOrElse { err ->
-                throw TtsException(statusCode = innerStatus, message = "Invalid voices JSON: ${err.message}", cause = err)
+                throw TtsException(statusCode = safeInnerStatus, message = "Invalid voices JSON: ${err.message}", cause = err)
             }
     }
 
@@ -360,7 +355,7 @@ open class TtsClient(
         text: String,
         voice: String = DEFAULT_TTS_VOICE,
         engine: TtsEngine,
-        kokoroSpeakerId: Int = DEFAULT_KOKORO_SPEAKER_ID,
+        kokoroSpeakerId: Int? = null,
     ): TtsAudio = synthesizeWithEngineDetailed(
         serverUrl = serverUrl,
         text = text,
@@ -374,7 +369,7 @@ open class TtsClient(
         text: String,
         voice: String = DEFAULT_TTS_VOICE,
         engine: TtsEngine,
-        kokoroSpeakerId: Int = DEFAULT_KOKORO_SPEAKER_ID,
+        kokoroSpeakerId: Int? = null,
     ): SynthesizedSpeechAudio {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) {
@@ -431,9 +426,17 @@ open class TtsClient(
         text: String,
         voice: String,
         engine: TtsEngine,
-        kokoroSpeakerId: Int,
+        kokoroSpeakerId: Int?,
     ): TtsAudio = when (engine) {
-        TtsEngine.GEMINI_BRIDGE -> requestPrimaryTts(baseUrl, text, voice).getOrThrow()
+        TtsEngine.GEMINI_BRIDGE -> {
+            if (shouldSkipGeminiBridge(baseUrl)) {
+                throw TtsException(
+                    statusCode = 503,
+                    message = "Gemini TTS bridge is unavailable on this server",
+                )
+            }
+            requestPrimaryTts(baseUrl, text, voice).getOrThrow()
+        }
         TtsEngine.LOCAL_KOKORO -> requestKokoroFallbackTts(baseUrl, text, kokoroSpeakerId)
         TtsEngine.OPENAI_CLOUD -> requestOpenAiCloudTts(baseUrl, text, voice)
         TtsEngine.MLKIT_GENAI -> throw TtsException(message = "MLKIT_GENAI is handled locally by TtsPlayer")
@@ -445,45 +448,139 @@ open class TtsClient(
         text: String,
         voice: String,
     ): Result<TtsAudio> {
-        val payload = json.encodeToString(
-            TtsSpeakRequest(
-                text = text,
-                baseURL = DEFAULT_TTS_BASE_URL,
+        val chunks = splitTextForSpeech(text, GEMINI_PREVIEW_CHUNK_MAX_CHARS)
+            .ifEmpty { listOf(text) }
+        return try {
+            if (chunks.size == 1) {
+                Result.success(requestSingleGeminiPreviewChunk(baseUrl, chunks.first(), voice))
+            } else {
+                val wavChunks = ArrayList<WavAudio>(chunks.size)
+                for (chunk in chunks) {
+                    val audio = requestSingleGeminiPreviewChunk(baseUrl, chunk, voice)
+                    val wav = try {
+                        WavParser.parse(audio.bytes)
+                    } catch (e: WavParseException) {
+                        throw TtsException(
+                            message = "Gemini TTS bridge returned non-WAV audio for chunked reply: ${e.message}",
+                            cause = e,
+                        )
+                    }
+                    wavChunks += wav
+                }
+                val combined = WavParser.concatenate(wavChunks)
+                Result.success(
+                    TtsAudio(
+                        bytes = WavParser.encode(combined),
+                        contentType = DEFAULT_AUDIO_CONTENT_TYPE,
+                    ),
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (te: TtsException) {
+            Result.failure(te)
+        } catch (t: Throwable) {
+            Result.failure(
+                TtsException(
+                    message = t.message?.takeIf { it.isNotBlank() } ?: "Gemini TTS bridge failed",
+                    cause = t,
+                ),
+            )
+        }
+    }
+
+    private suspend fun requestSingleGeminiPreviewChunk(
+        baseUrl: String,
+        chunkText: String,
+        voice: String,
+    ): TtsAudio {
+        val previewBody = json.encodeToString(
+            GeminiPreviewRequest(
                 voice = voice,
-                model = DEFAULT_TTS_MODEL,
+                input = chunkText,
                 speed = DEFAULT_TTS_SPEED,
             ),
         )
-        val request = Request.Builder()
-            .url("$baseUrl$TTS_SPEAK_PATH")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", AUDIO_ACCEPT_HEADER)
-            .build()
+        val guestPayload = json.encodeToString(
+            GuestServiceRequest(
+                method = "POST",
+                path = PREVIEW_PATH,
+                body = previewBody,
+            ),
+        )
+        val request = OpenChamberHttp.omitDirectoryHeaders(
+            Request.Builder()
+                .url("$baseUrl$GUEST_TTS_SERVICE_REQUEST_PATH")
+                .post(guestPayload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json"),
+        ).build()
 
-        val response = executeBytes(ttsHttpClient, request, "synthesizing primary TTS")
+        val response = executeBytes(guestPreviewHttpClient, request, "synthesizing Gemini TTS preview")
         if (response.statusCode !in 200..299) {
-            return Result.failure(
-                TtsException(
-                    statusCode = response.statusCode,
-                    message = "Primary TTS failed (${response.statusCode})",
-                ),
+            throw TtsException(
+                statusCode = response.statusCode,
+                message = "Gemini TTS bridge failed (${response.statusCode})",
             )
         }
         if (response.bytes.isEmpty()) {
-            return Result.failure(
-                TtsException(
-                    statusCode = response.statusCode,
-                    message = "Primary TTS returned an empty audio body",
-                ),
+            throw TtsException(
+                statusCode = response.statusCode,
+                message = "Gemini TTS bridge returned an empty response",
             )
         }
-        return Result.success(
-            TtsAudio(
-                bytes = response.bytes,
-                contentType = response.contentType ?: DEFAULT_AUDIO_CONTENT_TYPE,
-            ),
-        )
+        val wrapperText = response.bytes.toString(Charsets.UTF_8)
+        val wrapperObj = runCatching { json.parseToJsonElement(wrapperText) as? JsonObject }.getOrNull()
+            ?: throw TtsException(statusCode = response.statusCode, message = "Invalid Gemini TTS bridge response")
+        val innerStatus = wrapperObj["status"]?.jsonPrimitive?.intOrNull ?: response.statusCode
+        val safeInnerStatus = mapInnerGuestStatusCode(innerStatus)
+        val innerBody = wrapperObj.stringOrNull("body")
+        if (innerStatus !in 200..299) {
+            val detail = extractBridgeErrorMessage(innerBody)
+            throw TtsException(
+                statusCode = safeInnerStatus,
+                message = detail ?: "Gemini TTS bridge error ($innerStatus)",
+            )
+        }
+        if (innerBody.isNullOrBlank()) {
+            throw TtsException(statusCode = safeInnerStatus, message = "Missing Gemini TTS bridge audio payload")
+        }
+        val innerObj = runCatching { json.parseToJsonElement(innerBody) as? JsonObject }.getOrNull()
+            ?: throw TtsException(statusCode = safeInnerStatus, message = "Invalid Gemini TTS preview JSON")
+        val audioBase64 = innerObj.stringOrNull("audioBase64")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw TtsException(statusCode = safeInnerStatus, message = "Gemini TTS bridge returned empty audioBase64")
+        val decodedBytes = runCatching { Base64.getDecoder().decode(audioBase64) }.getOrElse { err ->
+            throw TtsException(
+                statusCode = safeInnerStatus,
+                message = "Invalid base64 audio from Gemini TTS bridge: ${err.message}",
+                cause = err,
+            )
+        }
+        if (decodedBytes.isEmpty()) {
+            throw TtsException(statusCode = safeInnerStatus, message = "Gemini TTS bridge returned empty audio")
+        }
+        val contentType = innerObj.stringOrNull("contentType")
+            ?.substringBefore(';')
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: innerObj.stringOrNull("mimeType")
+                ?.substringBefore(';')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_AUDIO_CONTENT_TYPE
+        return TtsAudio(bytes = decodedBytes, contentType = contentType)
     }
+
+    private fun extractBridgeErrorMessage(innerBody: String?): String? {
+        val trimmed = innerBody?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val obj = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+        val msg = obj?.stringOrNull("error") ?: obj?.stringOrNull("message")
+        return msg?.trim()?.takeIf { it.isNotEmpty() }
+            ?: trimmed.takeIf { !trimmed.startsWith("{") }
+    }
+
+    // Never surface inner guest-service 401/403 as OpenChamber session expiry (outer HTTP already authenticated).
+    private fun mapInnerGuestStatusCode(innerStatus: Int): Int =
+        if (innerStatus == 401 || innerStatus == 403) 502 else innerStatus
 
     private suspend fun requestOpenAiCloudTts(
         baseUrl: String,
@@ -499,11 +596,12 @@ open class TtsClient(
                 speed = DEFAULT_TTS_SPEED,
             ),
         )
-        val request = Request.Builder()
-            .url("$baseUrl$TTS_SPEAK_PATH")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", AUDIO_ACCEPT_HEADER)
-            .build()
+        val request = OpenChamberHttp.omitDirectoryHeaders(
+            Request.Builder()
+                .url("$baseUrl$TTS_SPEAK_PATH")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", AUDIO_ACCEPT_HEADER),
+        ).build()
 
         val response = executeBytes(ttsHttpClient, request, "synthesizing OpenAI Cloud TTS")
         if (response.statusCode !in 200..299) {
@@ -527,20 +625,21 @@ open class TtsClient(
     private suspend fun requestKokoroFallbackTts(
         baseUrl: String,
         text: String,
-        speakerId: Int = DEFAULT_KOKORO_SPEAKER_ID,
+        speakerId: Int? = null,
     ): TtsAudio {
-        val payload = json.encodeToString(
-            KokoroSpeakRequest(
-                text = text,
-                speakerId = speakerId,
-                speed = DEFAULT_TTS_SPEED,
-            ),
-        )
-        val request = Request.Builder()
-            .url("$baseUrl$KOKORO_SPEAK_PATH")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Accept", AUDIO_ACCEPT_HEADER)
-            .build()
+        val payload = buildJsonObject {
+            put("text", text)
+            if (speakerId != null) {
+                put("speakerId", speakerId)
+            }
+            put("speed", DEFAULT_TTS_SPEED)
+        }.toString()
+        val request = OpenChamberHttp.omitDirectoryHeaders(
+            Request.Builder()
+                .url("$baseUrl$KOKORO_SPEAK_PATH")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", AUDIO_ACCEPT_HEADER),
+        ).build()
 
         val response = executeBytes(ttsHttpClient, request, "synthesizing Kokoro fallback TTS")
         if (response.statusCode !in 200..299) {
@@ -559,28 +658,6 @@ open class TtsClient(
             bytes = response.bytes,
             contentType = response.contentType ?: DEFAULT_AUDIO_CONTENT_TYPE,
         )
-    }
-
-    private fun extractSummaryText(bodyText: String): String? {
-        val parsed = runCatching { json.parseToJsonElement(bodyText) }.getOrNull()
-        return when (parsed) {
-            is JsonObject -> {
-                val direct = parsed.stringOrNull("summary")
-                    ?: parsed.stringOrNull("text")
-                    ?: parsed.stringOrNull("result")
-                    ?: parsed.stringOrNull("output")
-                val nested = (parsed["data"] as? JsonObject)?.let { data ->
-                    data.stringOrNull("summary")
-                        ?: data.stringOrNull("text")
-                        ?: data.stringOrNull("result")
-                        ?: data.stringOrNull("output")
-                }
-                (direct ?: nested)?.trim()?.takeIf { it.isNotEmpty() }
-            }
-
-            is JsonPrimitive -> parsed.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            else -> if (!bodyText.startsWith("{") && !bodyText.startsWith("[")) bodyText else null
-        }
     }
 
     private suspend fun executeBytes(
@@ -642,27 +719,20 @@ open class TtsClient(
         val method: String,
         val path: String,
         val query: Map<String, String> = emptyMap(),
+        val body: String? = null,
     )
 
     @Serializable
-    private data class SummarizeRequest(
-        val text: String,
-        val mode: String = SUMMARIZE_MODE_TTS,
+    private data class GeminiPreviewRequest(
+        val voice: String,
+        val input: String,
+        val speed: Double = DEFAULT_TTS_SPEED,
     )
 
     @Serializable
     private data class SmallModelGenerateRequest(
         val prompt: String,
         val system: String,
-    )
-
-    @Serializable
-    private data class TtsSpeakRequest(
-        val text: String,
-        val baseURL: String = DEFAULT_TTS_BASE_URL,
-        val voice: String = DEFAULT_TTS_VOICE,
-        val model: String = DEFAULT_TTS_MODEL,
-        val speed: Double = DEFAULT_TTS_SPEED,
     )
 
     @Serializable
@@ -673,23 +743,16 @@ open class TtsClient(
         val speed: Double = DEFAULT_TTS_SPEED,
     )
 
-    @Serializable
-    private data class KokoroSpeakRequest(
-        val text: String,
-        val speakerId: Int = DEFAULT_KOKORO_SPEAKER_ID,
-        val speed: Double = DEFAULT_TTS_SPEED,
-    )
-
     companion object {
-        const val SUMMARIZE_PATH = "/api/text/summarize"
         const val SMALL_MODEL_GENERATE_PATH = OpenChamberHttp.SMALL_MODEL_GENERATE_PATH
         const val TTS_SPEAK_PATH = "/api/tts/speak"
         const val KOKORO_SPEAK_PATH = "/api/dictation/tts/speak"
         const val GUEST_TTS_SERVICE_REQUEST_PATH = "/api/guests/gemini-tts-bridge/service/request"
         const val VOICES_PATH = "/v1/audio/voices"
+        const val PREVIEW_PATH = "/preview"
 
-        const val SUMMARIZE_MODE_TTS = "tts"
         const val TTS_SUMMARIZE_MIN_CHARS = 180
+        const val GEMINI_PREVIEW_CHUNK_MAX_CHARS = 1_200
 
         fun buildSpokenSystemPrompt(detailLevel: SpokenDetailLevel): String {
             val abstractionGuidance = when (detailLevel) {
@@ -712,11 +775,11 @@ open class TtsClient(
                 "- When a table column header lists alternate triggers or aliases (for example `2x Tap or NEXT` and `3x Tap, PREV, or X`), state that mapping once up front before reading the rows, and keep state-level metadata columns (such as earcons) bound to the state itself rather than inventing per-action side effects.\n" +
                 "Spoken phrasing rules:\n" +
                 "- Never speak literal separator names like 'underscore', 'dash', or 'slash' chains: " +
-                "turn `SEND_GRACE` into 'Send Grace', `gemini-3.8-flash-lite-tts` into 'Gemini 3.8 Flash Lite TTS', `openchamber_api35` into 'openchamber API 35', " +
+                "turn `SEND_GRACE` into 'Send Grace', `my-service-v2` into 'my service v2', `worker_pool_01` into 'worker pool 01', " +
                 "and `src/auth/AuthService.kt` into 'AuthService dot kt under src auth'.\n" +
                 "- Expand shorthands cleanly: say 'single tap', 'double tap', 'triple tap' (never 'one times tap'), 'or' for `/` between triggers (never 'for'), 'Previous' (never 'Prev'), 'undoes' (never 'undos'), '2025 to 2026' for ranges, and 'reduced by' vs 'down to' accurately.\n" +
-                "- Never read hex codes, commit SHAs, SHA-256 digests, UUIDs, or opaque session IDs aloud—refer to them by meaning ('the PLAY opcode', 'updated digest', 'the explore task') unless comparing two exact hashes is the main subject; keep 4-digit port numbers as normal numbers ('port 4006') and turn HTTP codes into speech ('four oh one unauthorized').\n" +
-                "- Cite URLs by source or bare domain only ('on granda dot org', 'on arXiv'), and paraphrase CLI commands/loopback URLs ('with the server flag on localhost port 4096') without raw `http://` or `--`.\n" +
+                "- Never read hex codes, commit SHAs, SHA-256 digests, UUIDs, or opaque session IDs aloud—refer to them by meaning ('the PLAY opcode', 'updated digest', 'the explore task') unless comparing two exact hashes is the main subject; keep 4-digit port numbers as normal numbers ('port 8080') and turn HTTP codes into speech ('four oh one unauthorized').\n" +
+                "- Cite URLs by source or bare domain only ('on granda dot org', 'on arXiv'), and paraphrase CLI commands/loopback URLs ('with the server flag on localhost port 3000') without raw `http://` or `--`.\n" +
                 "- Use commas, periods, double dashes (--), ellipses (...), and sparing ALL CAPS on critical status words for pacing. Never output markdown syntax, bullet characters, backticks, bracketed/angle-bracket audio tags, SSML, or IPA.\n" +
                 abstractionGuidance
         }
@@ -758,9 +821,7 @@ open class TtsClient(
 
         private val MARKDOWN_LINE_REGEX = Regex("""(?m)^\s*(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|\|.+\|)""")
         private val PATH_LIKE_REGEX = Regex("""(?:^|\s)(?:~?/|[\w.-]+/[\w./-]+)""")
-        const val DEFAULT_TTS_BASE_URL = "http://127.0.0.1:4005/v1"
         const val DEFAULT_TTS_VOICE = "Kore"
-        const val DEFAULT_TTS_MODEL = "google/gemini-3.8-flash-lite-tts"
         const val DEFAULT_OPENAI_VOICE = VoicePipelineDefaults.DEFAULT_OPENAI_VOICE
         const val DEFAULT_OPENAI_MODEL = "gpt-4o-mini-tts"
         const val DEFAULT_TTS_SPEED = 1.0
@@ -776,10 +837,11 @@ open class TtsClient(
 
         internal fun normalizeOpenAiVoice(voice: String): String =
             normalizeOpenAiVoiceOrNull(voice) ?: DEFAULT_OPENAI_VOICE
-        const val DEFAULT_KOKORO_SPEAKER_ID = 0
-        const val MIN_TTS_READ_TIMEOUT_MS = 60_000L
-        const val DEFAULT_TTS_READ_TIMEOUT_MS = 90_000L
-        const val DEFAULT_SUMMARIZE_TIMEOUT_MS = 10_000L
+
+        const val DEFAULT_TTS_TIMEOUT_MS = 20_000L
+        const val DEFAULT_GUEST_PREVIEW_TIMEOUT_MS = 15_000L
+        const val DEFAULT_SUMMARIZE_TIMEOUT_MS = 6_000L
+        const val DEFAULT_SMALL_MODEL_COOLDOWN_MS = 60_000L
         const val DEFAULT_VOICES_TIMEOUT_MS = 12_000L
 
         private const val DEFAULT_AUDIO_CONTENT_TYPE = "audio/wav"

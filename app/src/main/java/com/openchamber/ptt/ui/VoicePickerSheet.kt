@@ -6,12 +6,14 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -22,9 +24,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -55,13 +59,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.openchamber.ptt.R
+import com.openchamber.ptt.network.BridgeReadiness
 import com.openchamber.ptt.tts.MlKitTtsVoiceSummary
 import com.openchamber.ptt.tts.RoleVoiceProfileMap
 import com.openchamber.ptt.tts.SystemTtsVoiceSummary
@@ -85,6 +93,7 @@ internal fun VoicePickerScreen(
     geminiVoices: List<TtsVoice>,
     isLoadingGemini: Boolean,
     geminiError: String?,
+    ttsBridgeReadiness: BridgeReadiness = BridgeReadiness.Unknown,
     onRefreshGemini: () -> Unit,
     onEnsureGeminiLoaded: () -> Unit = onRefreshGemini,
     onSelectGeminiVoice: (VoiceRole, String?) -> Unit,
@@ -135,7 +144,7 @@ internal fun VoicePickerScreen(
                 actions = {
                     VoiceRefreshIconButton(
                         activeEngine = activeEngine,
-                        isLoadingGemini = isLoadingGemini,
+                        isLoadingGemini = isLoadingGemini || ttsBridgeReadiness is BridgeReadiness.Checking,
                         isLoadingSystemVoices = isLoadingSystemVoices,
                         onRefreshGemini = onRefreshGemini,
                         onRefreshMlKit = onRefreshMlKit,
@@ -153,6 +162,7 @@ internal fun VoicePickerScreen(
             geminiVoices = geminiVoices,
             isLoadingGemini = isLoadingGemini,
             geminiError = geminiError,
+            ttsBridgeReadiness = ttsBridgeReadiness,
             onRefreshGemini = onRefreshGemini,
             onEnsureGeminiLoaded = onEnsureGeminiLoaded,
             onSelectGeminiVoice = onSelectGeminiVoice,
@@ -188,6 +198,7 @@ internal fun VoicePickerSheet(
     geminiVoices: List<TtsVoice>,
     isLoadingGemini: Boolean,
     geminiError: String?,
+    ttsBridgeReadiness: BridgeReadiness = BridgeReadiness.Unknown,
     onRefreshGemini: () -> Unit,
     onEnsureGeminiLoaded: () -> Unit = onRefreshGemini,
     onSelectGeminiVoice: (VoiceRole, String?) -> Unit,
@@ -242,7 +253,7 @@ internal fun VoicePickerSheet(
                 )
                 VoiceRefreshIconButton(
                     activeEngine = activeEngine,
-                    isLoadingGemini = isLoadingGemini,
+                    isLoadingGemini = isLoadingGemini || ttsBridgeReadiness is BridgeReadiness.Checking,
                     isLoadingSystemVoices = isLoadingSystemVoices,
                     onRefreshGemini = onRefreshGemini,
                     onRefreshMlKit = onRefreshMlKit,
@@ -258,6 +269,7 @@ internal fun VoicePickerSheet(
                 geminiVoices = geminiVoices,
                 isLoadingGemini = isLoadingGemini,
                 geminiError = geminiError,
+                ttsBridgeReadiness = ttsBridgeReadiness,
                 onRefreshGemini = onRefreshGemini,
                 onEnsureGeminiLoaded = onEnsureGeminiLoaded,
                 onSelectGeminiVoice = onSelectGeminiVoice,
@@ -297,7 +309,17 @@ private fun VoiceRefreshIconButton(
 ) {
     when (activeEngine) {
         TtsEngine.GEMINI_BRIDGE -> {
-            IconButton(onClick = onRefreshGemini, enabled = !isLoadingGemini) {
+            IconButton(
+                onClick = onRefreshGemini,
+                enabled = !isLoadingGemini,
+                modifier = Modifier.semantics {
+                    contentDescription = if (isLoadingGemini) {
+                        "Refreshing Gemini voices"
+                    } else {
+                        "Refresh Gemini voices"
+                    }
+                },
+            ) {
                 if (isLoadingGemini) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
@@ -306,21 +328,36 @@ private fun VoiceRefreshIconButton(
                 } else {
                     Icon(
                         painter = painterResource(R.drawable.ic_refresh),
-                        contentDescription = "Refresh Gemini voices",
+                        contentDescription = null,
                     )
                 }
             }
         }
         TtsEngine.MLKIT_GENAI -> {
-            IconButton(onClick = onRefreshMlKit) {
+            IconButton(
+                onClick = onRefreshMlKit,
+                modifier = Modifier.semantics {
+                    contentDescription = "Refresh ML Kit voices"
+                },
+            ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_refresh),
-                    contentDescription = "Refresh ML Kit voices",
+                    contentDescription = null,
                 )
             }
         }
         TtsEngine.ANDROID_SYSTEM -> {
-            IconButton(onClick = onRefreshSystemVoices, enabled = !isLoadingSystemVoices) {
+            IconButton(
+                onClick = onRefreshSystemVoices,
+                enabled = !isLoadingSystemVoices,
+                modifier = Modifier.semantics {
+                    contentDescription = if (isLoadingSystemVoices) {
+                        "Refreshing system voices"
+                    } else {
+                        "Refresh system voices"
+                    }
+                },
+            ) {
                 if (isLoadingSystemVoices) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
@@ -329,7 +366,7 @@ private fun VoiceRefreshIconButton(
                 } else {
                     Icon(
                         painter = painterResource(R.drawable.ic_refresh),
-                        contentDescription = "Refresh system voices",
+                        contentDescription = null,
                     )
                 }
             }
@@ -348,6 +385,7 @@ internal fun VoicePickerContent(
     geminiVoices: List<TtsVoice>,
     isLoadingGemini: Boolean,
     geminiError: String?,
+    ttsBridgeReadiness: BridgeReadiness = BridgeReadiness.Unknown,
     onRefreshGemini: () -> Unit,
     onEnsureGeminiLoaded: () -> Unit = onRefreshGemini,
     onSelectGeminiVoice: (VoiceRole, String?) -> Unit,
@@ -384,8 +422,14 @@ internal fun VoicePickerContent(
     val activeEngine = assignedProvider ?: primaryEngine ?: TtsEngine.GEMINI_BRIDGE
     val isFollowingTtsOrderWithNoEnabledFallback = assignedProvider == null && primaryEngine == null
 
-    LaunchedEffect(activeEngine) {
-        if (shouldAutoLoadGeminiVoices(activeEngine, geminiVoices.isEmpty(), isLoadingGemini)) {
+    LaunchedEffect(activeEngine, ttsBridgeReadiness) {
+        if (shouldAutoLoadGeminiVoices(
+                activeEngine = activeEngine,
+                geminiVoicesEmpty = geminiVoices.isEmpty(),
+                isLoadingGemini = isLoadingGemini,
+                ttsBridgeReadiness = ttsBridgeReadiness,
+            )
+        ) {
             onEnsureGeminiLoaded()
         }
     }
@@ -485,192 +529,258 @@ internal fun VoicePickerContent(
         }
     }
 
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                VoiceRole.entries.forEach { role ->
-                    val isRoleSelected = activeRole == role
-                    FilterChip(
-                        selected = isRoleSelected,
-                        onClick = { onActiveRoleChange(role) },
-                        label = { Text(role.shortTitle) },
-                        leadingIcon = if (isRoleSelected) {
-                            {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_check),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(FilterChipDefaults.IconSize),
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                        colors = tonalSelectedChipColors(),
-                        border = tonalSelectedChipBorder(isRoleSelected),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    )
-                }
-            }
-            Text(
-                text = "${activeRole.subtitle} · Active: $activeRoleSummary",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+    val geminiBridgeNotice = remember(ttsBridgeReadiness) {
+        formatVoicePickerBridgeNotice(ttsBridgeReadiness)
+    }
+    val isCheckingGeminiBridge = ttsBridgeReadiness is BridgeReadiness.Checking
+    val showGeminiCatalog = geminiBridgeNotice == null ||
+        geminiVoices.isNotEmpty() ||
+        isLoadingGemini ||
+        isCheckingGeminiBridge
+    val hasCatalogList = when (activeEngine) {
+        TtsEngine.GEMINI_BRIDGE -> showGeminiCatalog
+        TtsEngine.MLKIT_GENAI -> mlKitVoices.isNotEmpty()
+        TtsEngine.OPENAI_CLOUD, TtsEngine.ANDROID_SYSTEM -> true
+        TtsEngine.LOCAL_KOKORO -> false
+    }
 
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = "Provider for ${activeRole.shortTitle}",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-            FlowRow(
+    @Composable
+    fun renderPickerHeader(horizontalPadding: Dp) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = horizontalPadding),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                val followSelected = assignedProvider == null
-                val followLabel = primaryEngine?.let { "TTS Order (${it.shortTitle})" } ?: "TTS Order (Off)"
-                FilterChip(
-                    selected = followSelected,
-                    onClick = { onSetRolePreferredEngine(activeRole, null) },
-                    label = { Text(followLabel) },
-                    colors = tonalSelectedChipColors(),
-                    border = tonalSelectedChipBorder(followSelected),
-                    modifier = Modifier.heightIn(min = 48.dp),
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    VoiceRole.entries.forEach { role ->
+                        val isRoleSelected = activeRole == role
+                        FilterChip(
+                            selected = isRoleSelected,
+                            onClick = { onActiveRoleChange(role) },
+                            label = { Text(role.shortTitle) },
+                            leadingIcon = if (isRoleSelected) {
+                                {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_check),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(FilterChipDefaults.IconSize),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            colors = tonalSelectedChipColors(),
+                            border = tonalSelectedChipBorder(isRoleSelected),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = "${activeRole.subtitle} · Active: $activeRoleSummary",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                orderedEngines.forEach { engine ->
-                    val selected = assignedProvider == engine
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Provider for ${activeRole.shortTitle}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = horizontalPadding),
+                )
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = horizontalPadding),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val followSelected = assignedProvider == null
+                    val followLabel = primaryEngine?.let { "TTS Order (${it.shortTitle})" } ?: "TTS Order (Off)"
                     FilterChip(
-                        selected = selected,
-                        onClick = { onSetRolePreferredEngine(activeRole, engine) },
-                        label = { Text(engine.shortTitle) },
+                        selected = followSelected,
+                        onClick = { onSetRolePreferredEngine(activeRole, null) },
+                        label = { Text(followLabel) },
                         colors = tonalSelectedChipColors(),
-                        border = tonalSelectedChipBorder(selected),
+                        border = tonalSelectedChipBorder(followSelected),
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
+                    orderedEngines.forEach { engine ->
+                        val selected = assignedProvider == engine
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSetRolePreferredEngine(activeRole, engine) },
+                            label = { Text(engine.shortTitle) },
+                            colors = tonalSelectedChipColors(),
+                            border = tonalSelectedChipBorder(selected),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
                 }
+                Text(
+                    text = if (assignedProvider != null) {
+                        "Uses ${assignedProvider.title} first for ${activeRole.title}, falling back to TTS Order on failure."
+                    } else if (primaryEngine != null) {
+                        "Follows global TTS Order (currently ${primaryEngine.title}). Pick any provider above to assign it directly."
+                    } else {
+                        "All engines in global TTS Order are turned off."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = horizontalPadding),
+                )
             }
-            Text(
-                text = if (assignedProvider != null) {
-                    "Uses ${assignedProvider.title} first for ${activeRole.title}, falling back to TTS Order on failure."
-                } else if (primaryEngine != null) {
-                    "Follows global TTS Order (currently ${primaryEngine.title}). Pick any provider above to assign it directly."
-                } else {
-                    "All engines in global TTS Order are turned off."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp),
+
+            if (isFollowingTtsOrderWithNoEnabledFallback) {
+                SettingsInlineNotice(
+                    text = "Pick a provider chip above for ${activeRole.shortTitle}, or enable an engine in TTS Order.",
+                    tone = SettingsNoticeTone.WARNING,
+                    actionLabel = if (onOpenTtsSettings != null) "TTS Order" else null,
+                    onAction = onOpenTtsSettings,
+                    modifier = Modifier.padding(horizontal = horizontalPadding),
+                )
+            }
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                modifier = Modifier.padding(horizontal = horizontalPadding),
             )
         }
+    }
 
-        if (isFollowingTtsOrderWithNoEnabledFallback) {
-            SettingsInlineNotice(
-                text = "Pick a provider chip above for ${activeRole.shortTitle}, or enable an engine in TTS Order.",
-                tone = SettingsNoticeTone.WARNING,
-                actionLabel = if (onOpenTtsSettings != null) "TTS Order" else null,
-                onAction = onOpenTtsSettings,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-        }
+    BoxWithConstraints(modifier = modifier) {
+        val fontScale = LocalDensity.current.fontScale
+        val useCompactScroll = maxHeight < 480.dp || (maxWidth < 360.dp && fontScale > 1.15f)
+        val sheetListMaxHeight = maxHeight.coerceAtMost(460.dp)
 
-        HorizontalDivider(
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = expandListToFillHeight)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        @Composable
+        fun renderEngineBody(
+            useUnifiedListScroll: Boolean,
+            listContainerModifier: Modifier,
         ) {
-            val listContainerModifier = if (expandListToFillHeight) {
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            } else {
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .heightIn(max = 320.dp)
-            }
             when (activeEngine) {
                 TtsEngine.GEMINI_BRIDGE -> {
                     val explicitGemini = activeAssignment.geminiVoice?.trim()?.takeIf { it.isNotEmpty() }
                     val effectiveAgentGemini = explicitGemini ?: TtsClient.DEFAULT_TTS_VOICE
                     val autoGeminiLabel = autoResolved.voiceId?.takeIf { it.isNotBlank() }
                         ?: TtsClient.DEFAULT_TTS_VOICE
-                    val showAutoRow = activeRole != VoiceRole.AGENT &&
-                        (geminiQuery.isBlank() ||
-                            "auto $autoGeminiLabel".lowercase().contains(geminiQuery.trim().lowercase()))
-
-                    SearchableVoiceCatalogList(
-                        items = filteredGemini.map { voice ->
-                            val selected = if (activeRole == VoiceRole.AGENT) {
-                                effectiveAgentGemini.equals(voice.id, ignoreCase = true)
-                            } else {
-                                explicitGemini != null && explicitGemini.equals(voice.id, ignoreCase = true)
-                            }
-                            val meta = listOfNotNull(
-                                voice.style.takeIf { it.isNotBlank() },
-                                voice.gender.takeIf { it.isNotBlank() },
-                                voice.accent.takeIf { it.isNotBlank() },
-                            ).joinToString(" · ")
-                            VoiceCatalogItem(
-                                key = voice.id,
-                                title = voice.label,
-                                subtitle = meta.ifBlank { null },
-                                selected = selected,
-                                onClick = { onSelectGeminiVoice(activeRole, voice.id) },
-                                onPreview = {
-                                    onPreviewVoice(activeRole, TtsEngine.GEMINI_BRIDGE, voice.id)
-                                },
-                            )
-                        },
-                        modifier = listContainerModifier,
-                        searchQuery = geminiQuery,
-                        onSearchQueryChange = { geminiQuery = it },
-                        searchLabel = "Search Gemini voices",
-                        errorText = geminiError,
-                        autoOption = if (showAutoRow) {
-                            VoiceCatalogItem(
-                                key = "__auto_gemini__",
-                                title = "Auto ($autoGeminiLabel)",
-                                subtitle = "Stays distinct from Main Agent automatically",
-                                selected = explicitGemini == null,
-                                onClick = { onSelectGeminiVoice(activeRole, null) },
-                                onPreview = {
-                                    onPreviewVoice(activeRole, TtsEngine.GEMINI_BRIDGE, autoGeminiLabel)
-                                },
-                            )
-                        } else {
-                            null
-                        },
-                        isLoading = isLoadingGemini,
-                        emptyState = VoiceCatalogEmptyState(
-                            message = if (geminiVoices.isEmpty()) "No Gemini voices loaded" else "No matching voices",
-                            actionLabel = if (geminiVoices.isEmpty()) "Reload voices" else null,
-                            onAction = if (geminiVoices.isEmpty()) onRefreshGemini else null,
-                        ),
+                    val showAutoRow = shouldShowGeminiAutoRow(
+                        activeRole = activeRole,
+                        bridgeNoticePresent = geminiBridgeNotice != null,
+                        geminiVoicesEmpty = geminiVoices.isEmpty(),
+                        query = geminiQuery,
+                        autoGeminiLabel = autoGeminiLabel,
                     )
+
+                    if (!showGeminiCatalog) {
+                        SettingsInlineNotice(
+                            text = geminiBridgeNotice,
+                            tone = ttsBridgeNoticeTone(ttsBridgeReadiness),
+                            actionLabel = "Retry",
+                            onAction = onRefreshGemini,
+                        )
+                    } else {
+                        if (!useUnifiedListScroll && geminiBridgeNotice != null) {
+                            SettingsInlineNotice(
+                                text = geminiBridgeNotice,
+                                tone = ttsBridgeNoticeTone(ttsBridgeReadiness),
+                                actionLabel = "Retry",
+                                onAction = onRefreshGemini,
+                            )
+                        }
+
+                        SearchableVoiceCatalogList(
+                            items = filteredGemini.map { voice ->
+                                val selected = if (activeRole == VoiceRole.AGENT) {
+                                    effectiveAgentGemini.equals(voice.id, ignoreCase = true)
+                                } else {
+                                    explicitGemini != null && explicitGemini.equals(voice.id, ignoreCase = true)
+                                }
+                                val meta = listOfNotNull(
+                                    voice.style.takeIf { it.isNotBlank() },
+                                    voice.gender.takeIf { it.isNotBlank() },
+                                    voice.accent.takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                                VoiceCatalogItem(
+                                    key = voice.id,
+                                    title = voice.label,
+                                    subtitle = meta.ifBlank { null },
+                                    selected = selected,
+                                    onClick = { onSelectGeminiVoice(activeRole, voice.id) },
+                                    onPreview = {
+                                        onPreviewVoice(activeRole, TtsEngine.GEMINI_BRIDGE, voice.id)
+                                    },
+                                )
+                            },
+                            modifier = listContainerModifier,
+                            headerContent = if (useUnifiedListScroll) {
+                                {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        renderPickerHeader(horizontalPadding = 0.dp)
+                                        if (geminiBridgeNotice != null) {
+                                            SettingsInlineNotice(
+                                                text = geminiBridgeNotice,
+                                                tone = ttsBridgeNoticeTone(ttsBridgeReadiness),
+                                                actionLabel = "Retry",
+                                                onAction = onRefreshGemini,
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            searchQuery = if (geminiVoices.isNotEmpty() || geminiBridgeNotice == null) geminiQuery else null,
+                            onSearchQueryChange = if (geminiVoices.isNotEmpty() || geminiBridgeNotice == null) {
+                                { geminiQuery = it }
+                            } else {
+                                null
+                            },
+                            searchLabel = if (geminiVoices.isNotEmpty() || geminiBridgeNotice == null) {
+                                "Search Gemini voices"
+                            } else {
+                                null
+                            },
+                            errorText = if (geminiBridgeNotice != null) null else geminiError,
+                            autoOption = if (showAutoRow) {
+                                VoiceCatalogItem(
+                                    key = "__auto_gemini__",
+                                    title = "Auto ($autoGeminiLabel)",
+                                    subtitle = "Stays distinct from Main Agent automatically",
+                                    selected = explicitGemini == null,
+                                    onClick = { onSelectGeminiVoice(activeRole, null) },
+                                    onPreview = {
+                                        onPreviewVoice(activeRole, TtsEngine.GEMINI_BRIDGE, autoGeminiLabel)
+                                    },
+                                )
+                            } else {
+                                null
+                            },
+                            isLoading = isLoadingGemini || isCheckingGeminiBridge,
+                            emptyState = if (geminiBridgeNotice != null && geminiVoices.isEmpty()) {
+                                null
+                            } else {
+                                VoiceCatalogEmptyState(
+                                    message = if (geminiVoices.isEmpty()) "No Gemini voices loaded" else "No matching voices",
+                                    actionLabel = if (geminiVoices.isEmpty()) "Reload voices" else null,
+                                    onAction = if (geminiVoices.isEmpty()) onRefreshGemini else null,
+                                )
+                            },
+                        )
+                    }
                 }
 
                 TtsEngine.MLKIT_GENAI -> {
@@ -732,6 +842,44 @@ internal fun VoicePickerContent(
                             it.name.equals(explicitMlKit ?: autoResolved.voiceId, ignoreCase = true)
                         } ?: mlKitVoices.firstOrNull()
                         val effectiveAgentMlKit = explicitMlKit ?: autoResolved.voiceId
+                        val mlKitFooter: (@Composable () -> Unit)? = if (
+                            activeChoice?.availability == MlKitAvailability.DOWNLOADABLE ||
+                            !mlKitDownloadStatus.isNullOrBlank()
+                        ) {
+                            {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (activeChoice?.availability == MlKitAvailability.DOWNLOADABLE) {
+                                        FilledTonalButton(
+                                            onClick = { onDownloadMlKitVoice(activeChoice.name) },
+                                            enabled = !isDownloadingMlKit,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp),
+                                        ) {
+                                            Text(
+                                                if (isDownloadingMlKit) {
+                                                    "Downloading ${activeChoice.name}…"
+                                                } else {
+                                                    "Download ${activeChoice.name}"
+                                                },
+                                            )
+                                        }
+                                    }
+                                    if (!mlKitDownloadStatus.isNullOrBlank()) {
+                                        Text(
+                                            text = mlKitDownloadStatus,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            null
+                        }
 
                         SearchableVoiceCatalogList(
                             items = mlKitVoices.map { voice ->
@@ -764,6 +912,12 @@ internal fun VoicePickerContent(
                                 )
                             },
                             modifier = listContainerModifier,
+                            headerContent = if (useUnifiedListScroll) {
+                                { renderPickerHeader(horizontalPadding = 0.dp) }
+                            } else {
+                                null
+                            },
+                            footerContent = if (useUnifiedListScroll) mlKitFooter else null,
                             autoOption = if (activeRole != VoiceRole.AGENT) {
                                 VoiceCatalogItem(
                                     key = "__auto_mlkit__",
@@ -782,30 +936,8 @@ internal fun VoicePickerContent(
                             },
                         )
 
-                        if (activeChoice?.availability == MlKitAvailability.DOWNLOADABLE) {
-                            FilledTonalButton(
-                                onClick = { onDownloadMlKitVoice(activeChoice.name) },
-                                enabled = !isDownloadingMlKit,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp),
-                            ) {
-                                Text(
-                                    if (isDownloadingMlKit) {
-                                        "Downloading ${activeChoice.name}…"
-                                    } else {
-                                        "Download ${activeChoice.name}"
-                                    },
-                                )
-                            }
-                        }
-
-                        if (!mlKitDownloadStatus.isNullOrBlank()) {
-                            Text(
-                                text = mlKitDownloadStatus,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        if (!useUnifiedListScroll) {
+                            mlKitFooter?.invoke()
                         }
                     }
                 }
@@ -842,6 +974,11 @@ internal fun VoicePickerContent(
                             )
                         },
                         modifier = listContainerModifier,
+                        headerContent = if (useUnifiedListScroll) {
+                            { renderPickerHeader(horizontalPadding = 0.dp) }
+                        } else {
+                            null
+                        },
                         searchQuery = openAiQuery,
                         onSearchQueryChange = { openAiQuery = it },
                         searchLabel = "Search OpenAI voices",
@@ -870,6 +1007,24 @@ internal fun VoicePickerContent(
                     } ?: "System default"
                     val showAutoRow = systemQuery.isBlank() ||
                         "auto $autoSystemLabel system default".lowercase().contains(systemQuery.trim().lowercase())
+                    val systemFooter: @Composable () -> Unit = {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent("com.android.settings.TTS_SETTINGS").apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        },
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Text("Open Android TTS settings")
+                        }
+                    }
 
                     SearchableVoiceCatalogList(
                         items = filteredSystem.map { voice ->
@@ -887,6 +1042,12 @@ internal fun VoicePickerContent(
                             )
                         },
                         modifier = listContainerModifier,
+                        headerContent = if (useUnifiedListScroll) {
+                            { renderPickerHeader(horizontalPadding = 0.dp) }
+                        } else {
+                            null
+                        },
+                        footerContent = if (useUnifiedListScroll) systemFooter else null,
                         searchQuery = systemQuery,
                         onSearchQueryChange = { systemQuery = it },
                         searchLabel = "Search system voices",
@@ -915,21 +1076,8 @@ internal fun VoicePickerContent(
                         },
                     )
 
-                    OutlinedButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent("com.android.settings.TTS_SETTINGS").apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    },
-                                )
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Text("Open Android TTS settings")
+                    if (!useUnifiedListScroll) {
+                        systemFooter()
                     }
                 }
 
@@ -948,7 +1096,7 @@ internal fun VoicePickerContent(
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
-                                text = "Local Kokoro synthesizes on your OpenChamber host via /api/dictation/tts/speak using the server's default speaker.",
+                                text = "Local Kokoro synthesizes on your OpenChamber host using the server's default speaker.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -971,6 +1119,82 @@ internal fun VoicePickerContent(
                 }
             }
         }
+
+        when {
+            !hasCatalogList -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (expandListToFillHeight) Modifier.fillMaxHeight() else Modifier)
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    renderPickerHeader(horizontalPadding = 16.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        renderEngineBody(
+                            useUnifiedListScroll = false,
+                            listContainerModifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            useCompactScroll -> {
+                val unifiedModifier = if (expandListToFillHeight) {
+                    Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 16.dp)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = sheetListMaxHeight)
+                        .padding(horizontal = 16.dp)
+                }
+                renderEngineBody(
+                    useUnifiedListScroll = true,
+                    listContainerModifier = unifiedModifier,
+                )
+            }
+
+            else -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (expandListToFillHeight) Modifier.fillMaxHeight() else Modifier),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    renderPickerHeader(horizontalPadding = 16.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = expandListToFillHeight)
+                            .padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val listContainerModifier = if (expandListToFillHeight) {
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        } else {
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .heightIn(max = 320.dp)
+                        }
+                        renderEngineBody(
+                            useUnifiedListScroll = false,
+                            listContainerModifier = listContainerModifier,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -989,16 +1213,51 @@ private data class VoiceCatalogEmptyState(
     val onAction: (() -> Unit)? = null,
 )
 
+internal fun shouldShowGeminiAutoRow(
+    activeRole: VoiceRole,
+    bridgeNoticePresent: Boolean,
+    geminiVoicesEmpty: Boolean,
+    query: String,
+    autoGeminiLabel: String,
+): Boolean {
+    if (activeRole == VoiceRole.AGENT) return false
+    if (bridgeNoticePresent && geminiVoicesEmpty) return false
+    return query.isBlank() || "auto $autoGeminiLabel".lowercase().contains(query.trim().lowercase())
+}
+
 internal fun shouldAutoLoadGeminiVoices(
     activeEngine: TtsEngine,
     geminiVoicesEmpty: Boolean,
     isLoadingGemini: Boolean,
-): Boolean = activeEngine == TtsEngine.GEMINI_BRIDGE && geminiVoicesEmpty && !isLoadingGemini
+    ttsBridgeReadiness: BridgeReadiness = BridgeReadiness.Unknown,
+): Boolean = activeEngine == TtsEngine.GEMINI_BRIDGE &&
+    geminiVoicesEmpty &&
+    !isLoadingGemini &&
+    !ttsBridgeReadiness.shouldSkipRuntimeCalls &&
+    ttsBridgeReadiness !is BridgeReadiness.Checking
+
+internal fun formatVoicePickerBridgeNotice(readiness: BridgeReadiness): String? = when (readiness) {
+    BridgeReadiness.NotInstalled ->
+        "Gemini Bridge isn't installed on this server. Install the extension on your host or pick another provider above."
+    is BridgeReadiness.Disabled ->
+        "Gemini Bridge is disabled on this server. Enable it in OpenChamber settings or pick another provider above."
+    is BridgeReadiness.Unconfigured ->
+        "Gemini Bridge needs setup on this server before neural voices can load. Finish setup on your host or pick another provider above."
+    is BridgeReadiness.ServiceFailed ->
+        "Gemini Bridge isn't responding on this server. Check the host service and retry, or pick another provider above."
+    BridgeReadiness.Unknown,
+    BridgeReadiness.Checking,
+    is BridgeReadiness.Ready,
+    is BridgeReadiness.Error,
+    -> null
+}
 
 @Composable
 private fun SearchableVoiceCatalogList(
     items: List<VoiceCatalogItem>,
     modifier: Modifier = Modifier,
+    headerContent: (@Composable () -> Unit)? = null,
+    footerContent: (@Composable () -> Unit)? = null,
     searchQuery: String? = null,
     onSearchQueryChange: ((String) -> Unit)? = null,
     searchLabel: String? = null,
@@ -1007,6 +1266,76 @@ private fun SearchableVoiceCatalogList(
     isLoading: Boolean = false,
     emptyState: VoiceCatalogEmptyState? = null,
 ) {
+    if (headerContent != null) {
+        LazyColumn(
+            modifier = modifier.selectableGroup(),
+            contentPadding = PaddingValues(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item(key = "__header__") {
+                headerContent()
+            }
+            if (searchQuery != null && onSearchQueryChange != null && searchLabel != null) {
+                item(key = "__search__") {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchQueryChange,
+                        label = { Text(searchLabel) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            if (!errorText.isNullOrBlank()) {
+                item(key = "__error__") {
+                    Text(
+                        text = errorText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+            if (autoOption != null) {
+                item(key = autoOption.key) {
+                    VoiceOptionRow(
+                        title = autoOption.title,
+                        subtitle = autoOption.subtitle,
+                        selected = autoOption.selected,
+                        onClick = autoOption.onClick,
+                        onPreview = autoOption.onPreview,
+                    )
+                }
+            }
+            if (items.isEmpty() && !isLoading) {
+                if (emptyState != null) {
+                    item(key = "__empty__") {
+                        VoiceCatalogEmptyNotice(
+                            emptyState = emptyState,
+                            verticalPadding = 12.dp,
+                            spacing = 4.dp,
+                        )
+                    }
+                }
+            } else {
+                items(items, key = { it.key }) { item ->
+                    VoiceOptionRow(
+                        title = item.title,
+                        subtitle = item.subtitle,
+                        selected = item.selected,
+                        onClick = item.onClick,
+                        onPreview = item.onPreview,
+                    )
+                }
+            }
+            if (footerContent != null) {
+                item(key = "__footer__") {
+                    footerContent()
+                }
+            }
+        }
+        return
+    }
+
     if (searchQuery != null && onSearchQueryChange != null && searchLabel != null) {
         OutlinedTextField(
             value = searchQuery,

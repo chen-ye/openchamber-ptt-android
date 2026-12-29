@@ -90,11 +90,12 @@ class EventStreamClientTest {
             val baseUrl = server.url("/").toString().trimEnd('/')
             val events = streamClient
                 .observeTurnEvents(serverUrl = baseUrl, targetSessionId = "ses_target")
-                .take(4)
+                .take(5)
                 .toList()
 
             assertEquals(
                 listOf(
+                    TurnEvent.StreamConnected,
                     TurnEvent.PermissionAsked("bash"),
                     TurnEvent.Interrupted("user"),
                     TurnEvent.Failed("rate limited"),
@@ -149,10 +150,18 @@ class EventStreamClientTest {
         val baseUrl = server.url("/").toString().trimEnd('/')
         val events = streamClient
             .observeTurnEvents(serverUrl = baseUrl, targetSessionId = "ses_target")
-            .take(1)
+            .take(4)
             .toList()
 
-        assertEquals(listOf(TurnEvent.Completed), events)
+        assertEquals(
+            listOf(
+                TurnEvent.StreamConnected,
+                TurnEvent.StreamDisconnected,
+                TurnEvent.StreamConnected,
+                TurnEvent.Completed,
+            ),
+            events,
+        )
 
         val firstReq = server.takeRequest()
         assertEquals("/api/global/event/ws", firstReq.path)
@@ -282,10 +291,17 @@ class EventStreamClientTest {
         val baseUrl = server.url("/").toString().trimEnd('/')
         val events = streamClient
             .observeTurnEvents(serverUrl = baseUrl, targetSessionId = "ses_target")
-            .take(1)
+            .take(3)
             .toList()
 
-        assertEquals(listOf(TurnEvent.Completed), events)
+        assertEquals(
+            listOf(
+                TurnEvent.StreamDisconnected,
+                TurnEvent.StreamConnected,
+                TurnEvent.Completed,
+            ),
+            events,
+        )
         assertEquals(2, server.requestCount)
     }
 }

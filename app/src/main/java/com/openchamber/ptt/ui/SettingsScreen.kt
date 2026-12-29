@@ -52,6 +52,7 @@ import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalAutofillManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -67,6 +68,8 @@ import com.openchamber.ptt.audio.CuePackWarmState
 import com.openchamber.ptt.audio.TelecomHangupAction
 import com.openchamber.ptt.bubble.BubbleAvailability
 import com.openchamber.ptt.bubble.BubbleHelper
+import com.openchamber.ptt.network.BridgeReadiness
+import com.openchamber.ptt.network.ServerBridgeStatus
 import com.openchamber.ptt.service.BluetoothCaptureMode
 import com.openchamber.ptt.service.ControlPreset
 import com.openchamber.ptt.service.ControlSchemeConfig
@@ -316,6 +319,8 @@ internal fun SettingsScreen(
     startWithAddServerOpen: Boolean,
     onSelectServer: (ServerProfile) -> Unit,
     onRemoveServer: (ServerProfile) -> Unit,
+    bridgeStatus: ServerBridgeStatus = ServerBridgeStatus(serverUrl = ""),
+    onRefreshBridgeStatus: () -> Unit = {},
     isUsingCustomServerVoice: Boolean,
     onToggleCustomServerVoice: (Boolean) -> Unit,
     ttsPipeline: List<TtsEngineOption>,
@@ -410,6 +415,35 @@ internal fun SettingsScreen(
                             painter = painterResource(R.drawable.ic_chevron_left),
                             contentDescription = "Back",
                         )
+                    }
+                },
+                actions = {
+                    if (activeSection == SettingsSection.VOICE && isConnected) {
+                        val isCheckingBridges = bridgeStatus.ttsBridge is BridgeReadiness.Checking ||
+                            bridgeStatus.decisionsBridge is BridgeReadiness.Checking
+                        IconButton(
+                            onClick = onRefreshBridgeStatus,
+                            enabled = !isCheckingBridges,
+                            modifier = Modifier.semantics {
+                                contentDescription = if (isCheckingBridges) {
+                                    "Checking server bridge status"
+                                } else {
+                                    "Refresh server bridge status"
+                                }
+                            },
+                        ) {
+                            if (isCheckingBridges) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_refresh),
+                                    contentDescription = null,
+                                )
+                            }
+                        }
                     }
                 },
             )
@@ -527,6 +561,9 @@ internal fun SettingsScreen(
                             SettingsSection.VOICE -> VoiceSettingsTab(
                                 servers = servers,
                                 activeServer = activeServer,
+                                isConnected = isConnected,
+                                bridgeStatus = bridgeStatus,
+                                onRefreshBridgeStatus = onRefreshBridgeStatus,
                                 isUsingCustomServerVoice = isUsingCustomServerVoice,
                                 onToggleCustomServerVoice = onToggleCustomServerVoice,
                                 ttsPipeline = ttsPipeline,

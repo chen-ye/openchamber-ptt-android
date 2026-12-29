@@ -178,6 +178,76 @@ object WavParser {
         )
     }
 
+    fun concatenate(chunks: List<WavAudio>): WavAudio {
+        if (chunks.isEmpty()) {
+            throw WavParseException("Cannot concatenate empty WAV chunk list")
+        }
+        val first = chunks.first()
+        if (chunks.size == 1) return first
+        var totalPcmBytes = 0
+        for (chunk in chunks) {
+            if (chunk.sampleRate != first.sampleRate ||
+                chunk.channels != first.channels ||
+                chunk.bitsPerSample != first.bitsPerSample ||
+                chunk.audioFormat != first.audioFormat
+            ) {
+                throw WavParseException(
+                    "Incompatible WAV chunks: expected ${first.sampleRate}Hz/${first.channels}ch/${first.bitsPerSample}bit/fmt${first.audioFormat}, " +
+                        "got ${chunk.sampleRate}Hz/${chunk.channels}ch/${chunk.bitsPerSample}bit/fmt${chunk.audioFormat}",
+                )
+            }
+            totalPcmBytes += chunk.pcmData.size
+        }
+        val combined = ByteArray(totalPcmBytes)
+        var offset = 0
+        for (chunk in chunks) {
+            System.arraycopy(chunk.pcmData, 0, combined, offset, chunk.pcmData.size)
+            offset += chunk.pcmData.size
+        }
+        return first.copy(pcmData = combined)
+    }
+
+    fun encode(wav: WavAudio): ByteArray {
+        val pcmSize = wav.pcmData.size
+        val byteRate = wav.sampleRate * wav.channels * (wav.bitsPerSample / 8)
+        val blockAlign = wav.channels * (wav.bitsPerSample / 8)
+        val out = ByteArray(44 + pcmSize)
+        writeFourCc(out, 0, "RIFF")
+        writeUInt32LE(out, 4, (36 + pcmSize).toLong())
+        writeFourCc(out, 8, "WAVE")
+        writeFourCc(out, 12, "fmt ")
+        writeUInt32LE(out, 16, 16L)
+        writeUInt16LE(out, 20, wav.audioFormat)
+        writeUInt16LE(out, 22, wav.channels)
+        writeUInt32LE(out, 24, wav.sampleRate.toLong())
+        writeUInt32LE(out, 28, byteRate.toLong())
+        writeUInt16LE(out, 32, blockAlign)
+        writeUInt16LE(out, 34, wav.bitsPerSample)
+        writeFourCc(out, 36, "data")
+        writeUInt32LE(out, 40, pcmSize.toLong())
+        System.arraycopy(wav.pcmData, 0, out, 44, pcmSize)
+        return out
+    }
+
+    private fun writeFourCc(out: ByteArray, offset: Int, tag: String) {
+        out[offset] = tag[0].code.toByte()
+        out[offset + 1] = tag[1].code.toByte()
+        out[offset + 2] = tag[2].code.toByte()
+        out[offset + 3] = tag[3].code.toByte()
+    }
+
+    private fun writeUInt16LE(out: ByteArray, offset: Int, value: Int) {
+        out[offset] = (value and 0xFF).toByte()
+        out[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+
+    private fun writeUInt32LE(out: ByteArray, offset: Int, value: Long) {
+        out[offset] = (value and 0xFFL).toByte()
+        out[offset + 1] = ((value ushr 8) and 0xFFL).toByte()
+        out[offset + 2] = ((value ushr 16) and 0xFFL).toByte()
+        out[offset + 3] = ((value ushr 24) and 0xFFL).toByte()
+    }
+
     private fun matchesFourCc(bytes: ByteArray, offset: Int, tag: String): Boolean {
         if (offset + 4 > bytes.size) return false
         return bytes[offset] == tag[0].code.toByte() &&

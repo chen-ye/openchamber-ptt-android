@@ -23,6 +23,8 @@ Options:
   --page-size <n>            Optional /api/session page size for cursor pagination testing (0 = disabled)
   --unauthorized-port <port> Port that returns HTTP 401 on /api/session for expired-auth UI testing
   --auto-wakeup-ms <ms>      Optional delay after WS /api/global/event/ws open to inject an async wakeup (0 = off)
+  --tts-bridge <mode>        gemini-tts-bridge mode: ready | unconfigured | missing | disabled (default: "ready")
+  --decisions-bridge <mode>  gemini-decisions-bridge mode: ready | unconfigured | missing | disabled (default: "ready")
   --log <path>               Optional file path to append request logs (truncates on start)
   -h, --help                 Show this help text
 
@@ -36,6 +38,7 @@ Examples:
   bun scripts/mock-openchamber-server.mjs
   bun scripts/mock-openchamber-server.mjs --ports 18401,18402 --page-size 3
   bun scripts/mock-openchamber-server.mjs --ports 18401,18402 --unauthorized-port 18402
+  bun scripts/mock-openchamber-server.mjs --tts-bridge unconfigured --decisions-bridge missing
   bun scripts/mock-openchamber-server.mjs --auto-wakeup-ms 2000
 
 Emulator URLs (openchamber_api35):
@@ -51,6 +54,8 @@ const { values } = parseArgs({
     "page-size": { type: "string", default: "0" },
     "unauthorized-port": { type: "string" },
     "auto-wakeup-ms": { type: "string", default: "0" },
+    "tts-bridge": { type: "string", default: "ready" },
+    "decisions-bridge": { type: "string", default: "ready" },
     log: { type: "string" },
     help: { type: "boolean", short: "h", default: false },
   },
@@ -60,6 +65,18 @@ const { values } = parseArgs({
 if (values.help) {
   printHelp();
   process.exit(0);
+}
+
+const VALID_BRIDGE_MODES = new Set(["ready", "unconfigured", "missing", "disabled"]);
+const ttsBridgeMode = values["tts-bridge"].trim().toLowerCase();
+const decisionsBridgeMode = values["decisions-bridge"].trim().toLowerCase();
+if (!VALID_BRIDGE_MODES.has(ttsBridgeMode)) {
+  console.error(`Invalid --tts-bridge value "${values["tts-bridge"]}". Expected ready|unconfigured|missing|disabled.`);
+  process.exit(1);
+}
+if (!VALID_BRIDGE_MODES.has(decisionsBridgeMode)) {
+  console.error(`Invalid --decisions-bridge value "${values["decisions-bridge"]}". Expected ready|unconfigured|missing|disabled.`);
+  process.exit(1);
 }
 
 const ports = values.ports
@@ -85,6 +102,11 @@ if (logPath) {
 
 const now = Date.now();
 
+const PRIMARY_HUB_NODES = [
+  { id: "a1b2c3d4e5f6", name: "studio-mac", reach: "direct" },
+  { id: "f6e5d4c3b2a1", name: "travel-laptop", reach: "unreachable" },
+];
+
 function buildPrimarySessions() {
   return [
     {
@@ -97,6 +119,30 @@ function buildPrimarySessions() {
         updated: now - 30_000,
         idle: now - 30_000,
         viewed: now - 600_000,
+      },
+    },
+    {
+      id: "ses_hub_studio_1",
+      title: "CoreAudio DSP latency pass",
+      location: { directory: "/nodes/a1b2c3d4e5f6/Users/dev/Projects/studio-audio" },
+      outcome: "succeeded",
+      time: {
+        created: now - 4_200_000,
+        updated: now - 60_000,
+        idle: now - 60_000,
+        viewed: now - 10_000,
+      },
+    },
+    {
+      id: "ses_hub_laptop_1",
+      title: "Field test notes & checklists",
+      location: { directory: "/nodes/f6e5d4c3b2a1/Users/dev/Documents/field-notes" },
+      outcome: "succeeded",
+      time: {
+        created: now - 5_400_000,
+        updated: now - 90_000,
+        idle: now - 90_000,
+        viewed: now - 50_000,
       },
     },
     {
@@ -425,10 +471,33 @@ function buildMockToneWav(durationSec = 22, sampleRate = 24_000) {
 }
 
 const mockSpeechWav = buildMockToneWav(22, 24_000);
+const mockPreviewWav = buildMockToneWav(1, 24_000);
+const mockPreviewWavBase64 = Buffer.from(mockPreviewWav).toString("base64");
+
+function isHostOnlyPath(pathname) {
+  return (
+    pathname.startsWith("/api/guests/") ||
+    pathname.startsWith("/api/tts/") ||
+    pathname.startsWith("/api/dictation/") ||
+    pathname.startsWith("/api/small-model/") ||
+    pathname === "/api/global/event/ws" ||
+    pathname === "/api/dictation/ws"
+  );
+}
+
+const FEATURED_GEMINI_VOICES = [
+  { id: "Kore", display_name: "Kore", style: "Clear", gender: "Female", accent: "US" },
+  { id: "Aoede", display_name: "Aoede", style: "Warm", gender: "Female", accent: "US" },
+  { id: "Puck", display_name: "Puck", style: "Upbeat", gender: "Male", accent: "US" },
+  { id: "Zephyr", display_name: "Zephyr", style: "Bright", gender: "Female", accent: "US" },
+  { id: "Charon", display_name: "Charon", style: "Informative", gender: "Male", accent: "US" },
+  { id: "Fenrir", display_name: "Fenrir", style: "Steady", gender: "Male", accent: "US" },
+];
 
 const servers = ports.map((port, idx) => {
   const label = `srv${idx + 1}`;
   const sessions = idx === 0 ? buildPrimarySessions() : buildSecondarySessions(idx + 1);
+  const hubNodes = idx === 0 ? PRIMARY_HUB_NODES : [];
   const sessionsById = new Map(sessions.map((s) => [s.id, s]));
   const messagesBySessionId = buildInitialMessagesMap(sessions);
   const wsClients = new Set();
@@ -615,6 +684,19 @@ const servers = ports.map((port, idx) => {
           console.error(`[WARN] Unexpected read-marking request on ${label}: ${url.pathname}`);
         }
 
+        if (scopedDir && scopedDir.startsWith("/nodes/") && isHostOnlyPath(url.pathname)) {
+          console.error(
+            `[WARN] Hub host_only_route violation on ${label}: ${req.method} ${url.pathname} carried dir=${scopedDir}`,
+          );
+          return Response.json(
+            {
+              error: "host_only_route",
+              message: "Host-scoped routes must omit remote node directory headers",
+            },
+            { status: 403 },
+          );
+        }
+
         if (url.pathname === "/api/global/event/ws") {
           if (server.upgrade(req, { data: { kind: "events", connectedAt: Date.now() } })) {
             return undefined;
@@ -672,10 +754,15 @@ const servers = ports.map((port, idx) => {
             return Response.json({
               data: slice,
               cursor: nextCursor ? { next: nextCursor } : {},
+              ...(hubNodes.length > 0 ? { nodes: hubNodes } : {}),
             });
           }
 
-          return Response.json({ data: filtered, cursor: {} });
+          return Response.json({
+            data: filtered,
+            cursor: {},
+            ...(hubNodes.length > 0 ? { nodes: hubNodes } : {}),
+          });
         }
 
         const msgMatch = url.pathname.match(/^\/api\/session\/([^/]+)\/message$/);
@@ -835,21 +922,147 @@ const servers = ports.map((port, idx) => {
         }
 
         if (url.pathname === "/api/text/summarize" && req.method === "POST") {
-          const body = await req.json().catch(() => ({}));
-          const rawText = typeof body?.text === "string" ? body.text : "";
-          return Response.json({ summary: rawText.replace(/[`*_#]/g, "").trim() || "Summary ready." });
+          console.error(`[WARN] Retired /api/text/summarize called on ${label}`);
+          return Response.json({ error: "Endpoint retired" }, { status: 410 });
         }
 
-        if (url.pathname === "/api/guests/gemini-tts-bridge/service/request") {
+        if (url.pathname === "/api/guests/gemini-tts-bridge/service/request" && req.method === "POST") {
+          if (ttsBridgeMode === "missing") {
+            return Response.json({ error: "Guest extension not found" }, { status: 404 });
+          }
+          if (ttsBridgeMode === "disabled") {
+            return Response.json({ code: "DISABLED", error: "Extension disabled" }, { status: 400 });
+          }
+          const reqPayload = await req.json().catch(() => ({}));
+          const guestMethod = String(reqPayload?.method ?? "GET").toUpperCase();
+          const guestPath = String(reqPayload?.path ?? "");
+
+          if (guestMethod === "GET" && guestPath === "/status") {
+            if (ttsBridgeMode === "unconfigured") {
+              return Response.json({
+                status: 200,
+                body: JSON.stringify({
+                  rows: [
+                    {
+                      id: "tts-bridge",
+                      dot: "warning",
+                      value: "(unconfigured) missing targetUrl",
+                    },
+                  ],
+                }),
+              });
+            }
+            return Response.json({
+              status: 200,
+              body: JSON.stringify({
+                rows: [
+                  {
+                    id: "tts-bridge",
+                    dot: "success",
+                    value: "Ready · gemini-tts",
+                  },
+                ],
+              }),
+            });
+          }
+
+          if (guestMethod === "GET" && guestPath.startsWith("/v1/audio/voices")) {
+            if (ttsBridgeMode === "unconfigured") {
+              return Response.json({
+                status: 503,
+                body: JSON.stringify({ error: "Bridge not configured: missing targetUrl" }),
+              });
+            }
+            return Response.json({
+              status: 200,
+              body: JSON.stringify({
+                default_voice: "Kore",
+                voices: FEATURED_GEMINI_VOICES,
+              }),
+            });
+          }
+
+          if (guestMethod === "POST" && guestPath === "/preview") {
+            if (reqPayload?.body !== undefined && typeof reqPayload.body !== "string") {
+              return Response.json({ error: "invalid-request", message: "body must be a JSON string" }, { status: 400 });
+            }
+            if (ttsBridgeMode === "unconfigured") {
+              return Response.json({
+                status: 503,
+                body: JSON.stringify({ error: "Bridge not configured: missing targetUrl" }),
+              });
+            }
+            return Response.json({
+              status: 200,
+              body: JSON.stringify({
+                audioBase64: mockPreviewWavBase64,
+                mimeType: "audio/wav",
+              }),
+            });
+          }
+
           return Response.json({
-            status: 200,
-            body: JSON.stringify({
-              default_voice: "Kore",
-              voices: [
-                { id: "Kore", display_name: "Kore", style: "Clear" },
-                { id: "Aoede", display_name: "Aoede", style: "Warm" },
-              ],
-            }),
+            status: 404,
+            body: JSON.stringify({ error: `Unknown tts-bridge path: ${guestMethod} ${guestPath}` }),
+          });
+        }
+
+        if (url.pathname === "/api/guests/gemini-decisions-bridge/service/request" && req.method === "POST") {
+          if (decisionsBridgeMode === "missing") {
+            return Response.json({ error: "Guest extension not found" }, { status: 404 });
+          }
+          if (decisionsBridgeMode === "disabled") {
+            return Response.json({ code: "DISABLED", error: "Extension disabled" }, { status: 400 });
+          }
+          const reqPayload = await req.json().catch(() => ({}));
+          const guestMethod = String(reqPayload?.method ?? "GET").toUpperCase();
+          const guestPath = String(reqPayload?.path ?? "");
+
+          if (guestMethod === "GET" && guestPath === "/state") {
+            if (decisionsBridgeMode === "unconfigured") {
+              return Response.json({
+                status: 200,
+                body: JSON.stringify({
+                  defaultModel: "gemini-decision-2",
+                  auth: {
+                    configured: false,
+                    warning: { severity: "error", message: "API key not configured" },
+                  },
+                  stats: { healthy: false },
+                }),
+              });
+            }
+            return Response.json({
+              status: 200,
+              body: JSON.stringify({
+                defaultModel: "gemini-decision-2",
+                auth: { configured: true },
+                stats: { healthy: true },
+              }),
+            });
+          }
+
+          if (guestMethod === "POST" && guestPath === "/evaluate") {
+            if (typeof reqPayload?.body !== "string") {
+              return Response.json({ error: "invalid-request", message: "body must be a JSON string" }, { status: 400 });
+            }
+            if (decisionsBridgeMode === "unconfigured") {
+              return Response.json({
+                status: 503,
+                body: JSON.stringify({ error: "Decision bridge credentials not configured" }),
+              });
+            }
+            return Response.json({
+              status: 200,
+              body: JSON.stringify({
+                response: { answers: [] },
+              }),
+            });
+          }
+
+          return Response.json({
+            status: 404,
+            body: JSON.stringify({ error: `Unknown decisions-bridge path: ${guestMethod} ${guestPath}` }),
           });
         }
 

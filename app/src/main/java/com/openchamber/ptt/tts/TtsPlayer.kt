@@ -59,7 +59,7 @@ data class TtsResumeBookmark(
     val isManualRead: Boolean,
     val engine: TtsEngine,
     val voiceId: String?,
-    val kokoroSpeakerId: Int,
+    val kokoroSpeakerId: Int?,
     val positionMs: Long,
     val durationMs: Long,
     val cachedWav: WavAudio? = null,
@@ -254,7 +254,7 @@ class TtsPlayer internal constructor(
         var spokenText: String,
         var engine: TtsEngine,
         var voiceId: String?,
-        var kokoroSpeakerId: Int,
+        var kokoroSpeakerId: Int?,
         var cachedWav: WavAudio? = null,
         var durationMs: Long = 0L,
         var lastPositionMs: Long = 0L,
@@ -533,7 +533,7 @@ class TtsPlayer internal constructor(
                     spokenText = rawTrimmed,
                     engine = initialEngine,
                     voiceId = null,
-                    kokoroSpeakerId = profiles[role].kokoroSpeakerId ?: TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+                    kokoroSpeakerId = profiles[role].kokoroSpeakerId,
                 )
                 synchronized(lock) {
                     if (playbackGeneration == myGeneration) {
@@ -849,7 +849,7 @@ class TtsPlayer internal constructor(
         text: String,
         engine: TtsEngine,
         voiceId: String? = null,
-        kokoroSpeakerId: Int = TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+        kokoroSpeakerId: Int? = null,
         role: VoiceRole = VoiceRole.AGENT,
     ) {
         val trimmed = text.trim()
@@ -927,7 +927,7 @@ class TtsPlayer internal constructor(
         spokenText: String,
         engine: TtsEngine,
         requestedVoiceId: String?,
-        kokoroSpeakerId: Int,
+        kokoroSpeakerId: Int?,
         useComm: Boolean,
         requireServerUrlForCloud: Boolean,
         emitStatusEvents: Boolean,
@@ -1670,17 +1670,40 @@ internal fun splitTextForSpeech(text: String, maxLen: Int): List<String> {
     while (index < text.length) {
         val end = minOf(index + maxLen, text.length)
         if (end == text.length) {
-            chunks += text.substring(index).trim()
+            val tail = text.substring(index).trim()
+            if (tail.isNotEmpty()) chunks += tail
             break
         }
-        val splitAt = text.lastIndexOf(' ', end).let { spaceIdx ->
-            if (spaceIdx > index + (maxLen / 2)) spaceIdx else end
+        val minPreferred = index + (maxLen / 2)
+        val sentenceSplit = findLastSentenceBoundary(text, minPreferred, end)
+        val splitAt = sentenceSplit ?: text.lastIndexOf(' ', end).let { spaceIdx ->
+            if (spaceIdx > minPreferred) spaceIdx else end
         }
         val part = text.substring(index, splitAt).trim()
         if (part.isNotEmpty()) {
             chunks += part
         }
         index = if (splitAt > index) splitAt else end
+        while (index < text.length && text[index].isWhitespace()) {
+            index += 1
+        }
     }
     return chunks.filter { it.isNotEmpty() }
+}
+
+private fun findLastSentenceBoundary(text: String, minIndex: Int, endExclusive: Int): Int? {
+    var i = endExclusive - 1
+    while (i >= minIndex) {
+        val ch = text[i]
+        if (ch == '\n') {
+            return i
+        }
+        if ((ch == '.' || ch == '!' || ch == '?') &&
+            (i + 1 < text.length && text[i + 1].isWhitespace())
+        ) {
+            return i + 1
+        }
+        i -= 1
+    }
+    return null
 }

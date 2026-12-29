@@ -36,10 +36,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openchamber.ptt.R
 import com.openchamber.ptt.audio.CuePackWarmState
+import com.openchamber.ptt.network.BridgeReadiness
+import com.openchamber.ptt.network.ServerBridgeStatus
 import com.openchamber.ptt.storage.ServerProfile
 import com.openchamber.ptt.tts.AudioCueMode
 import com.openchamber.ptt.tts.RoleVoiceProfileMap
@@ -61,6 +64,9 @@ import com.openchamber.ptt.voice.MlKitSttClient
 internal fun VoiceSettingsTab(
     servers: List<ServerProfile>,
     activeServer: ServerProfile?,
+    isConnected: Boolean,
+    bridgeStatus: ServerBridgeStatus,
+    onRefreshBridgeStatus: () -> Unit,
     isUsingCustomServerVoice: Boolean,
     onToggleCustomServerVoice: (Boolean) -> Unit,
     ttsPipeline: List<TtsEngineOption>,
@@ -312,6 +318,49 @@ internal fun VoiceSettingsTab(
                 checked = quickTurnDirectAnswer,
                 onCheckedChange = onToggleQuickTurnDirectAnswer,
             )
+
+            if (isConnected) {
+                val decisionsStatusLine = formatDecisionsBridgeStatusLine(bridgeStatus.decisionsBridge)
+                if (decisionsStatusLine != null) {
+                    val isCheckingDecisions = bridgeStatus.decisionsBridge is BridgeReadiness.Checking
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = true) {}
+                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (isCheckingDecisions) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                        Text(
+                            text = decisionsStatusLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (isConnected) {
+            val decisionsNotice = formatDecisionsBridgeNotice(bridgeStatus.decisionsBridge)
+            if (decisionsNotice != null) {
+                SettingsInlineNotice(
+                    text = decisionsNotice,
+                    tone = decisionsBridgeNoticeTone(
+                        readiness = bridgeStatus.decisionsBridge,
+                        directAnswerEnabled = quickTurnDirectAnswer,
+                    ),
+                    actionLabel = "Recheck",
+                    onAction = onRefreshBridgeStatus,
+                )
+            }
         }
 
         if (ttsInputMode == TtsInputMode.SUMMARIZED) {
@@ -387,14 +436,34 @@ internal fun VoiceSettingsTab(
             }
         }
 
+        val isGeminiRelevant = ttsPipeline.any { it.engine == TtsEngine.GEMINI_BRIDGE && it.enabled } ||
+            listOf(roleVoiceProfiles.agent, roleVoiceProfiles.operator, roleVoiceProfiles.cue).any {
+                it.preferredEngine == TtsEngine.GEMINI_BRIDGE
+            }
+        if (isConnected && isGeminiRelevant) {
+            val ttsBridgeNotice = formatTtsBridgeSettingsNotice(bridgeStatus.ttsBridge)
+            if (ttsBridgeNotice != null) {
+                SettingsInlineNotice(
+                    text = ttsBridgeNotice,
+                    tone = ttsBridgeNoticeTone(bridgeStatus.ttsBridge),
+                    actionLabel = "Recheck",
+                    onAction = onRefreshBridgeStatus,
+                )
+            }
+        }
+
         SettingsGroupCard {
             ttsPipeline.forEachIndexed { index, option ->
                 if (index > 0) {
                     SettingsGroupDivider()
                 }
                 val engineSubtitle = when (option.engine) {
-                    TtsEngine.GEMINI_BRIDGE -> "Default: $selectedGeminiVoice · Cloud via :4005"
-                    TtsEngine.LOCAL_KOKORO -> "Host default speaker · /api/dictation/tts/speak"
+                    TtsEngine.GEMINI_BRIDGE -> formatGeminiEngineRowSubtitle(
+                        selectedGeminiVoice = selectedGeminiVoice,
+                        readiness = bridgeStatus.ttsBridge,
+                        isConnected = isConnected,
+                    )
+                    TtsEngine.LOCAL_KOKORO -> "Host default speaker · On-host Kokoro"
                     TtsEngine.MLKIT_GENAI -> {
                         val badge = formatMlKitBadge(mlKitTtsStatus?.availability)
                         val voicePart = selectedMlKitTtsVoice ?: "Auto"
@@ -404,7 +473,12 @@ internal fun VoiceSettingsTab(
                         "Default: $voicePart · $badge$diag"
                     }
                     TtsEngine.ANDROID_SYSTEM -> "Default: ${selectedSystemVoiceLabel ?: "System default"}"
-                    TtsEngine.OPENAI_CLOUD -> "Default: $selectedOpenAiVoice · Direct /api/tts/speak"
+                    TtsEngine.OPENAI_CLOUD -> "Default: $selectedOpenAiVoice · Cloud speech via server"
+                }
+                val geminiBadge = if (option.engine == TtsEngine.GEMINI_BRIDGE && isConnected) {
+                    formatTtsBridgeBadge(bridgeStatus.ttsBridge)
+                } else {
+                    null
                 }
                 val rowModifier = if (isReorderingTts) {
                     Modifier
@@ -423,6 +497,15 @@ internal fun VoiceSettingsTab(
                                     if (idx == index) cur.copy(enabled = checked) else cur
                                 }
                                 onUpdateTtsPipeline(updated)
+                            },
+                        )
+                        .then(
+                            if (geminiBadge != null) {
+                                Modifier.semantics {
+                                    stateDescription = "${if (option.enabled) "On" else "Off"}, $geminiBadge"
+                                }
+                            } else {
+                                Modifier
                             },
                         )
                         .padding(horizontal = 14.dp, vertical = 10.dp)
@@ -548,4 +631,102 @@ internal fun VoiceSettingsTab(
             }
         }
     }
+}
+
+internal fun formatTtsBridgeBadge(readiness: BridgeReadiness): String? = when (readiness) {
+    BridgeReadiness.Unknown -> null
+    BridgeReadiness.Checking -> "Checking…"
+    is BridgeReadiness.Ready -> "Ready"
+    BridgeReadiness.NotInstalled -> "Not installed on server"
+    is BridgeReadiness.Disabled -> "Disabled on server"
+    is BridgeReadiness.Unconfigured -> "Needs setup on server"
+    is BridgeReadiness.ServiceFailed -> "Service unavailable"
+    is BridgeReadiness.Error -> "Status check failed"
+}
+
+internal fun formatGeminiEngineRowSubtitle(
+    selectedGeminiVoice: String,
+    readiness: BridgeReadiness,
+    isConnected: Boolean,
+): String {
+    if (!isConnected) {
+        return "Default: $selectedGeminiVoice · Cloud neural voices"
+    }
+    val statusText = when (readiness) {
+        BridgeReadiness.Unknown -> "Cloud neural voices"
+        BridgeReadiness.Checking -> "Checking…"
+        is BridgeReadiness.Ready -> "Ready · Cloud neural voices"
+        BridgeReadiness.NotInstalled -> "Not installed on server"
+        is BridgeReadiness.Disabled -> "Disabled on server"
+        is BridgeReadiness.Unconfigured -> "Needs setup on server"
+        is BridgeReadiness.ServiceFailed -> "Service unavailable"
+        is BridgeReadiness.Error -> "Status check failed"
+    }
+    return "Default: $selectedGeminiVoice · $statusText"
+}
+
+internal fun formatTtsBridgeSettingsNotice(readiness: BridgeReadiness): String? = when (readiness) {
+    BridgeReadiness.Unknown,
+    BridgeReadiness.Checking,
+    is BridgeReadiness.Ready,
+    -> null
+    BridgeReadiness.NotInstalled ->
+        "Gemini Bridge isn't installed on this server. Voice playback will fall back to the next enabled engine."
+    is BridgeReadiness.Disabled ->
+        "Gemini Bridge is disabled on this server. Voice playback will fall back to the next enabled engine."
+    is BridgeReadiness.Unconfigured ->
+        "Gemini Bridge needs setup on this server. Configure it on your host, or playback will fall back to the next enabled engine."
+    is BridgeReadiness.ServiceFailed ->
+        "Gemini Bridge isn't responding on this server. Voice playback will fall back to the next enabled engine."
+    is BridgeReadiness.Error ->
+        "Couldn't check Gemini Bridge on this server. Recheck, or voice playback will fall back if unavailable."
+}
+
+internal fun ttsBridgeNoticeTone(readiness: BridgeReadiness): SettingsNoticeTone = when (readiness) {
+    is BridgeReadiness.ServiceFailed -> SettingsNoticeTone.ERROR
+    else -> SettingsNoticeTone.WARNING
+}
+
+internal fun formatDecisionsBridgeStatusLine(readiness: BridgeReadiness): String? = when (readiness) {
+    BridgeReadiness.Checking -> "Checking quick-turn routing…"
+    is BridgeReadiness.Ready -> {
+        val model = readiness.detail?.trim()?.takeIf { it.isNotEmpty() }
+        if (model != null) {
+            "Quick-turn routing: Ready · $model"
+        } else {
+            "Quick-turn routing: Ready"
+        }
+    }
+    else -> null
+}
+
+internal fun formatDecisionsBridgeNotice(readiness: BridgeReadiness): String? = when (readiness) {
+    BridgeReadiness.Unknown,
+    BridgeReadiness.Checking,
+    is BridgeReadiness.Ready,
+    -> null
+    BridgeReadiness.NotInstalled ->
+        "Quick-turn routing isn't installed on this server. Quick voice turns go straight to your session."
+    is BridgeReadiness.Disabled ->
+        "Quick-turn routing is disabled on this server. Quick voice turns go straight to your session."
+    is BridgeReadiness.Unconfigured ->
+        "Quick-turn routing needs setup on this server. Until configured, quick voice turns go straight to your session."
+    is BridgeReadiness.ServiceFailed ->
+        "Quick-turn routing isn't responding on this server. Quick voice turns go straight to your session."
+    is BridgeReadiness.Error ->
+        "Couldn't check quick-turn routing on this server. Recheck, or quick voice turns will go straight to your session."
+}
+
+internal fun decisionsBridgeNoticeTone(
+    readiness: BridgeReadiness,
+    directAnswerEnabled: Boolean,
+): SettingsNoticeTone = when (readiness) {
+    is BridgeReadiness.ServiceFailed -> SettingsNoticeTone.ERROR
+    is BridgeReadiness.Unconfigured,
+    is BridgeReadiness.Error,
+    -> SettingsNoticeTone.WARNING
+    BridgeReadiness.NotInstalled,
+    is BridgeReadiness.Disabled,
+    -> if (directAnswerEnabled) SettingsNoticeTone.WARNING else SettingsNoticeTone.INFO
+    else -> SettingsNoticeTone.INFO
 }

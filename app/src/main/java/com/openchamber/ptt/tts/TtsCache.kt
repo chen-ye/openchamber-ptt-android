@@ -70,6 +70,7 @@ class TtsCache internal constructor(
     private val textDir = File(rootDir, TEXT_DIR_NAME)
     private val audioDir = File(rootDir, AUDIO_DIR_NAME)
     private val textLock = Any()
+    private val memoryLock = Any()
     private val audioLock = Any()
     private val flightLock = Any()
 
@@ -103,6 +104,28 @@ class TtsCache internal constructor(
         return sha256Hex("text_v1\u0000${inputMode.name}\u0000$detailPart\u0000$promptRevision\u0000$trimmed")
     }
 
+    /**
+     * Pure in-memory lookup with zero disk I/O and no contention against [textLock].
+     * Safe to invoke synchronously under UI or controller locks.
+     */
+    fun getPreparedTextIfCachedInMemory(
+        rawText: String,
+        inputMode: TtsInputMode,
+        detailLevel: SpokenDetailLevel,
+    ): String? {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return null
+        if (inputMode == TtsInputMode.RAW) return null
+        if (inputMode == TtsInputMode.SUMMARIZED && !TtsClient.shouldTranslateForSpeech(trimmed)) {
+            return null
+        }
+
+        val key = textCacheKey(trimmed, inputMode, detailLevel)
+        return synchronized(memoryLock) {
+            memoryTextCache[key]
+        }
+    }
+
     fun getPreparedText(
         rawText: String,
         inputMode: TtsInputMode,
@@ -118,13 +141,13 @@ class TtsCache internal constructor(
         val key = textCacheKey(trimmed, inputMode, detailLevel)
         val file = File(textDir, "$key$TEXT_FILE_EXT")
         synchronized(textLock) {
-            val memHit = memoryTextCache[key]
+            val memHit = synchronized(memoryLock) { memoryTextCache[key] }
             if (memHit != null) {
                 if (file.isFile) {
                     runCatching { file.setLastModified(wallClockMs()) }
                     return memHit
                 }
-                memoryTextCache.remove(key)
+                synchronized(memoryLock) { memoryTextCache.remove(key) }
             }
             if (!file.isFile) return null
             val diskText = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
@@ -135,7 +158,7 @@ class TtsCache internal constructor(
                 return null
             }
             runCatching { file.setLastModified(wallClockMs()) }
-            memoryTextCache[key] = diskText
+            synchronized(memoryLock) { memoryTextCache[key] = diskText }
             return diskText
         }
     }
@@ -161,7 +184,7 @@ class TtsCache internal constructor(
             val nowMs = wallClockMs()
             val wrote = runCatching { atomicWriteBytes(target, bytes, nowMs) }.isSuccess
             if (!wrote) return
-            memoryTextCache[key] = trimmedPrepared
+            synchronized(memoryLock) { memoryTextCache[key] = trimmedPrepared }
             evictTextLocked(protectFileName = target.name)
         }
     }
@@ -170,18 +193,19 @@ class TtsCache internal constructor(
         serverUrl: String,
         engine: TtsEngine,
         voice: String,
-        kokoroSpeakerId: Int = TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+        kokoroSpeakerId: Int? = null,
     ): Pair<String, String> = when (engine) {
         TtsEngine.GEMINI_BRIDGE -> {
             val normalizedVoice = voice.trim().ifEmpty { TtsClient.DEFAULT_TTS_VOICE }.lowercase(Locale.US)
-            "gemini:$normalizedVoice" to TtsClient.DEFAULT_TTS_MODEL
+            "gemini:$normalizedVoice" to GEMINI_BRIDGE_CACHE_MODEL
         }
         TtsEngine.OPENAI_CLOUD -> {
             "openai:${TtsClient.normalizeOpenAiVoice(voice)}" to TtsClient.DEFAULT_OPENAI_MODEL
         }
         TtsEngine.LOCAL_KOKORO -> {
             val normalizedUrl = OpenChamberHttp.normalizeBaseUrl(serverUrl).lowercase(Locale.US)
-            "kokoro:$normalizedUrl#speaker=$kokoroSpeakerId" to "kokoro"
+            val speakerKey = kokoroSpeakerId?.toString() ?: "default"
+            "kokoro:$normalizedUrl#speaker=$speakerKey" to "kokoro"
         }
         TtsEngine.MLKIT_GENAI,
         TtsEngine.ANDROID_SYSTEM,
@@ -194,7 +218,7 @@ class TtsCache internal constructor(
         voice: String,
         spokenText: String,
         speed: Double = TtsClient.DEFAULT_TTS_SPEED,
-        kokoroSpeakerId: Int = TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+        kokoroSpeakerId: Int? = null,
     ): String {
         val (canonicalVoiceKey, modelId) = canonicalVoiceAndModel(
             serverUrl = serverUrl,
@@ -326,7 +350,7 @@ class TtsCache internal constructor(
 
     fun clear() {
         synchronized(textLock) {
-            memoryTextCache.clear()
+            synchronized(memoryLock) { memoryTextCache.clear() }
             textDir.listFiles()?.forEach { runCatching { it.delete() } }
         }
         synchronized(audioLock) {
@@ -359,7 +383,7 @@ class TtsCache internal constructor(
                 totalBytes = (totalBytes - len).coerceAtLeast(0L)
                 totalCount = (totalCount - 1).coerceAtLeast(0)
                 val key = file.name.removeSuffix(TEXT_FILE_EXT)
-                memoryTextCache.remove(key)
+                synchronized(memoryLock) { memoryTextCache.remove(key) }
             }
         }
     }
@@ -480,6 +504,7 @@ class TtsCache internal constructor(
 
         private const val SANITIZE_PROMPT_REVISION = "sanitize_v1"
         private const val RAW_PROMPT_REVISION = "raw_v1"
+        private const val GEMINI_BRIDGE_CACHE_MODEL = "gemini-tts-bridge"
 
         private val AUDIO_MAGIC = byteArrayOf(
             'O'.code.toByte(),

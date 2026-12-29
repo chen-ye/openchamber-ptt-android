@@ -313,4 +313,53 @@ class DictationClientTest {
             assertEquals(401, ex.statusCode)
         }
     }
+
+    @Test
+    fun `caps finish finalization wait at maxClientFinalTimeoutMs even when server requests 305s`() = runTest {
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send("""{"type":"ready"}""")
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val obj = json.parseToJsonElement(text).jsonObject
+                        val type = obj["type"]?.jsonPrimitive?.content ?: return
+                        val dictationId = obj["dictationId"]?.jsonPrimitive?.content ?: return
+                        when (type) {
+                            "start" -> webSocket.send("""{"type":"ack","dictationId":"$dictationId","ackSeq":-1}""")
+                            "finish" -> webSocket.send(
+                                """{"type":"finish_accepted","dictationId":"$dictationId","timeoutMs":305000}""",
+                            )
+                        }
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, reason)
+                    }
+                },
+            ),
+        )
+
+        assertEquals(30_000L, DictationClient.MAX_CLIENT_FINAL_TIMEOUT_MS)
+        val dictationClient = DictationClient(
+            httpClient = OpenChamberHttp.createClient(),
+            defaultFinalTimeoutMs = 200L,
+            maxClientFinalTimeoutMs = 250L,
+        )
+        val startMs = System.currentTimeMillis()
+        try {
+            dictationClient.transcribe(
+                serverUrl = server.url("/").toString().trimEnd('/'),
+                audioChunks = flowOf(byteArrayOf(0x01, 0x02)),
+                dictationId = "dict-cap",
+            )
+            fail("Expected timeout DictationException")
+        } catch (ex: DictationException) {
+            val elapsedMs = System.currentTimeMillis() - startMs
+            assertTrue("Expected timeout error, got ${ex.message}", ex.message?.contains("Timed out", ignoreCase = true) == true)
+            assertTrue("Expected cap near 250ms, took ${elapsedMs}ms", elapsedMs < 2_000L)
+        }
+    }
 }

@@ -193,6 +193,28 @@ class WavParserTest {
         assertThrowsWavParseException(truncated)
     }
 
+    @Test
+    fun `concatenates matching WavAudio chunks and round-trips through encode and parse`() {
+        val chunk1 = WavAudio(24000, 1, 16, byteArrayOf(1, 2, 3, 4))
+        val chunk2 = WavAudio(24000, 1, 16, byteArrayOf(5, 6, 7, 8, 9, 10))
+        val combined = WavParser.concatenate(listOf(chunk1, chunk2))
+        val encoded = WavParser.encode(combined)
+        val parsed = WavParser.parse(encoded)
+
+        assertEquals(24000, parsed.sampleRate)
+        assertEquals(1, parsed.channels)
+        assertEquals(16, parsed.bitsPerSample)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), parsed.pcmData)
+
+        // Mismatched sampleRate throws
+        try {
+            WavParser.concatenate(listOf(chunk1, WavAudio(16000, 1, 16, byteArrayOf(1, 2))))
+            fail("Expected WavParseException for mismatched sample rates")
+        } catch (_: WavParseException) {
+            // expected
+        }
+    }
+
     private fun assertThrowsWavParseException(bytes: ByteArray) {
         try {
             WavParser.parse(bytes)

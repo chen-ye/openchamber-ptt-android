@@ -23,6 +23,8 @@ import okhttp3.WebSocketListener
 import kotlin.math.min
 
 sealed interface TurnEvent {
+    data object StreamConnected : TurnEvent
+    data object StreamDisconnected : TurnEvent
     data object Completed : TurnEvent
     data class Failed(val message: String = "") : TurnEvent
     data class Interrupted(val reason: String = "user") : TurnEvent
@@ -54,6 +56,14 @@ class EventStreamClient(
             val request = OpenChamberHttp.buildWebSocketRequest(url)
 
             val listener = object : WebSocketListener() {
+                @Volatile
+                private var disconnectedEmitted = false
+
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    disconnectedEmitted = false
+                    trySend(TurnEvent.StreamConnected)
+                }
+
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val parsed = parseFrame(text, targetSessionId)
                     if (parsed.isReady) {
@@ -81,10 +91,18 @@ class EventStreamClient(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!disconnectedEmitted) {
+                        disconnectedEmitted = true
+                        trySend(TurnEvent.StreamDisconnected)
+                    }
                     closedSignal.complete(Unit)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (!disconnectedEmitted) {
+                        disconnectedEmitted = true
+                        trySend(TurnEvent.StreamDisconnected)
+                    }
                     if (response?.code == 401) {
                         closedSignal.completeExceptionally(
                             SessionApiException(

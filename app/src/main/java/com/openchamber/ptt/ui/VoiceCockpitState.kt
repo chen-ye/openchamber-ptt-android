@@ -24,8 +24,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.openchamber.ptt.audio.CuePackWarmState
 import com.openchamber.ptt.audio.TelecomHangupAction
+import com.openchamber.ptt.network.BridgeDiagnosticsClient
+import com.openchamber.ptt.network.BridgeDiagnosticsException
 import com.openchamber.ptt.network.OpenChamberHttp
 import com.openchamber.ptt.network.OpenChamberLauncher
+import com.openchamber.ptt.network.ServerBridgeStatus
 import com.openchamber.ptt.service.BluetoothCaptureMode
 import com.openchamber.ptt.service.ControlPreset
 import com.openchamber.ptt.service.ControlSchemeConfig
@@ -164,6 +167,8 @@ internal class VoiceCockpitState(
     voicePickerInitialRoleState: MutableState<VoiceRole>,
     val mlKitTtsSpeaker: MlKitTtsSpeaker,
     private val onSessionExpiredAuthErrorState: State<(String) -> Unit>,
+    private val serviceBridgeStatusState: State<ServerBridgeStatus> = mutableStateOf(ServerBridgeStatus(serverUrl = "")),
+    private val fallbackBridgeDiagnosticsClient: BridgeDiagnosticsClient? = null,
 ) {
     var permissionSnapshot by mutableStateOf(readPermissionSnapshot(context))
         private set
@@ -200,6 +205,19 @@ internal class VoiceCockpitState(
         private set
     var voicesError by mutableStateOf<String?>(null)
         private set
+    private var localBridgeStatus by mutableStateOf(ServerBridgeStatus(serverUrl = ""))
+    private var refreshBridgeStatusJob: Job? = null
+    val bridgeStatus: ServerBridgeStatus
+        get() {
+            val activeUrl = activeServer?.serverUrl?.let { OpenChamberHttp.normalizeBaseUrl(it) }.orEmpty()
+            val fromService = serviceBridgeStatusState.value
+            return when {
+                activeUrl.isEmpty() -> ServerBridgeStatus(serverUrl = "")
+                fromService.serverUrl == activeUrl -> fromService
+                localBridgeStatus.serverUrl == activeUrl -> localBridgeStatus
+                else -> ServerBridgeStatus(serverUrl = activeUrl)
+            }
+        }
     private val geminiVoiceFetchTracker = GeminiVoiceFetchTracker().apply {
         onServerObserved(activeServer.toVoiceServerKey())
     }
@@ -555,6 +573,65 @@ internal class VoiceCockpitState(
         job.start()
     }
 
+    fun refreshBridgeStatus(force: Boolean = false, requireTtsCheck: Boolean = false) {
+        val active = tokenStore.getActiveServer()
+        val normalizedUrl = active?.serverUrl?.let { OpenChamberHttp.normalizeBaseUrl(it) }.orEmpty()
+        if (active == null || normalizedUrl.isEmpty() || active.token.isNullOrBlank()) {
+            refreshBridgeStatusJob?.cancel()
+            refreshBridgeStatusJob = null
+            localBridgeStatus = ServerBridgeStatus(serverUrl = normalizedUrl)
+            return
+        }
+        val service = boundService
+        if (service != null) {
+            service.refreshBridgeStatus(force = force, requireTtsCheck = requireTtsCheck)
+            return
+        }
+        val client = fallbackBridgeDiagnosticsClient ?: return
+        if (!force && refreshBridgeStatusJob?.isActive == true && !requireTtsCheck) {
+            return
+        }
+        refreshBridgeStatusJob?.cancel()
+        val checkTtsBridge = requireTtsCheck ||
+            ttsPipeline.any { it.engine == TtsEngine.GEMINI_BRIDGE && it.enabled } ||
+            listOf(roleVoiceProfiles.agent, roleVoiceProfiles.operator, roleVoiceProfiles.cue).any {
+                it.preferredEngine == TtsEngine.GEMINI_BRIDGE
+            }
+        val serverId = active.id
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val updated = client.refreshServerStatus(
+                    serverUrl = normalizedUrl,
+                    checkTtsBridge = checkTtsBridge,
+                    force = force,
+                )
+                if (tokenStore.getActiveServer()?.id == serverId) {
+                    localBridgeStatus = updated
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if ((t as? BridgeDiagnosticsException)?.statusCode == 401) {
+                    client.clear(normalizedUrl)
+                    tokenStore.clearAuth(serverId)
+                    syncServerStateFromStore()
+                    onSessionExpiredAuthErrorState.value("Session expired — please sign in again")
+                }
+            } finally {
+                if (refreshBridgeStatusJob === coroutineContext[Job]) {
+                    refreshBridgeStatusJob = null
+                }
+            }
+        }
+        refreshBridgeStatusJob = job
+        job.start()
+    }
+
+    fun refreshGeminiVoicesAndBridge() {
+        refreshBridgeStatus(force = true, requireTtsCheck = true)
+        refreshVoices(force = true)
+    }
+
     fun refreshVoicesIfNeeded() {
         refreshVoicesInternal(force = false)
     }
@@ -703,9 +780,12 @@ internal class VoiceCockpitState(
     }
 
     fun ensureVoiceCatalogLoaded() {
+        refreshBridgeStatus(force = false)
         refreshMlKitTtsStatus(force = false)
         refreshSystemVoices(force = false)
-        refreshVoicesIfNeeded()
+        if (!bridgeStatus.ttsBridge.shouldSkipRuntimeCalls) {
+            refreshVoicesIfNeeded()
+        }
     }
 
     fun openVoicePicker() {
@@ -716,7 +796,10 @@ internal class VoiceCockpitState(
 
     fun openVoicePickerFor(targetEngine: TtsEngine, role: VoiceRole = VoiceRole.AGENT) {
         if (targetEngine == TtsEngine.GEMINI_BRIDGE) {
-            refreshVoicesIfNeeded()
+            refreshBridgeStatus(force = false, requireTtsCheck = true)
+            if (!bridgeStatus.ttsBridge.shouldSkipRuntimeCalls) {
+                refreshVoicesIfNeeded()
+            }
         }
         voicePickerInitialEngine = targetEngine
         voicePickerInitialRole = role
@@ -736,6 +819,7 @@ internal class VoiceCockpitState(
         boundService?.onActiveSessionOrServerChanged()
         if (serverChanged) {
             clearVoicesCache()
+            refreshBridgeStatus(force = true)
             refreshVoicesIfNeeded()
         }
         showSessionPicker = false
@@ -764,13 +848,16 @@ internal class VoiceCockpitState(
     fun setRolePreferredEngine(role: VoiceRole, engine: TtsEngine?) {
         tokenStore.saveRolePreferredEngine(role, engine, customServerId)
         syncServerStateFromStore()
+        if (engine == TtsEngine.GEMINI_BRIDGE) {
+            refreshBridgeStatus(force = false, requireTtsCheck = true)
+        }
     }
 
     fun previewVoiceSample(
         role: VoiceRole,
         engine: TtsEngine,
         voiceId: String?,
-        kokoroSpeakerId: Int = TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+        kokoroSpeakerId: Int? = null,
     ) {
         val service = boundService
         if (service != null) {
@@ -824,12 +911,18 @@ internal class VoiceCockpitState(
             tokenStore.setServerVoiceOverride(curActive.id, null)
         }
         syncServerStateFromStore()
+        refreshBridgeStatus(force = false)
     }
 
     fun updateTtsPipeline(updated: List<TtsEngineOption>) {
+        val geminiWasEnabled = ttsPipeline.any { it.engine == TtsEngine.GEMINI_BRIDGE && it.enabled }
+        val geminiNowEnabled = updated.any { it.engine == TtsEngine.GEMINI_BRIDGE && it.enabled }
         ttsPipeline = updated
         tokenStore.saveTtsPipeline(updated, customServerId)
         syncServerStateFromStore()
+        if (geminiNowEnabled && !geminiWasEnabled) {
+            refreshBridgeStatus(force = false, requireTtsCheck = true)
+        }
     }
 
     fun selectTtsInputMode(mode: TtsInputMode) {
@@ -927,6 +1020,7 @@ internal class VoiceCockpitState(
         syncServerStateFromStore()
         if (changed) {
             clearVoicesCache()
+            refreshBridgeStatus(force = true)
             refreshVoicesIfNeeded()
             boundService?.onActiveSessionOrServerChanged()
         }
@@ -941,7 +1035,10 @@ internal class VoiceCockpitState(
         syncServerStateFromStore()
         if (wasActive) {
             clearVoicesCache()
-            if (isConnected) refreshVoicesIfNeeded()
+            if (isConnected) {
+                refreshBridgeStatus(force = true)
+                refreshVoicesIfNeeded()
+            }
             boundService?.onActiveSessionOrServerChanged()
         }
         if (isConnected) {
@@ -1139,6 +1236,9 @@ internal fun rememberVoiceCockpitState(
     val cuePackWarmStateState = rememberUpdatedState(
         boundService?.cuePackWarmState?.collectAsState()?.value ?: CuePackWarmState(),
     )
+    val serviceBridgeStatusState = rememberUpdatedState(
+        boundService?.bridgeStatus?.collectAsState()?.value ?: ServerBridgeStatus(serverUrl = ""),
+    )
     val onSessionExpiredAuthErrorState = rememberUpdatedState(onSessionExpiredAuthError)
 
     val activeDraftHolder = remember { mutableStateOf<StagedDraft?>(null) }
@@ -1173,6 +1273,7 @@ internal fun rememberVoiceCockpitState(
             voicePickerInitialRoleState = voicePickerInitialRoleState,
             mlKitTtsSpeaker = mlKitTtsSpeaker,
             onSessionExpiredAuthErrorState = onSessionExpiredAuthErrorState,
+            serviceBridgeStatusState = serviceBridgeStatusState,
         )
     }
 
@@ -1236,6 +1337,12 @@ internal fun rememberVoiceCockpitState(
         }
     }
 
+    LaunchedEffect(boundService, state.isConnected, state.activeServer?.id) {
+        if (boundService != null && state.isConnected) {
+            state.refreshBridgeStatus(force = false)
+        }
+    }
+
     return state
 }
 
@@ -1271,7 +1378,8 @@ internal fun VoiceCockpitSheets(
             geminiVoices = state.voices,
             isLoadingGemini = state.isLoadingVoices,
             geminiError = state.voicesError,
-            onRefreshGemini = { state.refreshVoices() },
+            ttsBridgeReadiness = state.bridgeStatus.ttsBridge,
+            onRefreshGemini = { state.refreshGeminiVoicesAndBridge() },
             onEnsureGeminiLoaded = { state.refreshVoicesIfNeeded() },
             onSelectGeminiVoice = { role, voiceId -> state.selectRoleGeminiVoice(role, voiceId) },
             mlKitStatus = state.mlKitTtsStatus,
@@ -1295,8 +1403,7 @@ internal fun VoiceCockpitSheets(
                     role = role,
                     engine = engine,
                     voiceId = voiceId,
-                    kokoroSpeakerId = state.roleVoiceProfiles[role].kokoroSpeakerId
-                        ?: TtsClient.DEFAULT_KOKORO_SPEAKER_ID,
+                    kokoroSpeakerId = state.roleVoiceProfiles[role].kokoroSpeakerId,
                 )
             },
             onOpenSettings = onOpenSettings,
