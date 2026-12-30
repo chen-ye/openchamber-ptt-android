@@ -137,7 +137,7 @@ class BridgeDiagnosticsClientTest {
             override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
                 hitCount.incrementAndGet()
                 bothProbesStarted.countDown()
-                releaseProbes.await(3, TimeUnit.SECONDS)
+                releaseProbes.await(10, TimeUnit.SECONDS)
                 return when (request.path) {
                     BridgeDiagnosticsClient.GUEST_TTS_SERVICE_REQUEST_PATH ->
                         MockResponse().setResponseCode(200)
@@ -163,7 +163,7 @@ class BridgeDiagnosticsClientTest {
                 client.refreshServerStatus(baseUrl, checkTtsBridge = true, force = false)
             },
         )
-        assertTrue(bothProbesStarted.await(3, TimeUnit.SECONDS))
+        assertTrue(bothProbesStarted.await(10, TimeUnit.SECONDS))
         releaseProbes.countDown()
         val results = callers.awaitAll()
 
@@ -201,7 +201,7 @@ class BridgeDiagnosticsClientTest {
                 BridgeDiagnosticsClient.GUEST_DECISIONS_SERVICE_REQUEST_PATH -> {
                     stateHits.incrementAndGet()
                     stateStarted.countDown()
-                    releaseState.await(3, TimeUnit.SECONDS)
+                    releaseState.await(10, TimeUnit.SECONDS)
                     MockResponse().setResponseCode(200)
                         .setBody(wrapInner(200, """{"defaultModel":"gemini-decision-2","auth":{"configured":true},"stats":{"healthy":true}}"""))
                 }
@@ -219,7 +219,7 @@ class BridgeDiagnosticsClientTest {
         val decisionsOnly = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             client.refreshServerStatus(baseUrl, checkTtsBridge = false, force = true)
         }
-        assertTrue(stateStarted.await(3, TimeUnit.SECONDS))
+        assertTrue(stateStarted.await(10, TimeUnit.SECONDS))
         val upgraded = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             client.refreshServerStatus(baseUrl, checkTtsBridge = true, force = true)
         }

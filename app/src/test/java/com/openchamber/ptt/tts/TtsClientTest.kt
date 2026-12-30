@@ -431,30 +431,37 @@ class TtsClientTest {
     @Test
     fun `summarizeForSpeech uses bounded summarizeTimeoutMs and sets cooldown on timeout`() = runTest {
         var nowMs = 5_000L
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"text":"Delayed response"}""")
-                .setBodyDelay(500, TimeUnit.MILLISECONDS),
-        )
+        val releaseBlockedResponse = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                releaseBlockedResponse.await(15, TimeUnit.SECONDS)
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"text":"Delayed response"}""")
+            }
+        }
 
-        val ttsClient = TtsClient(
-            httpClient = OpenChamberHttp.createClient(),
-            summarizeTimeoutMs = 150L,
-            smallModelCooldownMs = 60_000L,
-            clockMs = { nowMs },
-        )
-        assertEquals(150, ttsClient.summarizeHttpClient.readTimeoutMillis)
-        assertEquals(TtsClient.DEFAULT_TTS_TIMEOUT_MS.toInt(), ttsClient.ttsHttpClient.readTimeoutMillis)
+        try {
+            val ttsClient = TtsClient(
+                httpClient = OpenChamberHttp.createClient(),
+                summarizeTimeoutMs = 150L,
+                smallModelCooldownMs = 60_000L,
+                clockMs = { nowMs },
+            )
+            assertEquals(150, ttsClient.summarizeHttpClient.readTimeoutMillis)
+            assertEquals(TtsClient.DEFAULT_TTS_TIMEOUT_MS.toInt(), ttsClient.ttsHttpClient.readTimeoutMillis)
 
-        val baseUrl = server.url("/").toString().trimEnd('/')
-        assertNull(ttsClient.summarizeForSpeech(baseUrl, "Long text ".repeat(30)))
-        assertEquals(1, server.requestCount)
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            assertNull(ttsClient.summarizeForSpeech(baseUrl, "Long text ".repeat(30)))
+            assertEquals(1, server.requestCount)
 
-        // Within cooldown window, skips immediately
-        nowMs = 10_000L
-        assertNull(ttsClient.summarizeForSpeech(baseUrl, "Long text ".repeat(30)))
-        assertEquals(1, server.requestCount)
+            // Within cooldown window, skips immediately
+            nowMs = 10_000L
+            assertNull(ttsClient.summarizeForSpeech(baseUrl, "Long text ".repeat(30)))
+            assertEquals(1, server.requestCount)
+        } finally {
+            releaseBlockedResponse.countDown()
+        }
     }
 
     @Test

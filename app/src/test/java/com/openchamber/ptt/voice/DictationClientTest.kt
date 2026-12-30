@@ -290,9 +290,9 @@ class DictationClientTest {
 
         assertEquals("delayed ack ok", transcript)
         assertFalse("chunk arrived before server emitted ack -1", chunkReceivedBeforeAck.get())
-        assertEquals("start", frameOrder.poll(2, TimeUnit.SECONDS))
-        assertEquals("chunk", frameOrder.poll(2, TimeUnit.SECONDS))
-        assertEquals("finish", frameOrder.poll(2, TimeUnit.SECONDS))
+        assertEquals("start", frameOrder.poll(5, TimeUnit.SECONDS))
+        assertEquals("chunk", frameOrder.poll(5, TimeUnit.SECONDS))
+        assertEquals("finish", frameOrder.poll(5, TimeUnit.SECONDS))
     }
 
     @Test

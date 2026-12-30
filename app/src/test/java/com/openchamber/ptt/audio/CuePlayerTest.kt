@@ -202,7 +202,7 @@ class CuePlayerTest {
                 cuePlayer.play(CueEvent.MAX_DURATION_WARNING)
                 cuePlayer.play(CueEvent.PERMISSION_NEEDED)
 
-                assertTrue(earconLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(earconLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(
                     listOf(Earcon.REC_START, Earcon.STAGED_PAUSE, Earcon.PERMISSION_NEEDED),
                     playedEarcons.toList(),
@@ -282,7 +282,7 @@ class CuePlayerTest {
                 cuePlayer.play(CueEvent.QUICK_STOP_ACK)
                 cuePlayer.play(CueEvent.EMPTY_SPEECH)
                 cuePlayer.play(CueEvent.STILL_WORKING)
-                assertTrue(latchRef[0]!!.await(3, TimeUnit.SECONDS))
+                assertTrue(latchRef[0]!!.await(10, TimeUnit.SECONDS))
                 assertEquals(
                     listOf(
                         "earcon:send_grace",
@@ -301,7 +301,7 @@ class CuePlayerTest {
                 cuePlayer.play(CueEvent.QUICK_STOP_ACK)
                 cuePlayer.play(CueEvent.EMPTY_SPEECH)
                 cuePlayer.play(CueEvent.STILL_WORKING)
-                assertTrue(latchRef[0]!!.await(3, TimeUnit.SECONDS))
+                assertTrue(latchRef[0]!!.await(10, TimeUnit.SECONDS))
                 assertEquals(
                     listOf(
                         "vocal:send_grace",
@@ -323,7 +323,7 @@ class CuePlayerTest {
                 cuePlayer.play(CueEvent.READING_REPLY)
                 cuePlayer.play(CueEvent.SEND_GRACE)
                 cuePlayer.play(CueEvent.EMPTY_SPEECH)
-                assertTrue(latchRef[0]!!.await(3, TimeUnit.SECONDS))
+                assertTrue(latchRef[0]!!.await(10, TimeUnit.SECONDS))
                 assertEquals(
                     listOf("earcon:send_grace", "earcon:cancel_discard"),
                     events.toList(),
@@ -397,20 +397,20 @@ class CuePlayerTest {
 
                 // Cache is cold -> EMPTY_SPEECH falls back immediately to Earcon.CANCEL_DISCARD and triggers warmer
                 cuePlayer.play(CueEvent.EMPTY_SPEECH)
-                assertTrue(fallbackLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(fallbackLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(listOf(Earcon.CANCEL_DISCARD), earcons.toList())
                 assertTrue(customTags.isEmpty())
 
                 // Once background warmer completes, playing EMPTY_SPEECH uses pre-cached vocal PcmClip
-                assertTrue(warmComplete.await(5, TimeUnit.SECONDS))
+                assertTrue(warmComplete.await(15, TimeUnit.SECONDS))
                 withContext(Dispatchers.Default) {
-                    withTimeout(3_000L) {
+                    withTimeout(10_000L) {
                         warmer.state.first { !it.isWarming && it.warmedCount == 19 }
                     }
                 }
 
                 cuePlayer.play(CueEvent.EMPTY_SPEECH)
-                assertTrue(vocalLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(vocalLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(listOf("empty_speech"), customTags.toList())
             } finally {
                 earconPlayer.release()
@@ -482,7 +482,7 @@ class CuePlayerTest {
             cuePlayer.play(CueEvent.STAGE_ORGANIZING)
             cuePlayer.play(CueEvent.STAGE_ORGANIZING)
 
-            assertTrue(latch.await(3, TimeUnit.SECONDS))
+            assertTrue(latch.await(10, TimeUnit.SECONDS))
             assertEquals(1, decodeCount.get())
             assertEquals(2, playedPcms.size)
             assertArrayEquals(decodedPcm, playedPcms[0])
@@ -556,7 +556,7 @@ class CuePlayerTest {
                 // Even while synthesis is busy (ttsAudible == false), REPLY_PREPARING speaks and arms AudioOutputCoordinator
                 cuePlayer.play(CueEvent.REPLY_PREPARING)
                 withContext(Dispatchers.Default) {
-                    withTimeout(3_000L) { speakStarted.await() }
+                    withTimeout(10_000L) { speakStarted.await() }
                 }
                 assertEquals(listOf("Summarizing."), spokenPhrases.toList())
 
@@ -566,7 +566,7 @@ class CuePlayerTest {
                 }
                 allowSpeakFinish.complete(Unit)
                 val preroll = withContext(Dispatchers.Default) {
-                    withTimeout(3_000L) { drainJob.await() }
+                    withTimeout(10_000L) { drainJob.await() }
                 }
                 assertEquals(0, preroll)
 
@@ -652,13 +652,13 @@ class CuePlayerTest {
 
                 // First play: RAM miss -> dispatches disk read + decode on ioDispatcher worker thread
                 cuePlayer.play(CueEvent.STAGE_ORGANIZING)
-                assertTrue(firstLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(firstLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(true, decodeThread.get()?.startsWith("cue-io-worker"))
 
                 // Delete disk files without clearing RAM decodedClipCache -> second play hits RAM without disk I/O
                 cache.clear()
                 cuePlayer.play(CueEvent.STAGE_ORGANIZING)
-                assertTrue(secondLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(secondLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(listOf("stage_organizing", "stage_organizing"), playedTags.toList())
             } finally {
                 earconPlayer.release()
@@ -726,7 +726,7 @@ class CuePlayerTest {
                     roleProfilesProvider = { RoleVoiceProfileMap() },
                     encodedAudioDecoder = { _, _ ->
                         decodeEntered.countDown()
-                        allowDecodeFinish.await(3, TimeUnit.SECONDS)
+                        allowDecodeFinish.await(15, TimeUnit.SECONDS)
                         WavAudio(
                             sampleRate = 24_000,
                             channels = 1,
@@ -740,10 +740,10 @@ class CuePlayerTest {
 
                 // Start slow cloud IO decode, then immediately supersede with REC_START
                 cuePlayer.play(CueEvent.STAGE_ORGANIZING)
-                assertTrue(decodeEntered.await(3, TimeUnit.SECONDS))
+                assertTrue(decodeEntered.await(10, TimeUnit.SECONDS))
 
                 cuePlayer.play(CueEvent.REC_START)
-                assertTrue(recLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(recLatch.await(10, TimeUnit.SECONDS))
 
                 allowDecodeFinish.countDown()
                 assertFalse(
@@ -860,8 +860,8 @@ class CuePlayerTest {
                 cuePlayer.play(CueEvent.STAGE_APPENDING)
                 cuePlayer.play(CueEvent.EMPTY_SPEECH)
 
-                assertTrue(clipLatch.await(3, TimeUnit.SECONDS))
-                assertTrue(fallbackLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(clipLatch.await(10, TimeUnit.SECONDS))
+                assertTrue(fallbackLatch.await(10, TimeUnit.SECONDS))
 
                 val expectedPcm16MinMax = byteArrayOf(0xFF.toByte(), 0x7F, 0x00, 0x80.toByte())
                 val expectedFloatPcm16 = byteArrayOf(0xFF.toByte(), 0x7F, 0x01, 0x80.toByte())

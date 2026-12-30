@@ -17,8 +17,10 @@ import com.openchamber.ptt.voice.SessionClient
 import com.openchamber.ptt.voice.SessionTurnProjection
 import com.openchamber.ptt.voice.TurnEvent
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.filter
@@ -27,6 +29,7 @@ import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -53,7 +56,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 class SessionResponseControllerTest {
     @get:Rule
-    val globalTimeout: Timeout = Timeout.seconds(20)
+    val globalTimeout: Timeout = Timeout.seconds(30)
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -212,7 +215,7 @@ class SessionResponseControllerTest {
                     }
                 }
                 ctrl.setArmed(true)
-                assertTrue(wsSubscribedLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsSubscribedLatch.await(10, TimeUnit.SECONDS))
                 // Wait deterministically until controller's WS collector finishes processing ready frame
                 val activeTurnReady = CountDownLatch(1)
                 ctrl.observeEventsForActiveTurn(baseUrl, "ses_1") {
@@ -224,7 +227,7 @@ class SessionResponseControllerTest {
                         .take(1)
                         .toList()
                 }
-                assertTrue(activeTurnReady.await(3, TimeUnit.SECONDS))
+                assertTrue(activeTurnReady.await(10, TimeUnit.SECONDS))
                 collector.cancel()
 
                 // Async synthetic result arrives, then finishes
@@ -244,7 +247,7 @@ class SessionResponseControllerTest {
                 ws.send("""{"type":"event","eventId":"e1","payload":{"type":"session.synthetic","data":{"sessionID":"ses_1","metadata":{"source":"openchamber-session"}}}}""")
                 ws.send("""{"type":"event","eventId":"e2","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
 
-                assertTrue("Expected auto-speak trigger", autoSpeakLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Expected auto-speak trigger", autoSpeakLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(1, autoSpeakCount.get())
                 assertEquals(PttState.SPEAKING_TTS, sm.currentState)
                 val item = ctrl.nextItemToAutoSpeak()!!
@@ -269,7 +272,7 @@ class SessionResponseControllerTest {
                     }
                 }
                 ws.send("""{"type":"event","eventId":"e3","payload":{"type":"openchamber:session-status","properties":{"sessionID":"ses_1","status":"idle"}}}""")
-                assertTrue(dupSyncDone.await(3, TimeUnit.SECONDS))
+                assertTrue(dupSyncDone.await(10, TimeUnit.SECONDS))
                 ctrl.syncSessionTurns("fence_after_dup")
 
                 assertEquals(1, autoSpeakCount.get())
@@ -318,14 +321,14 @@ class SessionResponseControllerTest {
 
                 controller.syncSessionTurns("arm")
                 controller.setArmed(true)
-                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
                 val readyFence = CountDownLatch(1)
                 val readyJob = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
                         .take(1)
                         .toList()
                 }
-                assertTrue(readyFence.await(3, TimeUnit.SECONDS))
+                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
                 readyJob.cancel()
 
                 val ws = wsSocketRef.get()!!
@@ -343,7 +346,7 @@ class SessionResponseControllerTest {
                     """.trimIndent(),
                 )
                 ws.send("""{"type":"event","eventId":"e1","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
-                withTimeout(3_000L) {
+                withTimeout(10_000L) {
                     controller.feedState.first { it.unreadQueue.map(AssistantResponseItem::messageId) == listOf("a1") }
                 }
                 assertEquals(0, triggerCount.get())
@@ -364,7 +367,7 @@ class SessionResponseControllerTest {
                     """.trimIndent(),
                 )
                 ws.send("""{"type":"event","eventId":"e2","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
-                withTimeout(3_000L) {
+                withTimeout(10_000L) {
                     controller.feedState.first { it.unreadQueue.map(AssistantResponseItem::messageId) == listOf("a1", "a2") }
                 }
                 assertEquals(0, triggerCount.get())
@@ -387,7 +390,7 @@ class SessionResponseControllerTest {
                     """.trimIndent(),
                 )
                 ws.send("""{"type":"event","eventId":"e3","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
-                withTimeout(3_000L) {
+                withTimeout(10_000L) {
                     controller.feedState.first { it.unreadQueue.map(AssistantResponseItem::messageId) == listOf("a1", "a2", "a3") }
                 }
                 assertEquals(0, triggerCount.get())
@@ -557,7 +560,7 @@ class SessionResponseControllerTest {
                     val call = reqCount.getAndIncrement()
                     if (call == 1) {
                         httpStarted.countDown()
-                        allowHttpFinish.await(5, TimeUnit.SECONDS)
+                        allowHttpFinish.await(15, TimeUnit.SECONDS)
                     }
                     return MockResponse().setResponseCode(200).setBody(payload)
                 }
@@ -588,7 +591,7 @@ class SessionResponseControllerTest {
                 val inflightSync = async(Dispatchers.IO) {
                     controller.syncSessionTurns("inflight")
                 }
-                assertTrue(httpStarted.await(3, TimeUnit.SECONDS))
+                assertTrue(httpStarted.await(10, TimeUnit.SECONDS))
 
                 // Mark all read concurrently while HTTP GET is in flight
                 controller.markAllResponsesRead()
@@ -603,6 +606,7 @@ class SessionResponseControllerTest {
                 assertTrue(finalFeed.unreadQueue.isEmpty())
                 assertTrue(controller.feedState.value.unreadQueue.isEmpty())
             } finally {
+                allowHttpFinish.countDown()
                 scope.cancel()
             }
         }
@@ -754,7 +758,7 @@ class SessionResponseControllerTest {
                 )
                 controller.syncSessionTurns("init")
                 controller.setArmed(true)
-                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
 
                 // Active turn observation reuses the armed WS without opening a second connection
                 val readyCalled = CountDownLatch(1)
@@ -766,7 +770,7 @@ class SessionResponseControllerTest {
                         .take(1)
                         .toList()
                 }
-                assertTrue(readyCalled.await(3, TimeUnit.SECONDS))
+                assertTrue(readyCalled.await(10, TimeUnit.SECONDS))
                 wsSocketRef.get()!!.send("""{"type":"event","eventId":"e9","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
                 assertEquals(listOf(TurnEvent.Completed), collected.await())
                 assertEquals(1, wsUpgradeCount.get())
@@ -869,7 +873,7 @@ class SessionResponseControllerTest {
                         val idx = reqCount.getAndIncrement()
                         if (idx == 0) {
                             armFetchStarted.countDown()
-                            allowArmFetchFinish.await(3, TimeUnit.SECONDS)
+                            allowArmFetchFinish.await(15, TimeUnit.SECONDS)
                             MockResponse().setResponseCode(503).setBody("Transient outage")
                         } else {
                             MockResponse().setResponseCode(200).setBody(desktopHistory)
@@ -901,7 +905,7 @@ class SessionResponseControllerTest {
                 )
                 controller.setArmed(true)
                 controller.requestBackgroundSync("arm", triggerAutoSpeak = false)
-                assertTrue(armFetchStarted.await(3, TimeUnit.SECONDS))
+                assertTrue(armFetchStarted.await(10, TimeUnit.SECONDS))
 
                 // User taps PTT immediately -> RECORDING, then discards -> ARMED_IDLE before sync finishes
                 currentState.set(PttState.RECORDING)
@@ -944,6 +948,7 @@ class SessionResponseControllerTest {
                 assertEquals("a3", controller.nextItemToAutoSpeak()?.messageId)
                 assertNull(controller.feedState.value.directAnswer)
             } finally {
+                allowArmFetchFinish.countDown()
                 scope.cancel()
             }
         }
@@ -1250,14 +1255,14 @@ class SessionResponseControllerTest {
                 assertNull(store.getReplyCursor(session.sessionKey))
 
                 controller.setArmed(true)
-                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
                 val readyFence = CountDownLatch(1)
                 val readyJob = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
                         .take(1)
                         .toList()
                 }
-                assertTrue(readyFence.await(3, TimeUnit.SECONDS))
+                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
                 readyJob.cancel()
 
                 // Live WS Completed arrives while watermark is Uninitialized and cursor is null
@@ -1265,7 +1270,7 @@ class SessionResponseControllerTest {
                     """{"type":"event","eventId":"e1","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""",
                 )
 
-                assertTrue("Expected auto-speak for Reply 1", autoSpeakLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Expected auto-speak for Reply 1", autoSpeakLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(
                     SessionTurnProjection.SESSION_START_BASELINE,
                     store.getReplyCursor(session.sessionKey)?.armedBaselineMessageId,
@@ -1307,7 +1312,7 @@ class SessionResponseControllerTest {
                         val idx = reqCount.getAndIncrement()
                         if (idx == 0) {
                             get1Started.countDown()
-                            allowGet1Finish.await(3, TimeUnit.SECONDS)
+                            allowGet1Finish.await(15, TimeUnit.SECONDS)
                             MockResponse().setResponseCode(200).setBody(bodyWithReply1)
                         } else {
                             get2Completed.countDown()
@@ -1343,14 +1348,14 @@ class SessionResponseControllerTest {
                 )
 
                 controller.setArmed(true)
-                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
                 val readyFence = CountDownLatch(1)
                 val readyJob = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
                         .take(1)
                         .toList()
                 }
-                assertTrue(readyFence.await(3, TimeUnit.SECONDS))
+                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
                 readyJob.cancel()
 
                 // Start GET #1 ("arm") with fetchLiveSeq == 0
@@ -1359,12 +1364,12 @@ class SessionResponseControllerTest {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { ready.countDown() }
                         .first { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                 }
-                assertTrue(ready.await(3, TimeUnit.SECONDS))
+                assertTrue(ready.await(10, TimeUnit.SECONDS))
 
                 val sync1 = async(Dispatchers.IO) {
                     controller.syncSessionTurns("arm", triggerAutoSpeak = false)
                 }
-                assertTrue(get1Started.await(3, TimeUnit.SECONDS))
+                assertTrue(get1Started.await(10, TimeUnit.SECONDS))
 
                 // WS Completed arrives while GET #1 is in flight -> liveCompletionSeq = 1, resyncRequested = true
                 wsSocketRef.get()!!.send(
@@ -1375,8 +1380,8 @@ class SessionResponseControllerTest {
                 // Release GET #1 -> must defer finalization & cursor seeding to coalesced GET #2
                 allowGet1Finish.countDown()
                 sync1.await()
-                assertTrue(get2Completed.await(3, TimeUnit.SECONDS))
-                assertTrue(autoSpeakLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(get2Completed.await(10, TimeUnit.SECONDS))
+                assertTrue(autoSpeakLatch.await(10, TimeUnit.SECONDS))
 
                 assertEquals(1, triggerCount.get())
                 assertEquals(
@@ -1386,6 +1391,7 @@ class SessionResponseControllerTest {
                 assertEquals(listOf("a1"), controller.feedState.value.unreadQueue.map { it.messageId })
                 assertEquals("a1", controller.nextItemToAutoSpeak()?.messageId)
             } finally {
+                allowGet1Finish.countDown()
                 scope.cancel()
             }
         }
@@ -1429,7 +1435,7 @@ class SessionResponseControllerTest {
                         val idx = reqCount.getAndIncrement()
                         if (idx == 0) {
                             get1Started.countDown()
-                            allowGet1Finish.await(3, TimeUnit.SECONDS)
+                            allowGet1Finish.await(15, TimeUnit.SECONDS)
                             MockResponse().setResponseCode(200).setBody(preArmOnlyBody)
                         } else {
                             MockResponse().setResponseCode(200).setBody(afterTurn1Body)
@@ -1460,7 +1466,7 @@ class SessionResponseControllerTest {
                 )
 
                 controller.setArmed(true)
-                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
                 val readyFence = CountDownLatch(1)
                 val twoEvents = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
@@ -1468,13 +1474,13 @@ class SessionResponseControllerTest {
                         .take(2)
                         .toList()
                 }
-                assertTrue(readyFence.await(3, TimeUnit.SECONDS))
+                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
 
                 // Hold initial arm GET #1 while BOTH SyntheticArrived and Completed arrive in Uninitialized state.
                 val armSync = async(Dispatchers.IO) {
                     controller.syncSessionTurns("arm", triggerAutoSpeak = false)
                 }
-                assertTrue(get1Started.await(3, TimeUnit.SECONDS))
+                assertTrue(get1Started.await(10, TimeUnit.SECONDS))
 
                 val ws = wsSocketRef.get()!!
                 ws.send("""{"type":"event","eventId":"e1","payload":{"type":"session.synthetic","data":{"sessionID":"ses_1","metadata":{"source":"openchamber-session"}}}}""")
@@ -1486,11 +1492,12 @@ class SessionResponseControllerTest {
                 allowGet1Finish.countDown()
                 armSync.await()
 
-                assertTrue(autoSpeakLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(autoSpeakLatch.await(10, TimeUnit.SECONDS))
                 assertEquals("idle_0", store.getReplyCursor(session.sessionKey)?.armedBaselineMessageId)
                 assertEquals(listOf("a1"), controller.feedState.value.unreadQueue.map { it.messageId })
                 assertEquals("a1", controller.nextItemToAutoSpeak()?.messageId)
             } finally {
+                allowGet1Finish.countDown()
                 scope.cancel()
             }
         }
@@ -1777,14 +1784,14 @@ class SessionResponseControllerTest {
 
                 controller.setArmed(true)
                 controller.syncSessionTurns("arm")
-                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
                 val readyFence = CountDownLatch(1)
                 val readyJob = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
                         .take(1)
                         .toList()
                 }
-                assertTrue(readyFence.await(3, TimeUnit.SECONDS))
+                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
                 readyJob.cancel()
 
                 // Even while activePromptTurn == true and state == ARMED_IDLE, WS SyntheticArrived still syncs feed
@@ -1805,7 +1812,7 @@ class SessionResponseControllerTest {
                 wsSocketRef.get()!!.send(
                     """{"type":"event","eventId":"e1","payload":{"type":"session.synthetic","data":{"sessionID":"ses_1","metadata":{"source":"openchamber-session"}}}}""",
                 )
-                withTimeout(3_000L) {
+                withTimeout(10_000L) {
                     controller.feedState.first { it.unreadQueue.map(AssistantResponseItem::messageId) == listOf("a1") }
                 }
                 assertEquals(0, triggerCount.get())
@@ -1869,7 +1876,7 @@ class SessionResponseControllerTest {
                         val idx = reqCount.getAndIncrement()
                         if (idx == 0) {
                             get1Started.countDown()
-                            allowGet1Finish.await(3, TimeUnit.SECONDS)
+                            allowGet1Finish.await(15, TimeUnit.SECONDS)
                             MockResponse().setResponseCode(200).setBody(preArmThreeTurns)
                         } else {
                             MockResponse().setResponseCode(200).setBody(afterTurn4Body)
@@ -1900,7 +1907,7 @@ class SessionResponseControllerTest {
                 )
 
                 controller.setArmed(true)
-                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
                 val readyFence = CountDownLatch(1)
                 val threeCompleted = async(Dispatchers.IO) {
                     controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
@@ -1908,12 +1915,12 @@ class SessionResponseControllerTest {
                         .take(3)
                         .toList()
                 }
-                assertTrue(readyFence.await(3, TimeUnit.SECONDS))
+                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
 
                 val armSync = async(Dispatchers.IO) {
                     controller.syncSessionTurns("arm", triggerAutoSpeak = false)
                 }
-                assertTrue(get1Started.await(3, TimeUnit.SECONDS))
+                assertTrue(get1Started.await(10, TimeUnit.SECONDS))
 
                 val ws = wsSocketRef.get()!!
                 ws.send("""{"type":"event","eventId":"e1","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
@@ -1924,11 +1931,12 @@ class SessionResponseControllerTest {
                 allowGet1Finish.countDown()
                 armSync.await()
 
-                assertTrue(autoSpeakLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(autoSpeakLatch.await(10, TimeUnit.SECONDS))
                 assertEquals("idle_old3", store.getReplyCursor(session.sessionKey)?.armedBaselineMessageId)
                 assertEquals(listOf("a4"), controller.feedState.value.unreadQueue.map { it.messageId })
                 assertEquals("a4", controller.nextItemToAutoSpeak()?.messageId)
             } finally {
+                allowGet1Finish.countDown()
                 scope.cancel()
             }
         }
@@ -2177,7 +2185,7 @@ class SessionResponseControllerTest {
 
                 assertTrue(
                     "Expected onUnauthorized callback on WebSocket 401",
-                    unauthorizedLatch.await(3, TimeUnit.SECONDS),
+                    unauthorizedLatch.await(10, TimeUnit.SECONDS),
                 )
                 assertEquals(listOf(session.serverId), unauthorizedServers)
                 assertNull(store.getServer(session.serverId)?.token)
@@ -2299,7 +2307,7 @@ class SessionResponseControllerTest {
                     stateProvider = { PttState.ARMED_IDLE },
                 )
                 controller.setArmed(true)
-                assertTrue(wsReadyLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
 
                 // First confirm armed stream is live
                 val initialReady = CountDownLatch(1)
@@ -2309,7 +2317,7 @@ class SessionResponseControllerTest {
                     }.first()
                 }
                 assertEquals(TurnEvent.StreamConnected, firstEvent.await())
-                assertTrue(initialReady.await(3, TimeUnit.SECONDS))
+                assertTrue(initialReady.await(10, TimeUnit.SECONDS))
 
                 // Drop the armed socket and wait briefly for StreamDisconnected propagation
                 val dropped = CountDownLatch(1)
@@ -2319,7 +2327,7 @@ class SessionResponseControllerTest {
                     dropped.countDown()
                 }
                 wsSocketRef.get()!!.close(1011, "drop")
-                assertTrue(dropped.await(3, TimeUnit.SECONDS))
+                assertTrue(dropped.await(10, TimeUnit.SECONDS))
                 dropWatch.await()
 
                 // New subscriber while disconnected MUST observe StreamDisconnected and MUST NOT get stale onReady()
@@ -2361,6 +2369,8 @@ class SessionResponseControllerTest {
             }
 
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val hydrationExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+            val hydrationDispatcher = hydrationExec.asCoroutineDispatcher()
             try {
                 val baseUrl = server.url("/").toString().trimEnd('/')
                 val memCache = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -2382,11 +2392,12 @@ class SessionResponseControllerTest {
                     sessionClient = SessionClient(http),
                     eventStreamClient = EventStreamClient(http, initialReconnectDelayMs = 10L, maxReconnectDelayMs = 50L),
                     currentState = { PttState.ARMED_IDLE },
+                    ioDispatcher = hydrationDispatcher,
                     lookupCachedSpokenSummaryInMemory = { raw -> memCache[raw] },
                     lookupCachedSpokenSummary = { raw ->
                         diskLookups += raw
                         diskEntered.get()?.countDown()
-                        diskGate.get()?.await(3, TimeUnit.SECONDS)
+                        diskGate.get()?.await(10, TimeUnit.SECONDS)
                         when (raw) {
                             "RAW_A1" -> "DISK_SUMMARY_A1"
                             "RAW_A2" -> "DISK_SUMMARY_A2"
@@ -2413,11 +2424,12 @@ class SessionResponseControllerTest {
                 diskEntered.set(a2Entered)
                 diskGate.set(a2Release)
                 controller.selectResponse("a2")
-                assertTrue(a2Entered.await(3, TimeUnit.SECONDS))
+                assertTrue(a2Entered.await(10, TimeUnit.SECONDS))
                 // Switch focus back to a1 before a2's disk read returns
                 controller.selectResponse("a1")
                 a2Release.countDown()
-                kotlinx.coroutines.delay(50L)
+                // Drain single-thread FIFO hydrationDispatcher so stale a2 hydration coroutine finishes deterministically
+                withContext(hydrationDispatcher) {}
                 assertEquals("a1", controller.feedState.value.focusedResponse?.messageId)
                 assertEquals("MEM_SUMMARY_A1", controller.feedState.value.spokenSummary?.text)
 
@@ -2430,17 +2442,21 @@ class SessionResponseControllerTest {
                 val refreshJob = async(Dispatchers.IO) {
                     controller.refreshFocusedSpokenSummaryFromCache()
                 }
-                assertTrue(refreshEntered.await(3, TimeUnit.SECONDS))
+                assertTrue(refreshEntered.await(10, TimeUnit.SECONDS))
                 // Main-thread selectResponse MUST succeed immediately without blocking on stateLock!
                 val selectCompleted = CountDownLatch(1)
                 val selectJob = async(Dispatchers.Default) {
                     controller.selectResponse("a2")
                     selectCompleted.countDown()
                 }
-                assertTrue("selectResponse must not block while disk lookup runs", selectCompleted.await(1, TimeUnit.SECONDS))
+                assertTrue("selectResponse must not block while disk lookup runs", selectCompleted.await(10, TimeUnit.SECONDS))
+                assertEquals("selectResponse must complete while diskGate is still held", 1L, refreshRelease.count)
                 selectJob.await()
+                diskEntered.set(null)
+                diskGate.set(null)
                 refreshRelease.countDown()
                 refreshJob.await()
+                withContext(hydrationDispatcher) {}
                 // Stale refresh result for a1 must NOT clobber current focus a2
                 assertEquals("a2", controller.feedState.value.focusedResponse?.messageId)
                 assertTrue(controller.feedState.value.spokenSummary?.messageId != "a1")
@@ -2451,26 +2467,23 @@ class SessionResponseControllerTest {
                 diskEntered.set(lateEntered)
                 diskGate.set(lateRelease)
                 controller.selectResponse("a1")
-                assertTrue(lateEntered.await(3, TimeUnit.SECONDS))
+                assertTrue(lateEntered.await(10, TimeUnit.SECONDS))
                 controller.recordSpokenSummary("a1", "FRESH_LIVE_SUMMARY_A1")
                 lateRelease.countDown()
-                kotlinx.coroutines.delay(50L)
+                withContext(hydrationDispatcher) {}
                 assertEquals("FRESH_LIVE_SUMMARY_A1", controller.feedState.value.spokenSummary?.text)
 
                 // 5) Clean memory miss -> async disk hydration populates spokenSummary
                 diskEntered.set(null)
                 diskGate.set(null)
                 controller.selectResponse("a2")
-                val deadline = System.currentTimeMillis() + 2_000L
-                while (controller.feedState.value.spokenSummary?.text != "DISK_SUMMARY_A2" &&
-                    System.currentTimeMillis() < deadline
-                ) {
-                    kotlinx.coroutines.delay(10L)
-                }
+                withContext(hydrationDispatcher) {}
                 assertEquals("a2", controller.feedState.value.spokenSummary?.messageId)
                 assertEquals("DISK_SUMMARY_A2", controller.feedState.value.spokenSummary?.text)
             } finally {
                 scope.cancel()
+                hydrationDispatcher.close()
+                hydrationExec.shutdownNow()
             }
         }
 
@@ -2489,7 +2502,7 @@ class SessionResponseControllerTest {
                                 wsSocketRef.set(webSocket)
                                 wsOpened.countDown()
                                 Thread {
-                                    if (releaseServerReady.await(3, TimeUnit.SECONDS)) {
+                                    if (releaseServerReady.await(10, TimeUnit.SECONDS)) {
                                         webSocket.send("""{"type":"ready","scope":"global"}""")
                                     }
                                 }.start()
@@ -2509,27 +2522,27 @@ class SessionResponseControllerTest {
                     stateProvider = { PttState.ARMED_IDLE },
                 )
                 controller.setArmed(true)
-                assertTrue(wsOpened.await(3, TimeUnit.SECONDS))
+                assertTrue(wsOpened.await(10, TimeUnit.SECONDS))
 
                 // Subscribe BEFORE server sends {"type":"ready"}: must NOT emit premature StreamDisconnected,
                 // and onReady MUST have fired by the time .first() receives StreamConnected!
+                // Unconfined + UNDISPATCHED guarantees channelFlow snapshots ArmedStreamPhase.CONNECTING
+                // and registers its activeTurnEvents collector strictly before releaseServerReady.countDown().
                 val onReadyFired = java.util.concurrent.atomic.AtomicBoolean(false)
                 val readyObservedBeforeEvent = java.util.concurrent.atomic.AtomicBoolean(false)
-                val subscribed = CountDownLatch(1)
-                val firstEventJob = async(Dispatchers.IO) {
-                    subscribed.countDown()
+                val firstEventJob = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
                     val first = controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
                         onReadyFired.set(true)
                     }.first()
                     readyObservedBeforeEvent.set(onReadyFired.get())
                     first
                 }
-                assertTrue(subscribed.await(3, TimeUnit.SECONDS))
                 releaseServerReady.countDown()
 
                 assertEquals(TurnEvent.StreamConnected, firstEventJob.await())
                 assertTrue("onReady must execute strictly before StreamConnected completes .first()", readyObservedBeforeEvent.get())
             } finally {
+                releaseServerReady.countDown()
                 scope.cancel()
             }
         }

@@ -666,7 +666,7 @@ class BluetoothAudioRouterTest {
         router.onDiagnosticEvent = { event, outcome, details ->
             // Calling a lock-acquiring getter from another thread proves lock is NOT held during callback
             val pinnedFromWorker = CompletableFuture.supplyAsync { router.isScoPinned }
-                .get(1, TimeUnit.SECONDS)
+                .get(5, TimeUnit.SECONDS)
             assertTrue(pinnedFromWorker || !pinnedFromWorker)
             diagnostics += Triple(event, outcome, details)
         }

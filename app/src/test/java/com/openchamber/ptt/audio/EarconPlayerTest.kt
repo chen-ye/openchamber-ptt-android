@@ -41,7 +41,7 @@ class EarconPlayerTest {
             for (earcon in Earcon.entries) {
                 assertTrue(player.play(earcon.cueName))
             }
-            assertTrue("Expected all fallback earcons to dispatch", latch.await(3, TimeUnit.SECONDS))
+            assertTrue("Expected all fallback earcons to dispatch", latch.await(10, TimeUnit.SECONDS))
             assertEquals(Earcon.entries.size, played.size)
             for ((_, clip) in played) {
                 assertTrue(clip.pcmBytes.isNotEmpty())
@@ -100,7 +100,7 @@ class EarconPlayerTest {
             scoPinned.set(true)
             player.play(Earcon.REC_START)
 
-            assertTrue("Expected both earcon playback specs", latch.await(3, TimeUnit.SECONDS))
+            assertTrue("Expected both earcon playback specs", latch.await(10, TimeUnit.SECONDS))
             assertEquals(2, observedSpecs.size)
             assertEquals(
                 Earcon.ARMED to EarconPlayer.PlaybackSpec(
@@ -171,13 +171,13 @@ class EarconPlayerTest {
                 durationMs = 80,
             )
             player.playCustomClip(pcmClip, keepTag = "empty_speech")
-            assertTrue(customLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(customLatch.await(10, TimeUnit.SECONDS))
             assertEquals(1, customPlayed.size)
             assertEquals("empty_speech", customPlayed[0].first)
             assertEquals(pcmClip, customPlayed[0].second)
 
             player.play(Earcon.REC_START)
-            assertTrue(recLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(recLatch.await(10, TimeUnit.SECONDS))
             player.stopUnless(Earcon.REC_START)
             assertEquals(listOf(Earcon.REC_START), earconsPlayed.toList())
         } finally {

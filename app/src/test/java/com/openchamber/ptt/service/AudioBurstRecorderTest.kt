@@ -10,10 +10,14 @@ import com.openchamber.ptt.voice.MlKitSttClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
@@ -44,7 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class AudioBurstRecorderTest {
     @get:Rule
-    val globalTimeout: Timeout = Timeout.seconds(20)
+    val globalTimeout: Timeout = Timeout.seconds(30)
     private lateinit var server: MockWebServer
     private lateinit var tempDir: File
     private val json = Json { ignoreUnknownKeys = true }
@@ -225,7 +229,7 @@ class AudioBurstRecorderTest {
                 },
             )
 
-            withTimeout(5_000L) {
+            withTimeout(10_000L) {
                 source.allChunksCaptured.await()
                 partialReceived.await()
             }
@@ -287,7 +291,7 @@ class AudioBurstRecorderTest {
                 captureSourceFactory = { source1 },
                 mlKitTranscribe = { _, _, _ ->
                     // Simulate ML Kit failing early while user finishes burst, then stopping capture.
-                    withTimeout(5_000L) {
+                    withTimeout(10_000L) {
                         source1.allChunksCaptured.await()
                     }
                     fallbackController.requestStop()
@@ -345,6 +349,7 @@ class AudioBurstRecorderTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `barge-in cooldown aborts early without opening AudioRecord and max cap auto-stages with warning cue`() =
         runBlocking {
@@ -394,36 +399,40 @@ class AudioBurstRecorderTest {
                 assertTrue(stoppedEarlyCalled)
                 assertFalse(factoryCalled)
 
-                // 2) Warning cue + max cap auto-stage
-                var state = PttState.RECORDING
-                var warningCueCount = 0
-                var autoStageCount = 0
+                // 2) Warning cue at 285_000ms + max cap auto-stage at 300_000ms on standalone TestCoroutineScheduler
+                val stateRef = java.util.concurrent.atomic.AtomicReference(PttState.RECORDING)
+                val warningCueCount = AtomicInteger(0)
+                val autoStageCount = AtomicInteger(0)
                 val maxCapSource = FakePcmCaptureSource(
                     chunks = listOf(byteArrayOf(1, 2, 3, 4)),
                     blockUntilStoppedAfterChunks = true,
                 )
+                val timerScheduler = TestCoroutineScheduler()
+                val virtualTimerDispatcher = UnconfinedTestDispatcher(timerScheduler)
                 val maxCapRecorder = AudioBurstRecorder(
                     scope = scope,
                     dictationClient = DictationClient(http),
                     mlKitSttClient = MlKitSttClient(),
                     voiceUxLogger = logger,
-                    currentState = { state },
+                    currentState = { stateRef.get() },
                     sessionKeyProvider = { "srv|ses_1|/dir" },
                     lastTtsStopElapsedMsProvider = { 0L },
                     hasRecordAudioPermission = { true },
                     useBluetoothMicProvider = { false },
                     sttEngineProvider = { SttEngine.MLKIT_GENAI_ADVANCED },
                     sttFallbackToParakeetProvider = { false },
-                    onPlayWarningCue = { warningCueCount++ },
+                    onPlayWarningCue = { warningCueCount.incrementAndGet() },
                     onMaxCapAutoStage = {
-                        autoStageCount++
-                        state = PttState.TRANSCRIBING_STAGE
+                        autoStageCount.incrementAndGet()
+                        stateRef.set(PttState.TRANSCRIBING_STAGE)
                     },
                     onPartialTranscript = {},
                     onStatusUpdate = {},
-                    maxUtteranceWarningMs = 35L,
-                    maxUtteranceMs = 90L,
-                    clockElapsedMs = { System.currentTimeMillis() },
+                    maxUtteranceWarningMs = PttForegroundService.MAX_UTTERANCE_WARNING_MS,
+                    maxUtteranceMs = PttForegroundService.MAX_UTTERANCE_MS,
+                    clockElapsedMs = { timerScheduler.currentTime },
+                    ioDispatcher = Dispatchers.IO,
+                    timerDispatcher = virtualTimerDispatcher,
                     captureSourceFactory = { maxCapSource },
                     mlKitTranscribe = { _, audioChunks, onPartial ->
                         val totalBytes = AtomicInteger(0)
@@ -433,14 +442,42 @@ class AudioBurstRecorderTest {
                     },
                 )
 
-                val outcome = maxCapRecorder.recordAndTranscribe(
-                    serverUrl = "http://127.0.0.1:4096",
-                    captureController = CaptureController(),
+                val outcomeDeferred = async(Dispatchers.IO) {
+                    maxCapRecorder.recordAndTranscribe(
+                        serverUrl = "http://127.0.0.1:4096",
+                        captureController = CaptureController(),
+                    )
+                }
+                withTimeout(10_000L) {
+                    maxCapSource.allChunksCaptured.await()
+                }
+
+                timerScheduler.advanceTimeBy(PttForegroundService.MAX_UTTERANCE_WARNING_MS - 1L)
+                timerScheduler.runCurrent()
+                assertEquals(0, warningCueCount.get())
+                assertEquals(0, autoStageCount.get())
+
+                timerScheduler.advanceTimeBy(1L)
+                timerScheduler.runCurrent()
+                assertEquals(1, warningCueCount.get())
+                assertEquals(0, autoStageCount.get())
+
+                timerScheduler.advanceTimeBy(
+                    PttForegroundService.MAX_UTTERANCE_MS -
+                        PttForegroundService.MAX_UTTERANCE_WARNING_MS - 1L,
                 )
+                timerScheduler.runCurrent()
+                assertEquals(0, autoStageCount.get())
+
+                timerScheduler.advanceTimeBy(1L)
+                timerScheduler.runCurrent()
+                val outcome = withTimeout(10_000L) {
+                    outcomeDeferred.await()
+                }
                 assertNotNull(outcome)
                 assertTrue(outcome?.hitMaxCap ?: false)
-                assertEquals(1, warningCueCount)
-                assertEquals(1, autoStageCount)
+                assertEquals(1, warningCueCount.get())
+                assertEquals(1, autoStageCount.get())
             } finally {
                 scope.cancel()
             }
@@ -522,7 +559,7 @@ class AudioBurstRecorderTest {
                 assertEquals(listOf("prep_start:1"), events.toList())
                 allowPrepComplete.complete(Unit)
 
-                assertTrue(captureDone.await(3, TimeUnit.SECONDS))
+                assertTrue(captureDone.await(10, TimeUnit.SECONDS))
                 assertEquals("telecom ready", outcomeTranscript)
                 assertEquals(
                     listOf("prep_start:1", "prep_ready:1", "rec_start_cue", "open_audio_record"),

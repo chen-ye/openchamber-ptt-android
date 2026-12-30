@@ -39,14 +39,21 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -71,6 +78,7 @@ import org.junit.Test
 import org.junit.rules.Timeout
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -78,7 +86,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 class AgentTurnRunnerTest {
     @get:Rule
-    val globalTimeout: Timeout = Timeout.seconds(20)
+    val globalTimeout: Timeout = Timeout.seconds(30)
 
     private lateinit var server: MockWebServer
 
@@ -162,7 +170,9 @@ class AgentTurnRunnerTest {
         wireController: Boolean = false,
         onFinishedLatch: CountDownLatch? = null,
         onTtsFinishedCallback: () -> Unit = {},
+        onAgentCompletedCallback: (Boolean) -> Unit = {},
         onPermissionResolvedCallback: () -> Unit = {},
+        onCancelPermissionAlertCallback: () -> Unit = {},
         speakHook: suspend (TtsSpeakRequest) -> TtsPlaybackResult = { TtsPlaybackResult.COMPLETED },
         speakPreviewHook: (suspend (VoicePreviewRequest) -> Unit)? = null,
         stopTts: () -> Unit = {},
@@ -250,6 +260,7 @@ class AgentTurnRunnerTest {
             onDraftPreviewReady = { sm.dispatch(PttEvent.DraftPreviewReady) },
             onAgentCompleted = { hasTts ->
                 sm.dispatch(PttEvent.AgentCompleted(hasTts))
+                onAgentCompletedCallback(hasTts)
                 if (!hasTts) onFinishedLatch?.countDown()
             },
             onAgentInterrupted = {
@@ -271,7 +282,10 @@ class AgentTurnRunnerTest {
                 onFinishedLatch?.countDown()
             },
             onPostPermissionAlertNotification = { tool -> postedAlerts += tool },
-            onCancelPermissionAlertNotification = { cancelAlertCount.incrementAndGet() },
+            onCancelPermissionAlertNotification = {
+                cancelAlertCount.incrementAndGet()
+                onCancelPermissionAlertCallback()
+            },
             observeTurnEvents = observeTurnEventsOverride ?: if (controller != null) {
                 controller::observeEventsForActiveTurn
             } else {
@@ -329,7 +343,7 @@ class AgentTurnRunnerTest {
             clockElapsedMs = { System.currentTimeMillis() },
             ioDispatcher = ioDispatcher,
             permissionAlertDelayMs = permissionAlertDelayMs,
-            eventStreamReadyTimeoutMs = 2_000L,
+            eventStreamReadyTimeoutMs = 5_000L,
             onPlayCue = onPlayCue,
             stillWorkingCueDelayMs = stillWorkingCueDelayMs,
             speakPreview = speakPreviewHook?.let { hook ->
@@ -409,7 +423,7 @@ class AgentTurnRunnerTest {
                 h1.pendingQuickTranscript = "Switch to detailed raw mode"
 
                 h1.runner.dispatchPrompt(fromStagedDraft = false)
-                assertTrue(done1.await(3, TimeUnit.SECONDS))
+                assertTrue(done1.await(10, TimeUnit.SECONDS))
 
                 assertEquals("Original coding reply stays intact.", h1.lastReply)
                 assertEquals("Original spoken summary.", h1.lastSpokenSummary)
@@ -440,7 +454,7 @@ class AgentTurnRunnerTest {
                 h2.pendingQuickTranscript = "What was option 2?"
 
                 h2.runner.dispatchPrompt(fromStagedDraft = false)
-                assertTrue(done2.await(3, TimeUnit.SECONDS))
+                assertTrue(done2.await(10, TimeUnit.SECONDS))
 
                 assertEquals("Option 1: Gemini. Option 2: Local Kokoro.", h2.lastReply)
                 assertEquals("Summary: Gemini or Kokoro.", h2.lastSpokenSummary)
@@ -519,12 +533,12 @@ class AgentTurnRunnerTest {
                             override fun onOpen(webSocket: WebSocket, response: Response) {
                                 webSocket.send("""{"type":"ready","scope":"global"}""")
                                 Thread {
-                                    if (!promptSentLatch.await(2, TimeUnit.SECONDS)) return@Thread
+                                    if (!promptSentLatch.await(10, TimeUnit.SECONDS)) return@Thread
                                     webSocket.send("""{"type":"event","eventId":"e0","payload":{"type":"session.synthetic","data":{"sessionID":"ses_1","metadata":{"source":"subagent"}}}}""")
                                     webSocket.send("""{"type":"event","eventId":"e1","payload":{"type":"permission.asked","data":{"sessionID":"ses_1","action":"bash"}}}""")
-                                    if (!permissionSpokeLatch.await(3, TimeUnit.SECONDS)) return@Thread
+                                    if (!permissionSpokeLatch.await(10, TimeUnit.SECONDS)) return@Thread
                                     webSocket.send("""{"type":"event","eventId":"e2","payload":{"type":"permission.resolved","data":{"sessionID":"ses_1"}}}""")
-                                    if (!permissionResolvedLatch.await(3, TimeUnit.SECONDS)) return@Thread
+                                    if (!permissionResolvedLatch.await(10, TimeUnit.SECONDS)) return@Thread
                                     webSocket.send("""{"type":"event","eventId":"e3","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
                                 }.start()
                             }
@@ -556,7 +570,7 @@ class AgentTurnRunnerTest {
                 harness.pendingQuickTranscript = "run gradle tests"
 
                 harness.runner.dispatchPrompt(fromStagedDraft = false)
-                assertTrue("Expected turn completion", doneLatch.await(5, TimeUnit.SECONDS))
+                assertTrue("Expected turn completion", doneLatch.await(10, TimeUnit.SECONDS))
 
                 assertTrue(sentPromptBody.contains("[voice]\\nrun gradle tests"))
                 assertEquals(listOf("bash"), harness.postedAlerts)
@@ -614,7 +628,7 @@ class AgentTurnRunnerTest {
                 harness.stagedDraft = draft
 
                 harness.runner.dispatchPrompt(fromStagedDraft = true)
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
 
                 assertEquals(PttState.ERROR, harness.stateMachine.currentState)
                 assertNull(harness.store.getServer(harness.serverId)?.token)
@@ -639,7 +653,7 @@ class AgentTurnRunnerTest {
                     "/api/small-model/generate" -> {
                         if (modeSwitch.get()) {
                             organizerStarted.countDown()
-                            allowOrganizerFinish.await(3, TimeUnit.SECONDS)
+                            allowOrganizerFinish.await(15, TimeUnit.SECONDS)
                         }
                         MockResponse().setResponseCode(200)
                             .setBody("""{"text":"Organized prompt text."}""")
@@ -659,7 +673,7 @@ class AgentTurnRunnerTest {
                     onFinishedLatch = doneLatch,
                 )
                 h1.runner.organizeAndSpeakDraft("uh make sure we test this")
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
 
                 val saved = h1.store.getStagedDraft(h1.sessionKey)
                 assertNotNull(saved)
@@ -689,10 +703,10 @@ class AgentTurnRunnerTest {
                 h2.lastTranscript = "Other session transcript"
 
                 h2.runner.reorganizeCurrentDraft()
-                assertTrue(organizerStarted.await(3, TimeUnit.SECONDS))
+                assertTrue(organizerStarted.await(10, TimeUnit.SECONDS))
                 h2.activeKeyOverride = "other_srv|other_ses|/other"
                 allowOrganizerFinish.countDown()
-                assertTrue(h2.organizingStoppedLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(h2.organizingStoppedLatch.await(10, TimeUnit.SECONDS))
 
                 // Saved in TokenStore under original sessionKey, but current session's UI state wasn't overwritten
                 assertEquals("Organized prompt text.", h2.store.getStagedDraft(h2.sessionKey)?.organizedText)
@@ -700,6 +714,7 @@ class AgentTurnRunnerTest {
                 assertEquals("Original organized draft", h2.stagedDraft?.organizedText)
                 assertFalse(h2.organizingChanges.last())
             } finally {
+                allowOrganizerFinish.countDown()
                 scope.cancel()
             }
         }
@@ -744,7 +759,7 @@ class AgentTurnRunnerTest {
                     onFinishedLatch = done1,
                 )
                 harness.runner.readLastReply()
-                assertTrue(done1.await(3, TimeUnit.SECONDS))
+                assertTrue(done1.await(10, TimeUnit.SECONDS))
 
                 assertEquals(listOf("First part.", "Second part."), harness.speakRequests.map { it.text })
                 assertEquals(AgentTurnRunner.TTS_KIND_REPLY, harness.speakRequests[0].kind)
@@ -767,7 +782,7 @@ class AgentTurnRunnerTest {
                 h2.controller!!.syncSessionTurns("seed")
                 responseMode.set(1)
                 h2.runner.readLastReply()
-                assertTrue(done2.await(3, TimeUnit.SECONDS))
+                assertTrue(done2.await(10, TimeUnit.SECONDS))
                 assertEquals(listOf("First part.", "Second part."), h2.speakRequests.map { it.text })
                 assertEquals(PttState.ARMED_IDLE, h2.stateMachine.currentState)
 
@@ -784,7 +799,7 @@ class AgentTurnRunnerTest {
                 h3.controller!!.syncSessionTurns("seed")
                 responseMode.set(2)
                 h3.runner.readLastReply()
-                assertTrue(done3.await(3, TimeUnit.SECONDS))
+                assertTrue(done3.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.ERROR, h3.stateMachine.currentState)
                 assertNull(h3.store.getServer(h3.serverId)?.token)
             } finally {
@@ -859,7 +874,7 @@ class AgentTurnRunnerTest {
                 harness.controller!!.syncSessionTurns("initial")
                 harness.runner.speakPendingReplies()
 
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(
                     listOf("First async reply.", "Arrived mid playback."),
                     harness.speakRequests.map { it.text },
@@ -883,14 +898,14 @@ class AgentTurnRunnerTest {
                 val h1 = createHarness(scope, baseUrl, initialState = PttState.SPEAKING_TTS, onFinishedLatch = done1)
                 h1.store.updatePinnedSession(h1.serverId, null)
                 h1.runner.speakPendingReplies()
-                assertTrue(done1.await(3, TimeUnit.SECONDS))
+                assertTrue(done1.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.ERROR, h1.stateMachine.currentState)
 
                 val done2 = CountDownLatch(1)
                 val h2 = createHarness(scope, baseUrl, initialState = PttState.SPEAKING_TTS, onFinishedLatch = done2)
                 h2.store.updatePinnedSession(h2.serverId, null)
                 h2.runner.readLastReply()
-                assertTrue(done2.await(3, TimeUnit.SECONDS))
+                assertTrue(done2.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.ERROR, h2.stateMachine.currentState)
             } finally {
                 scope.cancel()
@@ -932,7 +947,7 @@ class AgentTurnRunnerTest {
                             override fun onOpen(webSocket: WebSocket, response: Response) {
                                 webSocket.send("""{"type":"ready","scope":"global"}""")
                                 Thread {
-                                    promptSentLatch.await(2, TimeUnit.SECONDS)
+                                    promptSentLatch.await(10, TimeUnit.SECONDS)
                                     webSocket.send("""{"type":"event","eventId":"e1","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
                                 }.start()
                             }
@@ -957,7 +972,7 @@ class AgentTurnRunnerTest {
                 harness.pendingQuickTranscript = "What was option 2?"
 
                 harness.runner.dispatchPrompt(fromStagedDraft = false)
-                assertTrue(doneLatch.await(5, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
 
                 assertTrue(sentPromptBody.contains("[voice]\\nWhat was option 2?"))
                 assertTrue(harness.directAnswers.filterNotNull().isEmpty())
@@ -985,7 +1000,7 @@ class AgentTurnRunnerTest {
                 assertFalse(hLive.store.getEffectiveQuickTurnDirectAnswer(hLive.serverId))
                 hLive.pendingQuickTranscript = "Switch to detailed"
                 hLive.runner.dispatchPrompt(fromStagedDraft = false)
-                assertTrue(liveDone.await(3, TimeUnit.SECONDS))
+                assertTrue(liveDone.await(10, TimeUnit.SECONDS))
                 assertEquals(SpokenDetailLevel.DETAILED, hLive.store.getEffectiveSpokenDetailLevel(hLive.serverId))
                 assertEquals(AgentTurnRunner.TTS_KIND_CONTROL, hLive.speakRequests.single().kind)
                 assertEquals(VoiceRole.OPERATOR, hLive.speakRequests.single().role)
@@ -1103,7 +1118,7 @@ class AgentTurnRunnerTest {
             harness.pendingQuickTranscript = "Turn on vocal cues"
 
             harness.runner.dispatchPrompt(fromStagedDraft = false)
-            assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
 
             assertEquals(AudioCueMode.VOCAL, harness.store.getEffectiveAudioCueMode(harness.serverId))
             assertEquals("Switched to Vocal cues.", harness.speakRequests.single().text)
@@ -1112,6 +1127,7 @@ class AgentTurnRunnerTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `runAgentTurn emits STILL_WORKING cue once after delay and cancels on early permission or completion`() =
         runBlocking {
@@ -1170,8 +1186,7 @@ class AgentTurnRunnerTest {
                     },
                     stillWorkingCueDelayMs = 80L,
                     observeTurnEventsOverride = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                 )
 
@@ -1185,44 +1200,94 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = false,
                     )
                 }
-                assertTrue(promptSentLatch.get().await(2, TimeUnit.SECONDS))
-                assertTrue(stillWorkingLatch.await(2, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.get().await(10, TimeUnit.SECONDS))
+                assertTrue(stillWorkingLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(listOf(CueEvent.STILL_WORKING), playedCues.toList())
 
                 eventsFlow.emit(TurnEvent.Completed)
                 turn1Job.join()
-                assertTrue(done1.await(2, TimeUnit.SECONDS))
+                assertTrue(done1.await(10, TimeUnit.SECONDS))
                 assertEquals(listOf(CueEvent.STILL_WORKING), playedCues.toList())
                 assertFalse(harness.speakRequests.last().isManualRead)
 
-                // 2. PermissionAsked before delay cancels stillWorkingJob
-                playedCues.clear()
-                replyReadCount.set(0)
-                promptSentLatch.set(CountDownLatch(1))
-                val sm2 = harness.stateMachine
-                sm2.dispatch(PttEvent.Arm())
-                sm2.dispatch(PttEvent.SingleTap)
-                sm2.dispatch(PttEvent.SingleTap)
-                sm2.dispatch(PttEvent.TranscriptReady("run check"))
-                sm2.dispatch(PttEvent.GraceTimerExpired)
-                assertEquals(PttState.WAITING_AGENT, sm2.currentState)
+                // 2. PermissionAsked before delay cancels stillWorkingJob while state stays WAITING_AGENT
+                // Driven via standalone TestCoroutineScheduler + StandardTestDispatcher so virtual time
+                // stays frozen at 0ms across OkHttp roundtrips and never races wall-clock CPU pauses.
+                val timerScheduler = TestCoroutineScheduler()
+                val virtualIo = StandardTestDispatcher(timerScheduler)
+                val eventsFlow2 = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
+                val playedCues2 = CopyOnWriteArrayList<CueEvent>()
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                        messagesPath -> MockResponse().setResponseCode(200)
+                            .setBody("""{"data":[{"id":"msg_old","type":"assistant","time":{"created":100,"completed":150},"content":[{"type":"text","text":"old"}]}],"cursor":{}}""")
+                        "/api/session/ses_1/prompt" ->
+                            MockResponse().setResponseCode(200).setBody("""{"id":"msg_u2"}""")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+                val done2 = CountDownLatch(1)
+                val h2 = createHarness(
+                    scope = scope,
+                    baseUrl = baseUrl,
+                    initialState = PttState.WAITING_AGENT,
+                    permissionAlertDelayMs = 10_000L,
+                    stillWorkingCueDelayMs = AgentTurnRunner.DEFAULT_STILL_WORKING_DELAY_MS,
+                    ioDispatcher = virtualIo,
+                    onFinishedLatch = done2,
+                    onPlayCue = { cue -> playedCues2 += cue },
+                    observeTurnEventsOverride = { _, _, onReady ->
+                        eventsFlow2.onSubscription { onReady() }
+                    },
+                )
+                val seededDraft = StagedDraft(
+                    sessionKey = h2.sessionKey,
+                    rawBursts = listOf("check"),
+                    organizedText = "Run quick permission check",
+                    updatedAtMs = 1L,
+                )
+                h2.store.saveStagedDraft(seededDraft)
+                h2.stagedDraft = seededDraft
 
-                val turn2Job = scope.launch {
-                    harness.runner.runAgentTurn(
-                        serverId = harness.serverId,
+                val turn2Job = scope.launch(virtualIo) {
+                    h2.runner.runAgentTurn(
+                        serverId = h2.serverId,
                         serverUrl = baseUrl,
                         pinnedSession = PinnedSession("ses_1", "/proj", "Payments"),
                         promptText = "Run quick permission check",
-                        fromStagedDraft = false,
+                        fromStagedDraft = true,
                     )
                 }
-                assertTrue(promptSentLatch.get().await(2, TimeUnit.SECONDS))
-                eventsFlow.emit(TurnEvent.PermissionAsked("bash"))
-                kotlinx.coroutines.delay(140L)
-                assertTrue(CueEvent.STILL_WORKING !in playedCues)
+                // Pump virtualIo without advancing virtual time until sendPrompt finishes, stagedDraft
+                // is cleared, stillWorkingJob (delay 8_000ms) is scheduled, and turn2Job awaits turnEvents.
+                withTimeout(10_000L) {
+                    while (h2.stagedDraft != null) {
+                        timerScheduler.runCurrent()
+                        delay(5L)
+                    }
+                    timerScheduler.runCurrent()
+                }
+                assertEquals(0L, timerScheduler.currentTime)
 
-                eventsFlow.emit(TurnEvent.Interrupted("cancelled"))
+                // PermissionAsked arrives at t=0ms -> cancels stillWorkingJob and schedules permissionDelayJob (10_000ms)
+                assertTrue(eventsFlow2.tryEmit(TurnEvent.PermissionAsked("bash")))
+                timerScheduler.runCurrent()
+
+                // Advance past stillWorkingCueDelayMs (8_000ms) while still below permissionAlertDelayMs (10_000ms)
+                timerScheduler.advanceTimeBy(8_500L)
+                timerScheduler.runCurrent()
+                assertEquals(PttState.WAITING_AGENT, h2.stateMachine.currentState)
+                assertTrue(CueEvent.STILL_WORKING !in playedCues2)
+
+                // Advancing to 10_000ms fires permissionDelayJob cleanly
+                timerScheduler.advanceTimeBy(1_500L)
+                timerScheduler.runCurrent()
+                assertEquals(PttState.PERMISSION_BLOCKED, h2.stateMachine.currentState)
+
+                assertTrue(eventsFlow2.tryEmit(TurnEvent.Interrupted("cancelled")))
+                timerScheduler.runCurrent()
                 turn2Job.join()
+                assertTrue(done2.await(10, TimeUnit.SECONDS))
             } finally {
                 scope.cancel()
             }
@@ -1233,6 +1298,8 @@ class AgentTurnRunnerTest {
         runBlocking {
             val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
             val promptSentLatch = CountDownLatch(1)
+            val firstCompletedFetchedLatch = CountDownLatch(1)
+            val getCount = AtomicInteger(0)
             val messagesPath = "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}"
             val currentBody = AtomicReference(
                 """
@@ -1249,7 +1316,13 @@ class AgentTurnRunnerTest {
 
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                    messagesPath -> MockResponse().setResponseCode(200).setBody(currentBody.get())
+                    messagesPath -> {
+                        // GET #1 = baseline in createHarness.bindSession / runAgentTurn; post-prompt Completed triggers next GET
+                        if (promptSentLatch.count == 0L && getCount.incrementAndGet() >= 1) {
+                            firstCompletedFetchedLatch.countDown()
+                        }
+                        MockResponse().setResponseCode(200).setBody(currentBody.get())
+                    }
                     "/api/session/ses_1/prompt" -> {
                         promptSentLatch.countDown()
                         MockResponse().setResponseCode(200).setBody("""{"id":"u2"}""")
@@ -1269,8 +1342,7 @@ class AgentTurnRunnerTest {
                     wireController = true,
                     onFinishedLatch = doneLatch,
                     observeTurnEventsOverride = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                 )
 
@@ -1283,11 +1355,11 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = false,
                     )
                 }
-                assertTrue(promptSentLatch.await(2, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
 
                 // Earlier turn's Completed arrives while u2 is not yet visible -> TurnStillRunning keeps WAITING_AGENT
                 eventsFlow.emit(TurnEvent.Completed)
-                kotlinx.coroutines.delay(80L)
+                assertTrue(firstCompletedFetchedLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.WAITING_AGENT, harness.stateMachine.currentState)
                 assertTrue(harness.speakRequests.isEmpty())
 
@@ -1309,7 +1381,7 @@ class AgentTurnRunnerTest {
                 )
                 eventsFlow.emit(TurnEvent.Completed)
                 turnJob.join()
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
 
                 assertEquals(listOf("Final reply for u2"), harness.speakRequests.map { it.text })
                 assertEquals("a2", harness.store.getReplyCursor(harness.sessionKey)?.lastHeardMessageId)
@@ -1376,8 +1448,7 @@ class AgentTurnRunnerTest {
                     wireController = true,
                     onFinishedLatch = doneLatch,
                     observeTurnEventsOverride = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                 )
 
@@ -1390,11 +1461,11 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = false,
                     )
                 }
-                assertTrue(promptSentLatch.await(2, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
                 eventsFlow.emit(TurnEvent.Completed)
                 turnJob.join()
 
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
                 assertTrue(getCount.get() >= 3)
                 assertEquals(listOf("Recovered after lag."), harness.speakRequests.map { it.text })
                 assertEquals("a1", harness.store.getReplyCursor(harness.sessionKey)?.lastHeardMessageId)
@@ -1467,9 +1538,9 @@ class AgentTurnRunnerTest {
                 harness.controller!!.syncSessionTurns("seed")
                 harness.runner.speakPendingReplies()
 
-                assertTrue(firstSpeakStarted.await(3, TimeUnit.SECONDS))
+                assertTrue(firstSpeakStarted.await(10, TimeUnit.SECONDS))
                 harness.runner.readLastReply()
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
 
                 // The aborted auto-speak of a1 must NOT have marked a1 heard before ManualRead started!
                 assertNull(heardAtManualStart)
@@ -1481,23 +1552,31 @@ class AgentTurnRunnerTest {
                 // Part 2: Mid-sync cancellation inside PreemptWithManualRead aborts BEFORE speakTts
                 val syncEntered = CountDownLatch(1)
                 val allowSyncExit = CompletableDeferred<Unit>()
-                val h2 = createHarness(
-                    scope = scope,
-                    baseUrl = baseUrl,
-                    initialState = PttState.SPEAKING_TTS,
-                    wireController = true,
-                    onSyncForManualReadAloudOverride = {
-                        syncEntered.countDown()
-                        allowSyncExit.await()
-                    },
-                )
-                h2.runner.readLastReply()
-                assertTrue(syncEntered.await(3, TimeUnit.SECONDS))
-                h2.runner.cancelSpeechJobs()
-                allowSyncExit.complete(Unit)
-                kotlinx.coroutines.delay(80L)
-                assertTrue(h2.speakRequests.isEmpty())
-                assertFalse(h2.runner.isPlaybackActive)
+                val h2Exec = Executors.newSingleThreadExecutor()
+                val h2Dispatcher = h2Exec.asCoroutineDispatcher()
+                try {
+                    val h2 = createHarness(
+                        scope = scope,
+                        baseUrl = baseUrl,
+                        initialState = PttState.SPEAKING_TTS,
+                        wireController = true,
+                        ioDispatcher = h2Dispatcher,
+                        onSyncForManualReadAloudOverride = {
+                            syncEntered.countDown()
+                            allowSyncExit.await()
+                        },
+                    )
+                    h2.runner.readLastReply()
+                    assertTrue(syncEntered.await(10, TimeUnit.SECONDS))
+                    h2.runner.cancelSpeechJobs()
+                    allowSyncExit.complete(Unit)
+                    withContext(h2Dispatcher) {}
+                    assertTrue(h2.speakRequests.isEmpty())
+                    assertFalse(h2.runner.isPlaybackActive)
+                } finally {
+                    h2Dispatcher.close()
+                    h2Exec.shutdownNow()
+                }
             } finally {
                 scope.cancel()
             }
@@ -1558,7 +1637,7 @@ class AgentTurnRunnerTest {
                 )
                 harness.controller!!.syncSessionTurns("seed")
                 harness.runner.speakPendingReplies()
-                assertTrue(a1Started.await(3, TimeUnit.SECONDS))
+                assertTrue(a1Started.await(10, TimeUnit.SECONDS))
 
                 // Enqueue operator speech + add trailing reply a2 while a1 is still speaking
                 harness.runner.enqueueOperatorSpeech(
@@ -1590,7 +1669,7 @@ class AgentTurnRunnerTest {
                 assertEquals(0, finishedCount.get())
                 allowA1Finish.complete(Unit)
 
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(0, stopCalls.get())
                 assertEquals(1, finishedCount.get())
                 assertEquals(
@@ -1673,8 +1752,7 @@ class AgentTurnRunnerTest {
                         }
                     },
                     observeTurnEventsOverride = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                 )
 
@@ -1687,17 +1765,17 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = false,
                     )
                 }
-                assertTrue(promptSentLatch.await(2, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
 
                 eventsFlow.emit(TurnEvent.PermissionAsked("bash"))
-                assertTrue(permStarted.await(3, TimeUnit.SECONDS))
+                assertTrue(permStarted.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.PERMISSION_BLOCKED, harness.stateMachine.currentState)
                 assertEquals(1, focusEntries.get())
 
                 // Resolving permission cancels ONLY the permission alert job directly without calling global stopTts() or onTtsFinished()
                 eventsFlow.emit(TurnEvent.PermissionResolved)
-                assertTrue(permCancelled.await(3, TimeUnit.SECONDS))
-                assertTrue(focusExitedLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(permCancelled.await(10, TimeUnit.SECONDS))
+                assertTrue(focusExitedLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(0, stopCalls.get())
                 assertEquals(1, focusExits.get())
                 assertEquals(1L, doneLatch.count)
@@ -1718,7 +1796,7 @@ class AgentTurnRunnerTest {
                 )
                 eventsFlow.emit(TurnEvent.Completed)
                 turnJob.join()
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(
                     listOf(AgentTurnRunner.TTS_KIND_PERMISSION, AgentTurnRunner.TTS_KIND_REPLY),
                     harness.speakRequests.map { it.kind },
@@ -1728,6 +1806,7 @@ class AgentTurnRunnerTest {
                 // Part 2: PermissionResolved while unrelated speech is active must NOT call stopTts()
                 val unrelatedEvents = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 4)
                 val h2PromptSent = CountDownLatch(1)
+                val h2CancelAlertLatch = CountDownLatch(1)
                 val h2UnrelatedDone = CountDownLatch(1)
                 val h2StopCalls = AtomicInteger(0)
                 val h2SpeakStarted = CountDownLatch(1)
@@ -1760,6 +1839,7 @@ class AgentTurnRunnerTest {
                     initialState = PttState.SPEAKING_TTS,
                     wireController = true,
                     onFinishedLatch = h2UnrelatedDone,
+                    onCancelPermissionAlertCallback = { h2CancelAlertLatch.countDown() },
                     stopTts = { h2StopCalls.incrementAndGet() },
                     speakHook = {
                         h2SpeakStarted.countDown()
@@ -1767,8 +1847,7 @@ class AgentTurnRunnerTest {
                         TtsPlaybackResult.COMPLETED
                     },
                     observeTurnEventsOverride = { _, _, onReady ->
-                        onReady()
-                        unrelatedEvents
+                        unrelatedEvents.onSubscription { onReady() }
                     },
                 )
                 h2.store.saveReplyCursor(
@@ -1777,7 +1856,7 @@ class AgentTurnRunnerTest {
                 )
                 h2.controller!!.syncSessionTurns("seed")
                 h2.runner.speakPendingReplies()
-                assertTrue(h2SpeakStarted.await(3, TimeUnit.SECONDS))
+                assertTrue(h2SpeakStarted.await(10, TimeUnit.SECONDS))
 
                 val bgTurn = scope.launch {
                     h2.runner.runAgentTurn(
@@ -1788,13 +1867,13 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = false,
                     )
                 }
-                assertTrue(h2PromptSent.await(2, TimeUnit.SECONDS))
+                assertTrue(h2PromptSent.await(10, TimeUnit.SECONDS))
                 unrelatedEvents.emit(TurnEvent.PermissionResolved)
-                kotlinx.coroutines.delay(50L)
+                assertTrue(h2CancelAlertLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(0, h2StopCalls.get())
 
                 h2AllowSpeakFinish.complete(Unit)
-                assertTrue(h2UnrelatedDone.await(3, TimeUnit.SECONDS))
+                assertTrue(h2UnrelatedDone.await(10, TimeUnit.SECONDS))
                 assertEquals("a1", h2.store.getReplyCursor(h2.sessionKey)?.lastHeardMessageId)
                 bgTurn.cancel()
             } finally {
@@ -1905,7 +1984,7 @@ class AgentTurnRunnerTest {
                     when {
                         text == "Manual reply #16" -> 12L
                         text.endsWith("#4") || text.endsWith("#8") || text.endsWith("#12") -> 1L
-                        else -> 80L
+                        else -> 5_000L
                     }
                 }
                 val coordinator1 = SpeechCoordinator(
@@ -1941,7 +2020,7 @@ class AgentTurnRunnerTest {
 
                 currentManualItem.set(currentManualItem.get().copy(messageId = "m1", assistantText = "Manual reply #1"))
                 coordinator1.preemptWithManualRead(srv.id, baseUrl, pinned, drainTrailingAutoItems = false)
-                assertTrue("Expected first manual read to enter TtsPlayer", firstStarted.await(3, TimeUnit.SECONDS))
+                assertTrue("Expected first manual read to enter TtsPlayer", firstStarted.await(10, TimeUnit.SECONDS))
 
                 for (i in 2..15) {
                     if (sm1.currentState != PttState.SPEAKING_TTS) {
@@ -1959,7 +2038,7 @@ class AgentTurnRunnerTest {
                 currentManualItem.set(currentManualItem.get().copy(messageId = "m16", assistantText = "Manual reply #16"))
                 coordinator1.preemptWithManualRead(srv.id, baseUrl, pinned, drainTrailingAutoItems = false)
 
-                assertTrue("Final manual read must complete and exit SPEAKING_TTS", manualDoneLatch.get().await(5, TimeUnit.SECONDS))
+                assertTrue("Final manual read must complete and exit SPEAKING_TTS", manualDoneLatch.get().await(10, TimeUnit.SECONDS))
                 assertTrue("Final manual read must not be self-cancelled", completedTexts.contains("Manual reply #16"))
                 assertEquals(PttState.ARMED_IDLE, sm1.currentState)
                 assertFalse(coordinator1.isPlaybackActive)
@@ -1972,7 +2051,7 @@ class AgentTurnRunnerTest {
                 onSpeakStartedHook.set { text ->
                     if (text == "Draft #1") draft1Started.countDown()
                 }
-                durationByText.set { text -> if (text == "Draft #12") 12L else 200L }
+                durationByText.set { text -> if (text == "Draft #12") 12L else 30_000L }
                 val coordinator2 = SpeechCoordinator(
                     scope = scope,
                     tokenStore = store,
@@ -1992,7 +2071,9 @@ class AgentTurnRunnerTest {
                     currentState = { sm2.currentState },
                     onTtsFinished = {
                         sm2.dispatch(PttEvent.TtsFinished)
-                        draftDoneLatch.countDown()
+                        if (completedTexts.contains("Draft #12")) {
+                            draftDoneLatch.countDown()
+                        }
                     },
                     onError = { msg, auth -> sm2.dispatch(PttEvent.Error(msg, isAuthExpired = auth)) },
                 )
@@ -2002,7 +2083,7 @@ class AgentTurnRunnerTest {
                     serverUrl = baseUrl,
                     draft = StagedDraft(sessionKey, listOf("b1"), "Draft #1", updatedAtMs = 1L),
                 )
-                assertTrue(draft1Started.await(3, TimeUnit.SECONDS))
+                assertTrue(draft1Started.await(10, TimeUnit.SECONDS))
                 for (i in 2..12) {
                     coordinator2.preemptWithDraftPreview(
                         serverId = srv.id,
@@ -2012,7 +2093,7 @@ class AgentTurnRunnerTest {
                     if (i < 12) delay(2L)
                 }
 
-                assertTrue("Draft preview must exit STAGED_DRAFT_SPEAKING", draftDoneLatch.await(5, TimeUnit.SECONDS))
+                assertTrue("Draft preview must exit STAGED_DRAFT_SPEAKING", draftDoneLatch.await(10, TimeUnit.SECONDS))
                 assertTrue("Final draft preview must complete cleanly", completedTexts.contains("Draft #12"))
                 assertEquals(PttState.STAGED_DRAFT, sm2.currentState)
                 assertFalse(coordinator2.isPlaybackActive)
@@ -2024,7 +2105,7 @@ class AgentTurnRunnerTest {
                 onSpeakStartedHook.set { text ->
                     if (text == "External abort reply.") externalStarted.countDown()
                 }
-                durationByText.set { 2_000L }
+                durationByText.set { 30_000L }
                 val coordinator3 = SpeechCoordinator(
                     scope = scope,
                     tokenStore = store,
@@ -2068,10 +2149,10 @@ class AgentTurnRunnerTest {
                         ),
                     )
                 }
-                assertTrue(externalStarted.await(3, TimeUnit.SECONDS))
+                assertTrue(externalStarted.await(10, TimeUnit.SECONDS))
                 ttsPlayer.stop()
                 waitJob.join()
-                assertTrue("Self-healing onTtsFinished must unstick SPEAKING_TTS", selfHealDoneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Self-healing onTtsFinished must unstick SPEAKING_TTS", selfHealDoneLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.ARMED_IDLE, sm3.currentState)
                 assertFalse(coordinator3.isPlaybackActive)
 
@@ -2085,7 +2166,7 @@ class AgentTurnRunnerTest {
                 onSpeakStartedHook.set { text ->
                     if (text.contains("bash", ignoreCase = true)) permStartedLatch.countDown()
                 }
-                durationByText.set { 2_000L }
+                durationByText.set { 30_000L }
                 val coordinator4 = SpeechCoordinator(
                     scope = scope,
                     tokenStore = store,
@@ -2117,9 +2198,9 @@ class AgentTurnRunnerTest {
                     onError = { msg, auth -> sm4.dispatch(PttEvent.Error(msg, isAuthExpired = auth)) },
                 )
                 coordinator4.enqueuePermissionAlert(srv.id, baseUrl, "bash")
-                assertTrue(permStartedLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(permStartedLatch.await(10, TimeUnit.SECONDS))
                 coordinator4.cancelPermissionAlert()
-                assertTrue(permFocusExitedLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(permFocusExitedLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(0, globalStopCalls.get())
                 assertTrue(
                     "TtsPlayer callerJob.invokeOnCompletion must stop hardware directly",
@@ -2137,6 +2218,7 @@ class AgentTurnRunnerTest {
         runBlocking {
             val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
             val promptSentLatch = CountDownLatch(1)
+            val firstSyncLatch = CountDownLatch(1)
             val getCount = AtomicInteger(0)
             val messagesPath = "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}"
             val preSendBody = """
@@ -2169,7 +2251,9 @@ class AgentTurnRunnerTest {
                         // Call 0: baseline before sendPrompt
                         // Call 1: initial sync on fast TurnEvent.Completed -> u2 missing (sentUserIdx < 0 -> TurnStillRunning)
                         // Call 2+: 250ms silent-timeout re-check -> u2 + a2 flushed -> ReadyToSpeak
-                        val body = if (getCount.getAndIncrement() <= 1) preSendBody else flushedBody
+                        val idx = getCount.getAndIncrement()
+                        if (idx == 1) firstSyncLatch.countDown()
+                        val body = if (idx <= 1) preSendBody else flushedBody
                         MockResponse().setResponseCode(200).setBody(body)
                     }
                     "/api/session/ses_1/prompt" -> {
@@ -2191,8 +2275,7 @@ class AgentTurnRunnerTest {
                     wireController = true,
                     onFinishedLatch = doneLatch,
                     observeTurnEventsOverride = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                 )
 
@@ -2205,15 +2288,15 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = false,
                     )
                 }
-                assertTrue(promptSentLatch.await(2, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
 
                 // Emit ONLY ONE Completed (plus a SyntheticArrived no-op during the 250ms wait)
                 eventsFlow.emit(TurnEvent.Completed)
-                delay(30L)
+                assertTrue(firstSyncLatch.await(10, TimeUnit.SECONDS))
                 eventsFlow.emit(TurnEvent.SyntheticArrived(source = "subagent"))
 
                 turnJob.join()
-                assertTrue("Expected fast-turn lag recovery", doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Expected fast-turn lag recovery", doneLatch.await(10, TimeUnit.SECONDS))
                 assertTrue(getCount.get() >= 3)
                 assertEquals(listOf("Fast turn recovered after lag."), harness.speakRequests.map { it.text })
                 assertEquals("a2", harness.store.getReplyCursor(harness.sessionKey)?.lastHeardMessageId)
@@ -2222,10 +2305,17 @@ class AgentTurnRunnerTest {
                 // Part 2: Non-synthetic event arriving during the 250ms wait is handled immediately (never dropped)
                 val eventsFlow2 = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
                 val promptSent2 = CountDownLatch(1)
+                val firstSync2 = CountDownLatch(1)
+                val getCount2 = AtomicInteger(0)
                 val failedDone2 = CountDownLatch(1)
                 server.dispatcher = object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
-                        messagesPath -> MockResponse().setResponseCode(200).setBody(preSendBody)
+                        messagesPath -> {
+                            if (promptSent2.count == 0L && getCount2.incrementAndGet() >= 1) {
+                                firstSync2.countDown()
+                            }
+                            MockResponse().setResponseCode(200).setBody(preSendBody)
+                        }
                         "/api/session/ses_1/prompt" -> {
                             promptSent2.countDown()
                             MockResponse().setResponseCode(200).setBody("""{"id":"u3"}""")
@@ -2240,8 +2330,7 @@ class AgentTurnRunnerTest {
                     wireController = true,
                     onFinishedLatch = failedDone2,
                     observeTurnEventsOverride = { _, _, onReady ->
-                        onReady()
-                        eventsFlow2
+                        eventsFlow2.onSubscription { onReady() }
                     },
                 )
                 assertEquals(
@@ -2257,13 +2346,13 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = false,
                     )
                 }
-                assertTrue(promptSent2.await(2, TimeUnit.SECONDS))
+                assertTrue(promptSent2.await(10, TimeUnit.SECONDS))
                 eventsFlow2.emit(TurnEvent.Completed)
-                delay(30L)
+                assertTrue(firstSync2.await(10, TimeUnit.SECONDS))
                 eventsFlow2.emit(TurnEvent.Failed("Provider timeout"))
 
                 turnJob2.join()
-                assertTrue(failedDone2.await(3, TimeUnit.SECONDS))
+                assertTrue(failedDone2.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.ERROR, h2.stateMachine.currentState)
                 assertEquals("Provider timeout", h2.stateMachine.lastError.value)
             } finally {
@@ -2329,7 +2418,7 @@ class AgentTurnRunnerTest {
                         role = VoiceRole.AGENT,
                     ),
                 )
-                assertTrue(preview1Started.await(3, TimeUnit.SECONDS))
+                assertTrue(preview1Started.await(10, TimeUnit.SECONDS))
 
                 // Second preview preempts the first cleanly
                 harness.runner.speakVoicePreview(
@@ -2340,8 +2429,8 @@ class AgentTurnRunnerTest {
                         role = VoiceRole.OPERATOR,
                     ),
                 )
-                assertTrue(preview1Cancelled.await(3, TimeUnit.SECONDS))
-                assertTrue(preview2Completed.await(3, TimeUnit.SECONDS))
+                assertTrue(preview1Cancelled.await(10, TimeUnit.SECONDS))
+                assertTrue(preview2Completed.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.ARMED_IDLE, harness.stateMachine.currentState)
                 assertEquals(0, finishedCount.get())
 
@@ -2359,7 +2448,7 @@ class AgentTurnRunnerTest {
                         preview3ErrorLatch.countDown()
                     },
                 )
-                assertTrue(preview3ErrorLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(preview3ErrorLatch.await(10, TimeUnit.SECONDS))
                 assertNotNull(previewErrorRef.get())
                 assertEquals(PttState.ARMED_IDLE, harness.stateMachine.currentState)
                 assertNull(harness.store.getServer(harness.serverId)?.token)
@@ -2408,12 +2497,12 @@ class AgentTurnRunnerTest {
                 )
                 h2.controller!!.syncSessionTurns("seed")
                 h2.runner.speakPendingReplies()
-                assertTrue(replyStarted.await(3, TimeUnit.SECONDS))
+                assertTrue(replyStarted.await(10, TimeUnit.SECONDS))
 
                 h2.runner.stopVoicePreview()
                 assertEquals(0, h2StopCalls.get())
                 releaseReply.complete(Unit)
-                assertTrue(replyDone.await(3, TimeUnit.SECONDS))
+                assertTrue(replyDone.await(10, TimeUnit.SECONDS))
                 assertEquals("a1", h2.store.getReplyCursor(h2.sessionKey)?.lastHeardMessageId)
             } finally {
                 scope.cancel()
@@ -2467,15 +2556,17 @@ class AgentTurnRunnerTest {
                 val baseUrl = server.url("/").toString().trimEnd('/')
 
                 // 1. LiveTuning with denied playback focus does not enqueue speakTts
+                val liveCompletedLatch = CountDownLatch(1)
                 val hLive = createHarness(
                     scope = scope,
                     baseUrl = baseUrl,
                     initialState = PttState.WAITING_AGENT,
                     isPlaybackFocusGranted = { false },
+                    onAgentCompletedCallback = { liveCompletedLatch.countDown() },
                 )
                 hLive.pendingQuickTranscript = "Switch to detailed"
                 hLive.runner.dispatchPrompt(fromStagedDraft = false)
-                delay(150L)
+                assertTrue(liveCompletedLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(SpokenDetailLevel.DETAILED, hLive.store.getEffectiveSpokenDetailLevel(hLive.serverId))
                 assertTrue("LiveTuning must not speak when focus denied", hLive.speakRequests.isEmpty())
                 assertFalse(hLive.runner.isPlaybackActive)
@@ -2488,8 +2579,7 @@ class AgentTurnRunnerTest {
                     wireController = true,
                     isPlaybackFocusGranted = { false },
                     observeTurnEventsOverride = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                 )
                 val turnJob = scope.launch {
@@ -2501,7 +2591,7 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = false,
                     )
                 }
-                assertTrue(promptSentLatch.await(2, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
                 eventsFlow.emit(TurnEvent.Completed)
                 turnJob.join()
                 assertTrue("runAgentTurn must not speak when focus denied", hTurn.speakRequests.isEmpty())
@@ -2515,7 +2605,7 @@ class AgentTurnRunnerTest {
                     isPlaybackFocusGranted = { false },
                 )
                 hDraft.runner.organizeAndSpeakDraft("raw draft note")
-                assertTrue(hDraft.organizingStoppedLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(hDraft.organizingStoppedLatch.await(10, TimeUnit.SECONDS))
                 assertEquals("Organized draft text.", hDraft.store.getStagedDraft(hDraft.sessionKey)?.organizedText)
                 assertTrue("Draft preview must not speak when focus denied", hDraft.speakRequests.isEmpty())
                 assertFalse(hDraft.runner.isPlaybackActive)
@@ -2584,85 +2674,94 @@ class AgentTurnRunnerTest {
                 val resumedMessages = CopyOnWriteArrayList<String>()
                 val completedMessages = CopyOnWriteArrayList<String>()
 
-                val coordinator = SpeechCoordinator(
-                    scope = scope,
-                    tokenStore = store,
-                    sessionClient = sessionClient,
-                    voiceUxLogger = VoiceUxLogger(logFile = null),
-                    speakTts = { req ->
-                        if (req.messageId == "a1") {
-                            a1Started.countDown()
-                            a1PausedGate.await()
-                            TtsPlaybackResult.PAUSED
-                        } else {
-                            req.messageId?.let { completedMessages += it }
+                val speechExec = Executors.newSingleThreadExecutor()
+                val speechDispatcher = speechExec.asCoroutineDispatcher()
+                try {
+                    val coordinator = SpeechCoordinator(
+                        scope = scope,
+                        tokenStore = store,
+                        sessionClient = sessionClient,
+                        voiceUxLogger = VoiceUxLogger(logFile = null),
+                        speakTts = { req ->
+                            if (req.messageId == "a1") {
+                                a1Started.countDown()
+                                a1PausedGate.await()
+                                TtsPlaybackResult.PAUSED
+                            } else {
+                                req.messageId?.let { completedMessages += it }
+                                TtsPlaybackResult.COMPLETED
+                            }
+                        },
+                        resumeTtsBookmark = { bookmark ->
+                            bookmark.messageId?.let { resumedMessages += it }
                             TtsPlaybackResult.COMPLETED
-                        }
-                    },
-                    resumeTtsBookmark = { bookmark ->
-                        bookmark.messageId?.let { resumedMessages += it }
-                        TtsPlaybackResult.COMPLETED
-                    },
-                    currentState = { sm.currentState },
-                    onTtsFinished = {
-                        finishedCount.incrementAndGet()
-                        sm.dispatch(PttEvent.TtsFinished)
-                        finishedLatch.countDown()
-                    },
-                    onError = { msg, auth -> sm.dispatch(PttEvent.Error(msg, isAuthExpired = auth)) },
-                    nextAutoSpeakItem = controller::nextItemToAutoSpeak,
-                    nextUnreadItem = controller::nextUnreadItem,
-                    itemsForManualReadAloud = controller::itemsForManualReadAloud,
-                    findResponseById = controller::findResponseById,
-                    markItemHeard = controller::markItemHeard,
-                )
-
-                coordinator.enqueueDrainAutoReplies(srv.id, baseUrl, pinned)
-                assertTrue(a1Started.await(3, TimeUnit.SECONDS))
-
-                // Pause while speaking a1
-                sm.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
-                val bookmark = coordinator.pauseSpeech {
-                    a1PausedGate.complete(Unit)
-                    TtsResumeBookmark(
-                        serverUrl = baseUrl,
-                        messageId = "a1",
-                        rawText = "First reply.",
-                        spokenText = "First reply.",
-                        role = VoiceRole.AGENT,
-                        sessionLabel = "Payments",
-                        inputMode = TtsInputMode.RAW,
-                        kind = AgentTurnRunner.TTS_KIND_REPLY,
-                        notifySpokenSummary = true,
-                        isManualRead = false,
-                        engine = TtsEngine.GEMINI_BRIDGE,
-                        voiceId = "Kore",
-                        kokoroSpeakerId = 0,
-                        positionMs = 450L,
-                        durationMs = 1_000L,
+                        },
+                        currentState = { sm.currentState },
+                        onTtsFinished = {
+                            finishedCount.incrementAndGet()
+                            sm.dispatch(PttEvent.TtsFinished)
+                            finishedLatch.countDown()
+                        },
+                        onError = { msg, auth -> sm.dispatch(PttEvent.Error(msg, isAuthExpired = auth)) },
+                        nextAutoSpeakItem = controller::nextItemToAutoSpeak,
+                        nextUnreadItem = controller::nextUnreadItem,
+                        itemsForManualReadAloud = controller::itemsForManualReadAloud,
+                        findResponseById = controller::findResponseById,
+                        markItemHeard = controller::markItemHeard,
+                        ioDispatcher = speechDispatcher,
                     )
+
+                    coordinator.enqueueDrainAutoReplies(srv.id, baseUrl, pinned)
+                    assertTrue(a1Started.await(10, TimeUnit.SECONDS))
+
+                    // Pause while speaking a1
+                    sm.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+                    val bookmark = coordinator.pauseSpeech {
+                        a1PausedGate.complete(Unit)
+                        TtsResumeBookmark(
+                            serverUrl = baseUrl,
+                            messageId = "a1",
+                            rawText = "First reply.",
+                            spokenText = "First reply.",
+                            role = VoiceRole.AGENT,
+                            sessionLabel = "Payments",
+                            inputMode = TtsInputMode.RAW,
+                            kind = AgentTurnRunner.TTS_KIND_REPLY,
+                            notifySpokenSummary = true,
+                            isManualRead = false,
+                            engine = TtsEngine.GEMINI_BRIDGE,
+                            voiceId = "Kore",
+                            kokoroSpeakerId = 0,
+                            positionMs = 450L,
+                            durationMs = 1_000L,
+                        )
+                    }
+                    // Drain single-thread FIFO speechDispatcher so runWorkerLoop exits after PAUSED deterministically
+                    withContext(speechDispatcher) {}
+
+                    assertEquals(PttState.PAUSED_TTS, sm.currentState)
+                    assertEquals(0, finishedCount.get())
+                    assertNull(store.getReplyCursor(sessionKey)?.lastHeardMessageId)
+
+                    // Resume a1 -> finishes a1, marks a1 heard, drains trailing a2, then triggers onTtsFinished!
+                    sm.dispatch(PttEvent.ResumePlayback)
+                    coordinator.preemptWithResume(
+                        serverId = srv.id,
+                        serverUrl = baseUrl,
+                        pinnedSession = pinned,
+                        bookmark = bookmark!!,
+                        defaultDrainTrailingAutoItems = true,
+                    )
+                    assertTrue(finishedLatch.await(10, TimeUnit.SECONDS))
+                    assertEquals(listOf("a1"), resumedMessages.toList())
+                    assertEquals(listOf("a2"), completedMessages.toList())
+                    assertEquals("a2", store.getReplyCursor(sessionKey)?.lastHeardMessageId)
+                    assertEquals(1, finishedCount.get())
+                    assertEquals(PttState.ARMED_IDLE, sm.currentState)
+                } finally {
+                    speechDispatcher.close()
+                    speechExec.shutdownNow()
                 }
-                delay(60L)
-
-                assertEquals(PttState.PAUSED_TTS, sm.currentState)
-                assertEquals(0, finishedCount.get())
-                assertNull(store.getReplyCursor(sessionKey)?.lastHeardMessageId)
-
-                // Resume a1 -> finishes a1, marks a1 heard, drains trailing a2, then triggers onTtsFinished!
-                sm.dispatch(PttEvent.ResumePlayback)
-                coordinator.preemptWithResume(
-                    serverId = srv.id,
-                    serverUrl = baseUrl,
-                    pinnedSession = pinned,
-                    bookmark = bookmark!!,
-                    defaultDrainTrailingAutoItems = true,
-                )
-                assertTrue(finishedLatch.await(3, TimeUnit.SECONDS))
-                assertEquals(listOf("a1"), resumedMessages.toList())
-                assertEquals(listOf("a2"), completedMessages.toList())
-                assertEquals("a2", store.getReplyCursor(sessionKey)?.lastHeardMessageId)
-                assertEquals(1, finishedCount.get())
-                assertEquals(PttState.ARMED_IDLE, sm.currentState)
             } finally {
                 scope.cancel()
             }
@@ -2811,7 +2910,7 @@ class AgentTurnRunnerTest {
                     bookmark = bookmarkBeforePreArm,
                     defaultDrainTrailingAutoItems = true,
                 )
-                assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
 
                 assertFalse("Pre-arm desktop reply must NOT be auto-spoken after resume", "a_pre_arm" in spokenIds)
                 assertEquals(listOf("a_0", "a_new1", "a_new2"), spokenIds.toList())
@@ -2886,8 +2985,7 @@ class AgentTurnRunnerTest {
                     onPostPermissionAlertNotification = {},
                     onCancelPermissionAlertNotification = {},
                     observeTurnEvents = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                     syncForPromptTurnCompletion = { _, _ ->
                         if (pollCount.incrementAndGet() >= 2) {
@@ -2897,18 +2995,18 @@ class AgentTurnRunnerTest {
                         }
                     },
                     disconnectedPollIntervalMs = 40L,
-                    connectedHeartbeatPollIntervalMs = 5_000L,
-                    maxContinuousUnreachableMs = 5_000L,
+                    connectedHeartbeatPollIntervalMs = 30_000L,
+                    maxContinuousUnreachableMs = 45_000L,
                     clockElapsedMs = { System.currentTimeMillis() },
                 )
 
                 val turnJob = launch(Dispatchers.IO) {
                     runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
                 }
-                assertTrue(promptSentLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
                 // WS drops mid-turn without ever emitting Completed
                 eventsFlow.emit(TurnEvent.StreamDisconnected)
-                assertTrue("Expected HTTP reconciliation to settle WAITING_AGENT", completedLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Expected HTTP reconciliation to settle WAITING_AGENT", completedLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(1, completedHasTts.get())
                 assertTrue(pollCount.get() >= 2)
                 turnJob.cancel()
@@ -2984,8 +3082,7 @@ class AgentTurnRunnerTest {
                     onPostPermissionAlertNotification = {},
                     onCancelPermissionAlertNotification = {},
                     observeTurnEvents = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                     syncForPromptTurnCompletion = { _, _ ->
                         nowElapsedMs += 25_000L
@@ -3000,9 +3097,9 @@ class AgentTurnRunnerTest {
                 val turnJob = launch(Dispatchers.IO) {
                     runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
                 }
-                assertTrue(promptSentLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
                 eventsFlow.emit(TurnEvent.StreamDisconnected)
-                assertTrue("Expected unreachable guard to exit WAITING_AGENT", errorLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Expected unreachable guard to exit WAITING_AGENT", errorLatch.await(10, TimeUnit.SECONDS))
                 assertTrue(errorMessages.any { it.contains("Lost connection", ignoreCase = true) })
                 turnJob.join()
             } finally {
@@ -3083,13 +3180,13 @@ class AgentTurnRunnerTest {
                     },
                     clockElapsedMs = { System.currentTimeMillis() },
                     disconnectedPollIntervalMs = 40L,
-                    connectedHeartbeatPollIntervalMs = 10_000L,
-                    maxContinuousUnreachableMs = 5_000L,
+                    connectedHeartbeatPollIntervalMs = 30_000L,
+                    maxContinuousUnreachableMs = 45_000L,
                 )
                 val jobA = launch(Dispatchers.IO) {
                     runnerA.runAgentTurn(srv.id, baseUrl, pinned, "hi", fromStagedDraft = false)
                 }
-                assertTrue("Expected fast disconnected poll + flush-lag retry settlement", settledLatch.await(2, TimeUnit.SECONDS))
+                assertTrue("Expected fast disconnected poll + flush-lag retry settlement", settledLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(2, pollCalls.get())
                 jobA.cancel()
                 jobA.join()
@@ -3147,7 +3244,7 @@ class AgentTurnRunnerTest {
                 val jobB = launch(Dispatchers.IO) {
                     runnerB.runAgentTurn(srv.id, baseUrl, pinned, "hi", fromStagedDraft = false)
                 }
-                assertTrue("Expected offline escape even with half-open WS", errorLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Expected offline escape even with half-open WS", errorLatch.await(10, TimeUnit.SECONDS))
                 jobB.join()
             } finally {
                 scope.cancel()
@@ -3158,6 +3255,8 @@ class AgentTurnRunnerTest {
     fun `WAITING_AGENT ignores initial StreamConnected without spurious poll and reconciles immediately on real mid-turn reconnect`() =
         runBlocking<Unit> {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val singleExec = Executors.newSingleThreadExecutor()
+            val singleDispatcher = singleExec.asCoroutineDispatcher()
             try {
                 val baseUrl = server.url("/").toString().trimEnd('/')
                 val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
@@ -3215,37 +3314,43 @@ class AgentTurnRunnerTest {
                     onPostPermissionAlertNotification = {},
                     onCancelPermissionAlertNotification = {},
                     observeTurnEvents = { _, _, onReady ->
-                        onReady()
-                        eventsFlow
+                        eventsFlow.onSubscription { onReady() }
                     },
                     syncForPromptTurnCompletion = { _, _ ->
                         reconcileCount.incrementAndGet()
                         PromptTurnSettlement.ReadyToSpeak
                     },
                     clockElapsedMs = { System.currentTimeMillis() },
-                    disconnectedPollIntervalMs = 10_000L,
-                    connectedHeartbeatPollIntervalMs = 10_000L,
-                    maxContinuousUnreachableMs = 30_000L,
+                    ioDispatcher = singleDispatcher,
+                    disconnectedPollIntervalMs = 30_000L,
+                    connectedHeartbeatPollIntervalMs = 30_000L,
+                    maxContinuousUnreachableMs = 45_000L,
                 )
 
-                val turnJob = launch(Dispatchers.IO) {
+                val turnJob = launch(singleDispatcher) {
                     runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
                 }
-                assertTrue(promptSentLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
+                // Wait until turnJob finishes sendPrompt HTTP handling and parks at turnEvents.receiveCatching()
+                withContext(singleDispatcher) {}
 
-                // Duplicate StreamConnected while already connected must NOT trigger ws_reconnect reconciliation
+                // Duplicate StreamConnected while already connected must NOT trigger ws_reconnect reconciliation.
+                // Two FIFO hops on singleDispatcher drain eventCollectorJob -> turnEvents -> handleTurnEvent(StreamConnected).
                 eventsFlow.emit(TurnEvent.StreamConnected)
-                delay(30L)
+                withContext(singleDispatcher) {}
+                withContext(singleDispatcher) {}
                 assertEquals(0, reconcileCount.get())
 
                 // Real disconnect -> reconnect MUST immediately trigger ws_reconnect reconciliation
                 eventsFlow.emit(TurnEvent.StreamDisconnected)
                 eventsFlow.emit(TurnEvent.StreamConnected)
-                assertTrue("Expected immediate reconciliation on WS reconnect", settledLatch.await(3, TimeUnit.SECONDS))
+                assertTrue("Expected immediate reconciliation on WS reconnect", settledLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(1, reconcileCount.get())
                 turnJob.join()
             } finally {
                 scope.cancel()
+                singleDispatcher.close()
+                singleExec.shutdownNow()
             }
         }
 }

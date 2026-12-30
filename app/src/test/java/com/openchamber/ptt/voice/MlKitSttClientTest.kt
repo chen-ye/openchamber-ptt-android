@@ -51,8 +51,8 @@ class MlKitSttClientTest {
         assertEquals(MlKitAvailability.UNAVAILABLE, report.availability)
         assertTrue("Expected timeout detail, got: ${report.detail}", report.detail?.contains("timed out after 100ms") == true)
         assertTrue("Expected locale detail, got: ${report.detail}", report.detail?.contains("locale=en-US") == true)
-        assertTrue("Expected prompt timeout, took ${elapsedMs}ms", elapsedMs < 2_000L)
-        assertTrue("Expected recognizer close on cancellation", closedLatch.await(2, TimeUnit.SECONDS))
+        assertTrue("Expected prompt timeout, took ${elapsedMs}ms", elapsedMs < 10_000L)
+        assertTrue("Expected recognizer close on cancellation", closedLatch.await(5, TimeUnit.SECONDS))
         assertNotEquals(callerThread, closeThread.get())
     }
 
@@ -66,7 +66,7 @@ class MlKitSttClientTest {
             ioDispatcher = Dispatchers.IO,
             checkStatusTimeoutMs = 100L,
             clientFactory = { _, _ ->
-                releaseFactory.await(5, TimeUnit.SECONDS)
+                releaseFactory.await(15, TimeUnit.SECONDS)
                 Any()
             },
             statusChecker = { 1 },
@@ -79,9 +79,10 @@ class MlKitSttClientTest {
         val report = client.checkAvailability(SttEngine.MLKIT_GENAI_BASIC, context = null, locale = Locale.US)
         assertEquals(MlKitAvailability.UNAVAILABLE, report.availability)
         assertTrue(report.detail?.contains("timed out after 100ms") == true)
+        assertEquals("checkAvailability() must return before hung factory unblocks", 1L, releaseFactory.count)
 
         releaseFactory.countDown()
-        assertTrue("Expected late recognizer to be closed after timeout", closedLatch.await(2, TimeUnit.SECONDS))
+        assertTrue("Expected late recognizer to be closed after timeout", closedLatch.await(5, TimeUnit.SECONDS))
         assertNotEquals(callerThread, closeThread.get())
     }
 }

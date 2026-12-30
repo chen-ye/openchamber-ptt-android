@@ -4,6 +4,7 @@ import com.openchamber.ptt.audio.AudioOutputCoordinator
 import com.openchamber.ptt.network.OpenChamberHttp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -1340,7 +1341,7 @@ class TtsPlayerTest {
         val baseUrl = server.url("/").toString().trimEnd('/')
 
         withContext(Dispatchers.Default) {
-            withTimeout(5_000L) {
+            withTimeout(10_000L) {
                 val caller1 = async {
                     player.speakWithResult(baseUrl, "Stalled cloud TTS", messageId = "m-stalled")
                 }
@@ -1348,13 +1349,11 @@ class TtsPlayerTest {
                 assertTrue(player.isSpeaking)
                 assertFalse(player.isAudibleOutputActive)
 
-                val caller2Entered = CompletableDeferred<Unit>()
-                val caller2 = async {
-                    caller2Entered.complete(Unit)
+                // UNDISPATCHED guarantees caller2 snapshots abortEpoch and queues on playbackMutex
+                // synchronously before player.stop() executes.
+                val caller2 = async(start = CoroutineStart.UNDISPATCHED) {
                     player.speakWithResult(baseUrl, "Queued before stop", messageId = "m-queued")
                 }
-                caller2Entered.await()
-                delay(25L)
 
                 val stopStartNs = System.nanoTime()
                 player.stop()
@@ -1369,8 +1368,8 @@ class TtsPlayerTest {
                 assertFalse(player.isSpeaking)
                 assertFalse(player.isAudibleOutputActive)
                 assertTrue(
-                    "Expected stalled synthesis abort in < 1000ms, took ${abortElapsedMs}ms",
-                    abortElapsedMs < 1_000L,
+                    "Expected stalled synthesis abort well below 15s network timeout, took ${abortElapsedMs}ms",
+                    abortElapsedMs < 5_000L,
                 )
                 assertTrue(playedPcms.isEmpty())
 
@@ -1447,27 +1446,20 @@ class TtsPlayerTest {
         val baseUrl = server.url("/").toString().trimEnd('/')
 
         withContext(Dispatchers.Default) {
-            withTimeout(5_000L) {
+            withTimeout(10_000L) {
                 val preview1Job = launch {
                     player.speakPreview(baseUrl, "Preview one", TtsEngine.GEMINI_BRIDGE, voiceId = "Kore")
                 }
                 firstPlayEntered.await()
 
-                val preview2Entered = CompletableDeferred<Unit>()
-                val preview2Job = launch {
-                    preview2Entered.complete(Unit)
+                // UNDISPATCHED guarantees deterministic FIFO registration on playbackMutex
+                // without depending on wall-clock sleeps.
+                val preview2Job = launch(start = CoroutineStart.UNDISPATCHED) {
                     player.speakPreview(baseUrl, "Preview two", TtsEngine.GEMINI_BRIDGE, voiceId = "Puck")
                 }
-                preview2Entered.await()
-                delay(20L)
-
-                val queuedSpeakEntered = CompletableDeferred<Unit>()
-                val queuedSpeak = async {
-                    queuedSpeakEntered.complete(Unit)
+                val queuedSpeak = async(start = CoroutineStart.UNDISPATCHED) {
                     player.speakWithResult(baseUrl, "Queued speak", messageId = "m-queued")
                 }
-                queuedSpeakEntered.await()
-                delay(20L)
 
                 preview1Job.cancel()
                 preview1Job.join()

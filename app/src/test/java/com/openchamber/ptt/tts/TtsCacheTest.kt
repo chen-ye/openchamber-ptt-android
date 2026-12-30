@@ -214,7 +214,7 @@ class TtsCacheTest {
                     "flight_result"
                 }
             }
-            assertTrue(firstStarted.await(3, TimeUnit.SECONDS))
+            assertTrue(firstStarted.await(10, TimeUnit.SECONDS))
 
             val c2 = async(start = CoroutineStart.UNDISPATCHED) {
                 cache.singleFlight("shared_key") {
@@ -246,7 +246,7 @@ class TtsCacheTest {
                     }
                 }
             }
-            assertTrue(secondStarted.await(3, TimeUnit.SECONDS))
+            assertTrue(secondStarted.await(10, TimeUnit.SECONDS))
             val c4 = async(start = CoroutineStart.UNDISPATCHED) {
                 cache.singleFlight("cancel_all_key") {
                     "should_not_run_either"
@@ -258,7 +258,7 @@ class TtsCacheTest {
 
             assertTrue(
                 "Expected shared job to be cancelled once all waiters cancelled",
-                underlyingCancelled.await(3, TimeUnit.SECONDS),
+                underlyingCancelled.await(10, TimeUnit.SECONDS),
             )
         } finally {
             cache.close()
@@ -275,7 +275,7 @@ class TtsCacheTest {
             ioDispatcher = Dispatchers.IO,
             onBeforeSingleFlightStart = {
                 creatorPausedBeforeStart.countDown()
-                allowCreatorProceed.await(3, TimeUnit.SECONDS)
+                allowCreatorProceed.await(10, TimeUnit.SECONDS)
             },
         )
         try {
@@ -288,7 +288,7 @@ class TtsCacheTest {
             }
 
             // Pause creator strictly after LAZY deferred insertion and BEFORE deferred.start()
-            assertTrue(creatorPausedBeforeStart.await(3, TimeUnit.SECONDS))
+            assertTrue(creatorPausedBeforeStart.await(10, TimeUnit.SECONDS))
 
             val caller2 = async(Dispatchers.IO) {
                 cache.singleFlight("lazy_key") {

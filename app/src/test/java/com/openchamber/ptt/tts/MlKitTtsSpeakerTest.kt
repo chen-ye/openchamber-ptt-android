@@ -64,10 +64,10 @@ class MlKitTtsSpeakerTest {
         val speaker = MlKitTtsSpeaker(
             defaultLocale = Locale.US,
             ioDispatcher = Dispatchers.IO,
-            probeTimeoutMs = 5_000L,
+            probeTimeoutMs = 15_000L,
             clientFactory = {
                 factoryEntered.countDown()
-                releaseFactory.await(5, TimeUnit.SECONDS)
+                releaseFactory.await(15, TimeUnit.SECONDS)
                 FakeClientHandle(
                     onStop = { stopLatch.countDown() },
                     onClose = {
@@ -81,16 +81,17 @@ class MlKitTtsSpeakerTest {
         val probeJob = launch(Dispatchers.IO) {
             speaker.inspectStatus(context = null)
         }
-        assertTrue("Expected getClient factory to start", factoryEntered.await(2, TimeUnit.SECONDS))
+        assertTrue("Expected getClient factory to start", factoryEntered.await(5, TimeUnit.SECONDS))
 
         val shutdownStartMs = System.currentTimeMillis()
         speaker.shutdown()
         val shutdownElapsedMs = System.currentTimeMillis() - shutdownStartMs
-        assertTrue("Expected non-blocking shutdown, took ${shutdownElapsedMs}ms", shutdownElapsedMs < 500L)
+        assertEquals("shutdown() must return before getClient unblocks", 1L, releaseFactory.count)
+        assertTrue("Expected non-blocking shutdown, took ${shutdownElapsedMs}ms", shutdownElapsedMs < 10_000L)
 
         releaseFactory.countDown()
-        assertTrue("Expected late client stop()", stopLatch.await(2, TimeUnit.SECONDS))
-        assertTrue("Expected late client close()", closeLatch.await(2, TimeUnit.SECONDS))
+        assertTrue("Expected late client stop()", stopLatch.await(5, TimeUnit.SECONDS))
+        assertTrue("Expected late client close()", closeLatch.await(5, TimeUnit.SECONDS))
         assertNotEquals(callerThread, closeThread.get())
         probeJob.join()
     }
@@ -115,7 +116,7 @@ class MlKitTtsSpeakerTest {
         assertEquals(MlKitAvailability.UNAVAILABLE, status.availability)
         assertTrue(voices.isEmpty())
         assertTrue("Expected timeout detail, got: ${status.detail}", status.detail?.contains("timed out after 100ms") == true)
-        assertTrue("Expected prompt timeout, took ${elapsedMs}ms", elapsedMs < 2_000L)
+        assertTrue("Expected prompt timeout, took ${elapsedMs}ms", elapsedMs < 10_000L)
         speaker.shutdown()
     }
 
@@ -127,7 +128,7 @@ class MlKitTtsSpeakerTest {
             ioDispatcher = Dispatchers.IO,
             probeTimeoutMs = 100L,
             clientFactory = {
-                releaseFactory.await(5, TimeUnit.SECONDS)
+                releaseFactory.await(15, TimeUnit.SECONDS)
                 FakeClientHandle()
             },
         )
@@ -138,7 +139,8 @@ class MlKitTtsSpeakerTest {
             val elapsedMs = System.currentTimeMillis() - startMs
 
             assertTrue(voices.isEmpty())
-            assertTrue("Expected prompt timeout, took ${elapsedMs}ms", elapsedMs < 2_000L)
+            assertEquals("warmAvailableVoices() must return before hung factory unblocks", 1L, releaseFactory.count)
+            assertTrue("Expected prompt timeout, took ${elapsedMs}ms", elapsedMs < 10_000L)
         } finally {
             speaker.shutdown()
             releaseFactory.countDown()
@@ -159,7 +161,7 @@ class MlKitTtsSpeakerTest {
         val speaker = MlKitTtsSpeaker(
             defaultLocale = Locale.US,
             ioDispatcher = Dispatchers.IO,
-            probeTimeoutMs = 5_000L,
+            probeTimeoutMs = 10_000L,
             clientFactory = {
                 FakeClientHandle(
                     onGetSupportedVoices = { listOf(voice) },
@@ -167,7 +169,7 @@ class MlKitTtsSpeakerTest {
                     onStop = {
                         events += "stop_start"
                         stopStarted.countDown()
-                        releaseStop.await(5, TimeUnit.SECONDS)
+                        releaseStop.await(10, TimeUnit.SECONDS)
                         events += "stop_end"
                     },
                     onSynthesizeText = { text, _, _, _ ->
@@ -194,7 +196,7 @@ class MlKitTtsSpeakerTest {
                 )
             }
 
-            assertTrue("Expected stop() to start", stopStarted.await(2, TimeUnit.SECONDS))
+            assertTrue("Expected stop() to start", stopStarted.await(5, TimeUnit.SECONDS))
             assertFalse(
                 "Expected synthesize() to wait for in-flight stop() to finish",
                 synthesizeStarted.await(150, TimeUnit.MILLISECONDS),

@@ -31,8 +31,12 @@ import kotlinx.coroutines.channels.ChannelResult
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicReference
 
 internal class AgentTurnRunner(
     private val scope: CoroutineScope,
@@ -408,8 +412,26 @@ internal class AgentTurnRunner(
                     }
                 }
 
+                val permissionMutex = Mutex()
+                val activePermissionToken = AtomicReference<Any?>(null)
                 var permissionDelayJob: Job? = null
                 var stillWorkingJob: Job? = null
+
+                suspend fun clearActivePermissionAlert(transitionResolvedState: Boolean) {
+                    val delayJobToCancel = permissionMutex.withLock {
+                        activePermissionToken.set(null)
+                        val prev = permissionDelayJob
+                        permissionDelayJob = null
+                        onCancelPermissionAlertNotification()
+                        if (transitionResolvedState && currentState() == PttState.PERMISSION_BLOCKED) {
+                            onPermissionResolved()
+                        }
+                        speechCoordinator.cancelPermissionAlert()
+                        prev
+                    }
+                    delayJobToCancel?.cancel()
+                }
+
                 try {
                     withTimeoutOrNull(eventStreamReadyTimeoutMs) {
                         wsReady.await()
@@ -448,10 +470,7 @@ internal class AgentTurnRunner(
                     suspend fun settleReadyToSpeak(): Boolean {
                         stillWorkingJob?.cancel()
                         stillWorkingJob = null
-                        permissionDelayJob?.cancel()
-                        permissionDelayJob = null
-                        speechCoordinator.cancelPermissionAlert()
-                        onCancelPermissionAlertNotification()
+                        clearActivePermissionAlert(transitionResolvedState = false)
                         voiceUxLogger.log(
                             category = VoiceUxLogger.CAT_TURN,
                             event = "completed",
@@ -474,13 +493,10 @@ internal class AgentTurnRunner(
                         return true
                     }
 
-                    fun settleNoSpeech(settlement: PromptTurnSettlement): Boolean {
+                    suspend fun settleNoSpeech(settlement: PromptTurnSettlement): Boolean {
                         stillWorkingJob?.cancel()
                         stillWorkingJob = null
-                        permissionDelayJob?.cancel()
-                        permissionDelayJob = null
-                        speechCoordinator.cancelPermissionAlert()
-                        onCancelPermissionAlertNotification()
+                        clearActivePermissionAlert(transitionResolvedState = false)
                         voiceUxLogger.log(
                             category = VoiceUxLogger.CAT_TURN,
                             event = "completed",
@@ -534,10 +550,7 @@ internal class AgentTurnRunner(
                             if (nowElapsed - since >= maxContinuousUnreachableMs) {
                                 stillWorkingJob?.cancel()
                                 stillWorkingJob = null
-                                permissionDelayJob?.cancel()
-                                permissionDelayJob = null
-                                speechCoordinator.cancelPermissionAlert()
-                                onCancelPermissionAlertNotification()
+                                clearActivePermissionAlert(transitionResolvedState = false)
                                 voiceUxLogger.log(
                                     category = VoiceUxLogger.CAT_TURN,
                                     event = "unreachable_timeout",
@@ -586,28 +599,33 @@ internal class AgentTurnRunner(
                         is TurnEvent.PermissionAsked -> {
                             stillWorkingJob?.cancel()
                             stillWorkingJob = null
-                            permissionDelayJob?.cancel()
-                            permissionDelayJob = this@coroutineScope.launch(ioDispatcher) {
-                                delay(permissionAlertDelayMs)
-                                onPermissionAsked(turnEvent.tool)
-                                onPostPermissionAlertNotification(turnEvent.tool)
-                                speechCoordinator.enqueuePermissionAlert(
-                                    serverId = serverId,
-                                    serverUrl = serverUrl,
-                                    toolName = turnEvent.tool,
-                                )
+                            val token = Any()
+                            val prevDelayJob = permissionMutex.withLock {
+                                activePermissionToken.set(token)
+                                val prev = permissionDelayJob
+                                permissionDelayJob = this@coroutineScope.launch(ioDispatcher) {
+                                    delay(permissionAlertDelayMs)
+                                    permissionMutex.withLock {
+                                        if (!isActive || activePermissionToken.get() !== token) {
+                                            return@withLock
+                                        }
+                                        onPermissionAsked(turnEvent.tool)
+                                        onPostPermissionAlertNotification(turnEvent.tool)
+                                        speechCoordinator.enqueuePermissionAlert(
+                                            serverId = serverId,
+                                            serverUrl = serverUrl,
+                                            toolName = turnEvent.tool,
+                                        )
+                                    }
+                                }
+                                prev
                             }
+                            prevDelayJob?.cancel()
                             false
                         }
 
                         TurnEvent.PermissionResolved -> {
-                            permissionDelayJob?.cancel()
-                            permissionDelayJob = null
-                            speechCoordinator.cancelPermissionAlert()
-                            onCancelPermissionAlertNotification()
-                            if (currentState() == PttState.PERMISSION_BLOCKED) {
-                                onPermissionResolved()
-                            }
+                            clearActivePermissionAlert(transitionResolvedState = true)
                             false
                         }
 
@@ -664,10 +682,7 @@ internal class AgentTurnRunner(
                             } else {
                                 stillWorkingJob?.cancel()
                                 stillWorkingJob = null
-                                permissionDelayJob?.cancel()
-                                permissionDelayJob = null
-                                speechCoordinator.cancelPermissionAlert()
-                                onCancelPermissionAlertNotification()
+                                clearActivePermissionAlert(transitionResolvedState = false)
 
                                 val afterWindow = sessionClient.fetchTurnsWindow(
                                     serverUrl = serverUrl,
@@ -731,10 +746,7 @@ internal class AgentTurnRunner(
                         is TurnEvent.Failed -> {
                             stillWorkingJob?.cancel()
                             stillWorkingJob = null
-                            permissionDelayJob?.cancel()
-                            permissionDelayJob = null
-                            speechCoordinator.cancelPermissionAlert()
-                            onCancelPermissionAlertNotification()
+                            clearActivePermissionAlert(transitionResolvedState = false)
                             voiceUxLogger.log(
                                 category = VoiceUxLogger.CAT_TURN,
                                 event = "failed",
@@ -748,10 +760,7 @@ internal class AgentTurnRunner(
                         is TurnEvent.Interrupted -> {
                             stillWorkingJob?.cancel()
                             stillWorkingJob = null
-                            permissionDelayJob?.cancel()
-                            permissionDelayJob = null
-                            speechCoordinator.cancelPermissionAlert()
-                            onCancelPermissionAlertNotification()
+                            clearActivePermissionAlert(transitionResolvedState = false)
                             updateStatusText("Turn interrupted (${turnEvent.reason})")
                             voiceUxLogger.log(
                                 category = VoiceUxLogger.CAT_TURN,
@@ -796,6 +805,7 @@ internal class AgentTurnRunner(
                         if (handleTurnEvent(turnEvent)) break
                     }
                 } finally {
+                    activePermissionToken.set(null)
                     setActivePromptTurn(false)
                     stillWorkingJob?.cancel()
                     permissionDelayJob?.cancel()

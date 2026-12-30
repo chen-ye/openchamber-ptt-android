@@ -198,6 +198,7 @@ internal class AudioBurstRecorder internal constructor(
         runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val timerDispatcher: CoroutineDispatcher = ioDispatcher,
     private val captureSourceFactory: (useCommunicationSource: Boolean) -> PcmCaptureSource = { useComm ->
         createAndroidCaptureSource(useComm, chunkSizeBytes, onCaptureRouteResolved)
     },
@@ -376,13 +377,13 @@ internal class AudioBurstRecorder internal constructor(
         val hitMaxCapFlag = AtomicBoolean(false)
         val chunkChannel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
         val captureJob = launch(ioDispatcher) {
-            val warningTimer = launch {
+            val warningTimer = launch(timerDispatcher) {
                 delay(maxUtteranceWarningMs)
                 if (currentState() == PttState.RECORDING && !captureController.isStopRequested) {
                     onPlayWarningCue()
                 }
             }
-            val maxCapTimer = launch {
+            val maxCapTimer = launch(timerDispatcher) {
                 delay(maxUtteranceMs)
                 hitMaxCapFlag.set(true)
                 captureController.requestStop()
