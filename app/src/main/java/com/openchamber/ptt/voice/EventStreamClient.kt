@@ -39,137 +39,107 @@ class EventStreamClient(
     private val initialReconnectDelayMs: Long = DEFAULT_INITIAL_RECONNECT_DELAY_MS,
     private val maxReconnectDelayMs: Long = DEFAULT_MAX_RECONNECT_DELAY_MS,
 ) {
-    private sealed interface RawStreamItem {
-        data class Event(val event: TurnEvent) : RawStreamItem
-        data object Ready : RawStreamItem
-    }
-
     fun observeTurnEvents(
         serverUrl: String,
         targetSessionId: String,
-        onReady: () -> Unit = {},
-    ): Flow<TurnEvent> = observeTurnEvents(
-        serverUrl = serverUrl,
-        targetSessionId = targetSessionId,
-        notifyReadyOnReconnect = false,
-        onReady = onReady,
-    )
+    ): Flow<TurnEvent> = callbackFlow {
+        val baseWsUrl = toWebSocketBaseUrl(serverUrl)
+        var lastEventId: String? = null
+        var attempt = 0
+        var activeWebSocket: WebSocket? = null
 
-    internal fun observeTurnEvents(
-        serverUrl: String,
-        targetSessionId: String,
-        notifyReadyOnReconnect: Boolean,
-        onReady: () -> Unit = {},
-    ): Flow<TurnEvent> {
-        val rawFlow = callbackFlow<RawStreamItem> {
-            val baseWsUrl = toWebSocketBaseUrl(serverUrl)
-            var lastEventId: String? = null
-            var attempt = 0
-            var activeWebSocket: WebSocket? = null
-            var readyNotifiedEver = false
+        while (currentCoroutineContext().isActive) {
+            val closedSignal = CompletableDeferred<Unit>()
+            val url = buildStreamUrl(baseWsUrl, lastEventId)
+            val request = OpenChamberHttp.buildWebSocketRequest(url)
 
-            while (currentCoroutineContext().isActive) {
-                val closedSignal = CompletableDeferred<Unit>()
-                val url = buildStreamUrl(baseWsUrl, lastEventId)
-                val request = OpenChamberHttp.buildWebSocketRequest(url)
-                var readyNotifiedForSocket = false
+            val listener = object : WebSocketListener() {
+                @Volatile
+                private var readyEmitted = false
 
-                val listener = object : WebSocketListener() {
-                    @Volatile
-                    private var disconnectedEmitted = false
+                @Volatile
+                private var disconnectedEmitted = false
 
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        disconnectedEmitted = false
-                        trySend(RawStreamItem.Event(TurnEvent.StreamConnected))
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    disconnectedEmitted = false
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val parsed = parseFrame(text, targetSessionId)
+                    if (parsed.isReady) {
+                        attempt = 0
+                        if (parsed.replayReset) {
+                            lastEventId = null
+                        }
+                        if (!readyEmitted) {
+                            readyEmitted = true
+                            trySend(TurnEvent.StreamConnected)
+                        }
+                        return
                     }
-
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        val parsed = parseFrame(text, targetSessionId)
-                        if (parsed.isReady) {
-                            attempt = 0
-                            if (parsed.replayReset) {
-                                lastEventId = null
-                            }
-                            if (!readyNotifiedForSocket && (notifyReadyOnReconnect || !readyNotifiedEver)) {
-                                readyNotifiedForSocket = true
-                                readyNotifiedEver = true
-                                trySend(RawStreamItem.Ready)
-                            }
-                            return
-                        }
-                        if (parsed.eventId != null) {
-                            attempt = 0
-                            lastEventId = parsed.eventId
-                        }
-                        parsed.turnEvent?.let { event ->
-                            trySend(RawStreamItem.Event(event))
-                        }
+                    if (parsed.eventId != null) {
+                        attempt = 0
+                        lastEventId = parsed.eventId
                     }
-
-                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        webSocket.close(code, reason)
-                    }
-
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        if (!disconnectedEmitted) {
-                            disconnectedEmitted = true
-                            trySend(RawStreamItem.Event(TurnEvent.StreamDisconnected))
-                        }
-                        closedSignal.complete(Unit)
-                    }
-
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        if (response?.code == 401) {
-                            closedSignal.completeExceptionally(
-                                SessionApiException(
-                                    statusCode = 401,
-                                    message = "Unauthorized event stream (401)",
-                                    cause = t,
-                                ),
-                            )
-                            return
-                        }
-                        if (!disconnectedEmitted) {
-                            disconnectedEmitted = true
-                            trySend(RawStreamItem.Event(TurnEvent.StreamDisconnected))
-                        }
-                        closedSignal.complete(Unit)
+                    parsed.turnEvent?.let { event ->
+                        trySend(event)
                     }
                 }
 
-                val socket = httpClient.newWebSocket(request, listener)
-                activeWebSocket = socket
-                try {
-                    closedSignal.await()
-                } finally {
-                    socket.cancel()
-                    activeWebSocket = null
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
                 }
 
-                if (!currentCoroutineContext().isActive) break
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!disconnectedEmitted) {
+                        disconnectedEmitted = true
+                        trySend(TurnEvent.StreamDisconnected)
+                    }
+                    closedSignal.complete(Unit)
+                }
 
-                val backoffMs = computeBackoffDelayMs(attempt)
-                attempt += 1
-                if (backoffMs > 0L) {
-                    delay(backoffMs)
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (response?.code == 401) {
+                        closedSignal.completeExceptionally(
+                            SessionApiException(
+                                statusCode = 401,
+                                message = "Unauthorized event stream (401)",
+                                cause = t,
+                            ),
+                        )
+                        return
+                    }
+                    if (!disconnectedEmitted) {
+                        disconnectedEmitted = true
+                        trySend(TurnEvent.StreamDisconnected)
+                    }
+                    closedSignal.complete(Unit)
                 }
             }
 
-            awaitClose {
-                activeWebSocket?.cancel()
+            val socket = httpClient.newWebSocket(request, listener)
+            activeWebSocket = socket
+            try {
+                closedSignal.await()
+            } finally {
+                socket.cancel()
                 activeWebSocket = null
             }
-        }.buffer(Channel.UNLIMITED)
 
-        return kotlinx.coroutines.flow.flow {
-            rawFlow.collect { item ->
-                when (item) {
-                    RawStreamItem.Ready -> onReady()
-                    is RawStreamItem.Event -> emit(item.event)
-                }
+            if (!currentCoroutineContext().isActive) break
+
+            val backoffMs = computeBackoffDelayMs(attempt)
+            attempt += 1
+            if (backoffMs > 0L) {
+                delay(backoffMs)
             }
         }
-    }
+
+        awaitClose {
+            activeWebSocket?.cancel()
+            activeWebSocket = null
+        }
+    }.buffer(Channel.UNLIMITED)
 
     internal fun buildStreamUrl(baseWsUrl: String, lastEventId: String?): String {
         val cleanedId = lastEventId?.trim()?.takeIf { it.isNotEmpty() }

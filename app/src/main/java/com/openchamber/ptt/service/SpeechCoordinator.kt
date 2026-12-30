@@ -531,6 +531,13 @@ internal class SpeechCoordinator(
         }
     }
 
+    internal suspend fun awaitWorkerIdle() {
+        while (true) {
+            val job = synchronized(lock) { workerJob } ?: return
+            job.join()
+        }
+    }
+
     fun preemptWithDraftPreview(
         serverId: String?,
         serverUrl: String,

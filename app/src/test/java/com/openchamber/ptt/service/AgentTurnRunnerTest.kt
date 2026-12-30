@@ -41,7 +41,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -50,9 +49,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -78,7 +76,6 @@ import org.junit.Test
 import org.junit.rules.Timeout
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -172,6 +169,7 @@ class AgentTurnRunnerTest {
         onTtsFinishedCallback: () -> Unit = {},
         onAgentCompletedCallback: (Boolean) -> Unit = {},
         onPermissionResolvedCallback: () -> Unit = {},
+        onPostPermissionAlertCallback: (String) -> Unit = {},
         onCancelPermissionAlertCallback: () -> Unit = {},
         speakHook: suspend (TtsSpeakRequest) -> TtsPlaybackResult = { TtsPlaybackResult.COMPLETED },
         speakPreviewHook: (suspend (VoicePreviewRequest) -> Unit)? = null,
@@ -179,9 +177,11 @@ class AgentTurnRunnerTest {
         withStandalonePlaybackFocus: suspend (suspend () -> Unit) -> Unit = { it() },
         isPlaybackFocusGranted: () -> Boolean = { true },
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        timerDispatcher: CoroutineDispatcher = ioDispatcher,
+        clockElapsedMs: () -> Long = { System.currentTimeMillis() },
         onPlayCue: (CueEvent) -> Unit = {},
         stillWorkingCueDelayMs: Long = AgentTurnRunner.DEFAULT_STILL_WORKING_DELAY_MS,
-        observeTurnEventsOverride: ((String, String, () -> Unit) -> kotlinx.coroutines.flow.Flow<TurnEvent>)? = null,
+        observeTurnEventsOverride: ((String, String) -> kotlinx.coroutines.flow.Flow<TurnEvent>)? = null,
         onSyncForManualReadAloudOverride: (suspend () -> Unit)? = null,
     ): Harness {
         val store = TokenStore(InMemoryPrefs())
@@ -281,18 +281,17 @@ class AgentTurnRunnerTest {
                 sm.dispatch(PttEvent.Error(msg, isAuthExpired = authExpired))
                 onFinishedLatch?.countDown()
             },
-            onPostPermissionAlertNotification = { tool -> postedAlerts += tool },
+            onPostPermissionAlertNotification = { tool ->
+                postedAlerts += tool
+                onPostPermissionAlertCallback(tool)
+            },
             onCancelPermissionAlertNotification = {
                 cancelAlertCount.incrementAndGet()
                 onCancelPermissionAlertCallback()
             },
-            observeTurnEvents = observeTurnEventsOverride ?: if (controller != null) {
-                controller::observeEventsForActiveTurn
-            } else {
-                { url, sid, ready ->
-                    eventStreamClient.observeTurnEvents(serverUrl = url, targetSessionId = sid, onReady = ready)
-                }
-            },
+            observeTurnEvents = observeTurnEventsOverride
+                ?: controller?.let { it::observeEventsForActiveTurn }
+                ?: eventStreamClient::observeTurnEvents,
             buildVoiceReplyContext = {
                 harness.voiceReplyContextOverride
                     ?: controller?.buildVoiceReplyContext()
@@ -340,8 +339,9 @@ class AgentTurnRunnerTest {
             markItemHeard = { item -> controller?.markItemHeard(item) },
             setSpeakingMessage = { id -> controller?.setSpeakingMessage(id) },
             onSpeechAudibleStart = { id, dur -> controller?.notifySpeechPlaybackStarted(id, dur) },
-            clockElapsedMs = { System.currentTimeMillis() },
+            clockElapsedMs = clockElapsedMs,
             ioDispatcher = ioDispatcher,
+            timerDispatcher = timerDispatcher,
             permissionAlertDelayMs = permissionAlertDelayMs,
             eventStreamReadyTimeoutMs = 5_000L,
             onPlayCue = onPlayCue,
@@ -1185,8 +1185,8 @@ class AgentTurnRunnerTest {
                         }
                     },
                     stillWorkingCueDelayMs = 80L,
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    observeTurnEventsOverride = { _, _ ->
+                        eventsFlow.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                 )
 
@@ -1211,18 +1211,24 @@ class AgentTurnRunnerTest {
                 assertFalse(harness.speakRequests.last().isManualRead)
 
                 // 2. PermissionAsked before delay cancels stillWorkingJob while state stays WAITING_AGENT
-                // Driven via standalone TestCoroutineScheduler + StandardTestDispatcher so virtual time
-                // stays frozen at 0ms across OkHttp roundtrips and never races wall-clock CPU pauses.
+                // Driven via standalone TestCoroutineScheduler + UnconfinedTestDispatcher(timerScheduler) with real Dispatchers.IO.
                 val timerScheduler = TestCoroutineScheduler()
-                val virtualIo = StandardTestDispatcher(timerScheduler)
+                val virtualTimerDispatcher = UnconfinedTestDispatcher(timerScheduler)
                 val eventsFlow2 = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
                 val playedCues2 = CopyOnWriteArrayList<CueEvent>()
+                val promptSent2 = CountDownLatch(1)
+                val loopReadyFence = CountDownLatch(1)
+                val watchForDisconnectClock = AtomicBoolean(false)
+                val permissionScheduledFence = CountDownLatch(1)
+                val permissionAlertPosted = CountDownLatch(1)
                 server.dispatcher = object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                         messagesPath -> MockResponse().setResponseCode(200)
                             .setBody("""{"data":[{"id":"msg_old","type":"assistant","time":{"created":100,"completed":150},"content":[{"type":"text","text":"old"}]}],"cursor":{}}""")
-                        "/api/session/ses_1/prompt" ->
+                        "/api/session/ses_1/prompt" -> {
+                            promptSent2.countDown()
                             MockResponse().setResponseCode(200).setBody("""{"id":"msg_u2"}""")
+                        }
                         else -> MockResponse().setResponseCode(404)
                     }
                 }
@@ -1233,11 +1239,20 @@ class AgentTurnRunnerTest {
                     initialState = PttState.WAITING_AGENT,
                     permissionAlertDelayMs = 10_000L,
                     stillWorkingCueDelayMs = AgentTurnRunner.DEFAULT_STILL_WORKING_DELAY_MS,
-                    ioDispatcher = virtualIo,
+                    ioDispatcher = Dispatchers.IO,
+                    timerDispatcher = virtualTimerDispatcher,
+                    clockElapsedMs = {
+                        if (watchForDisconnectClock.get()) {
+                            permissionScheduledFence.countDown()
+                        }
+                        timerScheduler.currentTime
+                    },
                     onFinishedLatch = done2,
+                    onPostPermissionAlertCallback = { permissionAlertPosted.countDown() },
+                    onCancelPermissionAlertCallback = { loopReadyFence.countDown() },
                     onPlayCue = { cue -> playedCues2 += cue },
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        eventsFlow2.onSubscription { onReady() }
+                    observeTurnEventsOverride = { _, _ ->
+                        eventsFlow2.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                 )
                 val seededDraft = StagedDraft(
@@ -1249,7 +1264,7 @@ class AgentTurnRunnerTest {
                 h2.store.saveStagedDraft(seededDraft)
                 h2.stagedDraft = seededDraft
 
-                val turn2Job = scope.launch(virtualIo) {
+                val turn2Job = scope.launch(Dispatchers.IO) {
                     h2.runner.runAgentTurn(
                         serverId = h2.serverId,
                         serverUrl = baseUrl,
@@ -1258,20 +1273,20 @@ class AgentTurnRunnerTest {
                         fromStagedDraft = true,
                     )
                 }
-                // Pump virtualIo without advancing virtual time until sendPrompt finishes, stagedDraft
-                // is cleared, stillWorkingJob (delay 8_000ms) is scheduled, and turn2Job awaits turnEvents.
-                withTimeout(10_000L) {
-                    while (h2.stagedDraft != null) {
-                        timerScheduler.runCurrent()
-                        delay(5L)
-                    }
-                    timerScheduler.runCurrent()
-                }
+                assertTrue(promptSent2.await(10, TimeUnit.SECONDS))
+                // Causal FIFO sentinel #1: proves sendPrompt completed, stagedDraft cleared, stillWorkingJob registered,
+                // and runAgentTurn is actively consuming turnLoopEvents at virtual t=0ms.
+                eventsFlow2.emit(TurnEvent.PermissionResolved)
+                assertTrue(loopReadyFence.await(10, TimeUnit.SECONDS))
+                assertNull(h2.stagedDraft)
                 assertEquals(0L, timerScheduler.currentTime)
 
-                // PermissionAsked arrives at t=0ms -> cancels stillWorkingJob and schedules permissionDelayJob (10_000ms)
-                assertTrue(eventsFlow2.tryEmit(TurnEvent.PermissionAsked("bash")))
-                timerScheduler.runCurrent()
+                // PermissionAsked arrives at t=0ms -> cancels stillWorkingJob and schedules permissionDelayJob (10_000ms).
+                // Causal FIFO sentinel #2 (StreamDisconnected -> clockElapsedMs) proves PermissionAsked finished before advancing time.
+                watchForDisconnectClock.set(true)
+                eventsFlow2.emit(TurnEvent.PermissionAsked("bash"))
+                eventsFlow2.emit(TurnEvent.StreamDisconnected)
+                assertTrue(permissionScheduledFence.await(10, TimeUnit.SECONDS))
 
                 // Advance past stillWorkingCueDelayMs (8_000ms) while still below permissionAlertDelayMs (10_000ms)
                 timerScheduler.advanceTimeBy(8_500L)
@@ -1279,13 +1294,14 @@ class AgentTurnRunnerTest {
                 assertEquals(PttState.WAITING_AGENT, h2.stateMachine.currentState)
                 assertTrue(CueEvent.STILL_WORKING !in playedCues2)
 
-                // Advancing to 10_000ms fires permissionDelayJob cleanly
+                // Advancing to 10_000ms enqueues PermissionAlertDue and transitions to PERMISSION_BLOCKED cleanly
                 timerScheduler.advanceTimeBy(1_500L)
                 timerScheduler.runCurrent()
+                assertTrue(permissionAlertPosted.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.PERMISSION_BLOCKED, h2.stateMachine.currentState)
+                assertTrue(CueEvent.STILL_WORKING !in playedCues2)
 
-                assertTrue(eventsFlow2.tryEmit(TurnEvent.Interrupted("cancelled")))
-                timerScheduler.runCurrent()
+                eventsFlow2.emit(TurnEvent.Interrupted("cancelled"))
                 turn2Job.join()
                 assertTrue(done2.await(10, TimeUnit.SECONDS))
             } finally {
@@ -1341,8 +1357,8 @@ class AgentTurnRunnerTest {
                     initialState = PttState.WAITING_AGENT,
                     wireController = true,
                     onFinishedLatch = doneLatch,
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    observeTurnEventsOverride = { _, _ ->
+                        eventsFlow.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                 )
 
@@ -1447,8 +1463,8 @@ class AgentTurnRunnerTest {
                     initialState = PttState.WAITING_AGENT,
                     wireController = true,
                     onFinishedLatch = doneLatch,
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    observeTurnEventsOverride = { _, _ ->
+                        eventsFlow.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                 )
 
@@ -1552,31 +1568,25 @@ class AgentTurnRunnerTest {
                 // Part 2: Mid-sync cancellation inside PreemptWithManualRead aborts BEFORE speakTts
                 val syncEntered = CountDownLatch(1)
                 val allowSyncExit = CompletableDeferred<Unit>()
-                val h2Exec = Executors.newSingleThreadExecutor()
-                val h2Dispatcher = h2Exec.asCoroutineDispatcher()
-                try {
-                    val h2 = createHarness(
-                        scope = scope,
-                        baseUrl = baseUrl,
-                        initialState = PttState.SPEAKING_TTS,
-                        wireController = true,
-                        ioDispatcher = h2Dispatcher,
-                        onSyncForManualReadAloudOverride = {
-                            syncEntered.countDown()
-                            allowSyncExit.await()
-                        },
-                    )
-                    h2.runner.readLastReply()
-                    assertTrue(syncEntered.await(10, TimeUnit.SECONDS))
-                    h2.runner.cancelSpeechJobs()
-                    allowSyncExit.complete(Unit)
-                    withContext(h2Dispatcher) {}
-                    assertTrue(h2.speakRequests.isEmpty())
-                    assertFalse(h2.runner.isPlaybackActive)
-                } finally {
-                    h2Dispatcher.close()
-                    h2Exec.shutdownNow()
+                val h2 = createHarness(
+                    scope = scope,
+                    baseUrl = baseUrl,
+                    initialState = PttState.SPEAKING_TTS,
+                    wireController = true,
+                    onSyncForManualReadAloudOverride = {
+                        syncEntered.countDown()
+                        allowSyncExit.await()
+                    },
+                )
+                h2.runner.readLastReply()
+                assertTrue(syncEntered.await(10, TimeUnit.SECONDS))
+                h2.runner.cancelSpeechJobs()
+                allowSyncExit.complete(Unit)
+                withTimeout(10_000L) {
+                    h2.runner.awaitSpeechIdle()
                 }
+                assertTrue(h2.speakRequests.isEmpty())
+                assertFalse(h2.runner.isPlaybackActive)
             } finally {
                 scope.cancel()
             }
@@ -1751,8 +1761,8 @@ class AgentTurnRunnerTest {
                             TtsPlaybackResult.COMPLETED
                         }
                     },
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    observeTurnEventsOverride = { _, _ ->
+                        eventsFlow.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                 )
 
@@ -1846,8 +1856,8 @@ class AgentTurnRunnerTest {
                         h2AllowSpeakFinish.await()
                         TtsPlaybackResult.COMPLETED
                     },
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        unrelatedEvents.onSubscription { onReady() }
+                    observeTurnEventsOverride = { _, _ ->
+                        unrelatedEvents.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                 )
                 h2.store.saveReplyCursor(
@@ -1902,7 +1912,8 @@ class AgentTurnRunnerTest {
             val startedTexts = CopyOnWriteArrayList<String>()
             val completedTexts = CopyOnWriteArrayList<String>()
             val speakerStopCalls = AtomicInteger(0)
-            val durationByText = AtomicReference<(String) -> Long>({ 10L })
+            // null = hold indefinitely via cancelSignal.await() until preempted/stopped; non-null = quick-finish ms
+            val quickFinishMsByText = AtomicReference<(String) -> Long?>({ null })
             val onSpeakStartedHook = AtomicReference<((String) -> Unit)?>(null)
 
             val fakeSystemSpeaker = object : SystemTtsSpeaker {
@@ -1918,10 +1929,18 @@ class AgentTurnRunnerTest {
                         activeCancel = cancelSignal
                     }
                     try {
-                        val stoppedEarly = withTimeoutOrNull(durationByText.get().invoke(text)) {
+                        val quickMs = quickFinishMsByText.get().invoke(text)
+                        val stoppedEarly = if (quickMs == null) {
                             cancelSignal.await()
                             true
-                        } ?: false
+                        } else if (quickMs <= 0L) {
+                            cancelSignal.isCompleted
+                        } else {
+                            withTimeoutOrNull(quickMs) {
+                                cancelSignal.await()
+                                true
+                            } ?: false
+                        }
                         if (stoppedEarly) {
                             throw CancellationException("Speaker stopped")
                         }
@@ -1980,11 +1999,11 @@ class AgentTurnRunnerTest {
                 onSpeakStartedHook.set { text ->
                     if (text == "Manual reply #1") firstStarted.countDown()
                 }
-                durationByText.set { text ->
+                quickFinishMsByText.set { text ->
                     when {
-                        text == "Manual reply #16" -> 12L
+                        text == "Manual reply #16" -> 0L
                         text.endsWith("#4") || text.endsWith("#8") || text.endsWith("#12") -> 1L
-                        else -> 5_000L
+                        else -> null
                     }
                 }
                 val coordinator1 = SpeechCoordinator(
@@ -2051,7 +2070,7 @@ class AgentTurnRunnerTest {
                 onSpeakStartedHook.set { text ->
                     if (text == "Draft #1") draft1Started.countDown()
                 }
-                durationByText.set { text -> if (text == "Draft #12") 12L else 30_000L }
+                quickFinishMsByText.set { text -> if (text == "Draft #12") 0L else null }
                 val coordinator2 = SpeechCoordinator(
                     scope = scope,
                     tokenStore = store,
@@ -2105,7 +2124,7 @@ class AgentTurnRunnerTest {
                 onSpeakStartedHook.set { text ->
                     if (text == "External abort reply.") externalStarted.countDown()
                 }
-                durationByText.set { 30_000L }
+                quickFinishMsByText.set { null }
                 val coordinator3 = SpeechCoordinator(
                     scope = scope,
                     tokenStore = store,
@@ -2166,7 +2185,7 @@ class AgentTurnRunnerTest {
                 onSpeakStartedHook.set { text ->
                     if (text.contains("bash", ignoreCase = true)) permStartedLatch.countDown()
                 }
-                durationByText.set { 30_000L }
+                quickFinishMsByText.set { null }
                 val coordinator4 = SpeechCoordinator(
                     scope = scope,
                     tokenStore = store,
@@ -2213,12 +2232,16 @@ class AgentTurnRunnerTest {
             }
         }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `runAgentTurn recovers fast-turn sentUserIdx lag after FLUSH_LAG_RETRY_1_MS when no second Completed arrives and handles events during wait`() =
         runBlocking {
             val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
             val promptSentLatch = CountDownLatch(1)
             val firstSyncLatch = CountDownLatch(1)
+            val allowFirstSyncReturn = CountDownLatch(1)
+            val syntheticQueuedLatch = CountDownLatch(1)
+            val allowFirstSyncReturn2 = CountDownLatch(1)
             val getCount = AtomicInteger(0)
             val messagesPath = "/api/session/ses_1/message?limit=${SessionClient.DEFAULT_PAGE_LIMIT}"
             val preSendBody = """
@@ -2252,7 +2275,10 @@ class AgentTurnRunnerTest {
                         // Call 1: initial sync on fast TurnEvent.Completed -> u2 missing (sentUserIdx < 0 -> TurnStillRunning)
                         // Call 2+: 250ms silent-timeout re-check -> u2 + a2 flushed -> ReadyToSpeak
                         val idx = getCount.getAndIncrement()
-                        if (idx == 1) firstSyncLatch.countDown()
+                        if (idx == 1) {
+                            firstSyncLatch.countDown()
+                            allowFirstSyncReturn.await(10, TimeUnit.SECONDS)
+                        }
                         val body = if (idx <= 1) preSendBody else flushedBody
                         MockResponse().setResponseCode(200).setBody(body)
                     }
@@ -2268,14 +2294,27 @@ class AgentTurnRunnerTest {
             try {
                 val baseUrl = server.url("/").toString().trimEnd('/')
                 val doneLatch = CountDownLatch(1)
+                val waitTimerScheduler = TestCoroutineScheduler()
+                val midWaitCues = CopyOnWriteArrayList<CueEvent>()
                 val harness = createHarness(
                     scope = scope,
                     baseUrl = baseUrl,
                     initialState = PttState.WAITING_AGENT,
                     wireController = true,
                     onFinishedLatch = doneLatch,
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    timerDispatcher = UnconfinedTestDispatcher(waitTimerScheduler),
+                    stillWorkingCueDelayMs = 8_000L,
+                    onPlayCue = { cue -> midWaitCues += cue },
+                    observeTurnEventsOverride = { _, _ ->
+                        flow {
+                            emit(TurnEvent.StreamConnected)
+                            eventsFlow.collect { ev ->
+                                emit(ev)
+                                if (ev is TurnEvent.SyntheticArrived) {
+                                    syntheticQueuedLatch.countDown()
+                                }
+                            }
+                        }
                     },
                 )
 
@@ -2290,14 +2329,20 @@ class AgentTurnRunnerTest {
                 }
                 assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
 
-                // Emit ONLY ONE Completed (plus a SyntheticArrived no-op during the 250ms wait)
+                // Emit ONLY ONE Completed, then queue StillWorkingDue + SyntheticArrived into turnLoopEvents
+                // while turnJob is gated inside GET #1 (before the 250ms TurnStillRunning timer starts ticking).
                 eventsFlow.emit(TurnEvent.Completed)
                 assertTrue(firstSyncLatch.await(10, TimeUnit.SECONDS))
+                waitTimerScheduler.advanceTimeBy(8_000L)
+                waitTimerScheduler.runCurrent()
                 eventsFlow.emit(TurnEvent.SyntheticArrived(source = "subagent"))
+                assertTrue(syntheticQueuedLatch.await(10, TimeUnit.SECONDS))
+                allowFirstSyncReturn.countDown()
 
                 turnJob.join()
                 assertTrue("Expected fast-turn lag recovery", doneLatch.await(10, TimeUnit.SECONDS))
                 assertTrue(getCount.get() >= 3)
+                assertEquals(listOf(CueEvent.STILL_WORKING), midWaitCues.toList())
                 assertEquals(listOf("Fast turn recovered after lag."), harness.speakRequests.map { it.text })
                 assertEquals("a2", harness.store.getReplyCursor(harness.sessionKey)?.lastHeardMessageId)
                 assertEquals(PttState.ARMED_IDLE, harness.stateMachine.currentState)
@@ -2306,13 +2351,15 @@ class AgentTurnRunnerTest {
                 val eventsFlow2 = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
                 val promptSent2 = CountDownLatch(1)
                 val firstSync2 = CountDownLatch(1)
+                val failedQueuedLatch2 = CountDownLatch(1)
                 val getCount2 = AtomicInteger(0)
                 val failedDone2 = CountDownLatch(1)
                 server.dispatcher = object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
                         messagesPath -> {
-                            if (promptSent2.count == 0L && getCount2.incrementAndGet() >= 1) {
+                            if (promptSent2.count == 0L && getCount2.incrementAndGet() == 1) {
                                 firstSync2.countDown()
+                                allowFirstSyncReturn2.await(10, TimeUnit.SECONDS)
                             }
                             MockResponse().setResponseCode(200).setBody(preSendBody)
                         }
@@ -2329,8 +2376,16 @@ class AgentTurnRunnerTest {
                     initialState = PttState.WAITING_AGENT,
                     wireController = true,
                     onFinishedLatch = failedDone2,
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        eventsFlow2.onSubscription { onReady() }
+                    observeTurnEventsOverride = { _, _ ->
+                        flow {
+                            emit(TurnEvent.StreamConnected)
+                            eventsFlow2.collect { ev ->
+                                emit(ev)
+                                if (ev is TurnEvent.Failed) {
+                                    failedQueuedLatch2.countDown()
+                                }
+                            }
+                        }
                     },
                 )
                 assertEquals(
@@ -2350,12 +2405,16 @@ class AgentTurnRunnerTest {
                 eventsFlow2.emit(TurnEvent.Completed)
                 assertTrue(firstSync2.await(10, TimeUnit.SECONDS))
                 eventsFlow2.emit(TurnEvent.Failed("Provider timeout"))
+                assertTrue(failedQueuedLatch2.await(10, TimeUnit.SECONDS))
+                allowFirstSyncReturn2.countDown()
 
                 turnJob2.join()
                 assertTrue(failedDone2.await(10, TimeUnit.SECONDS))
                 assertEquals(PttState.ERROR, h2.stateMachine.currentState)
                 assertEquals("Provider timeout", h2.stateMachine.lastError.value)
             } finally {
+                allowFirstSyncReturn.countDown()
+                allowFirstSyncReturn2.countDown()
                 scope.cancel()
             }
         }
@@ -2578,8 +2637,8 @@ class AgentTurnRunnerTest {
                     initialState = PttState.WAITING_AGENT,
                     wireController = true,
                     isPlaybackFocusGranted = { false },
-                    observeTurnEventsOverride = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    observeTurnEventsOverride = { _, _ ->
+                        eventsFlow.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                 )
                 val turnJob = scope.launch {
@@ -2674,94 +2733,87 @@ class AgentTurnRunnerTest {
                 val resumedMessages = CopyOnWriteArrayList<String>()
                 val completedMessages = CopyOnWriteArrayList<String>()
 
-                val speechExec = Executors.newSingleThreadExecutor()
-                val speechDispatcher = speechExec.asCoroutineDispatcher()
-                try {
-                    val coordinator = SpeechCoordinator(
-                        scope = scope,
-                        tokenStore = store,
-                        sessionClient = sessionClient,
-                        voiceUxLogger = VoiceUxLogger(logFile = null),
-                        speakTts = { req ->
-                            if (req.messageId == "a1") {
-                                a1Started.countDown()
-                                a1PausedGate.await()
-                                TtsPlaybackResult.PAUSED
-                            } else {
-                                req.messageId?.let { completedMessages += it }
-                                TtsPlaybackResult.COMPLETED
-                            }
-                        },
-                        resumeTtsBookmark = { bookmark ->
-                            bookmark.messageId?.let { resumedMessages += it }
+                val coordinator = SpeechCoordinator(
+                    scope = scope,
+                    tokenStore = store,
+                    sessionClient = sessionClient,
+                    voiceUxLogger = VoiceUxLogger(logFile = null),
+                    speakTts = { req ->
+                        if (req.messageId == "a1") {
+                            a1Started.countDown()
+                            a1PausedGate.await()
+                            TtsPlaybackResult.PAUSED
+                        } else {
+                            req.messageId?.let { completedMessages += it }
                             TtsPlaybackResult.COMPLETED
-                        },
-                        currentState = { sm.currentState },
-                        onTtsFinished = {
-                            finishedCount.incrementAndGet()
-                            sm.dispatch(PttEvent.TtsFinished)
-                            finishedLatch.countDown()
-                        },
-                        onError = { msg, auth -> sm.dispatch(PttEvent.Error(msg, isAuthExpired = auth)) },
-                        nextAutoSpeakItem = controller::nextItemToAutoSpeak,
-                        nextUnreadItem = controller::nextUnreadItem,
-                        itemsForManualReadAloud = controller::itemsForManualReadAloud,
-                        findResponseById = controller::findResponseById,
-                        markItemHeard = controller::markItemHeard,
-                        ioDispatcher = speechDispatcher,
-                    )
+                        }
+                    },
+                    resumeTtsBookmark = { bookmark ->
+                        bookmark.messageId?.let { resumedMessages += it }
+                        TtsPlaybackResult.COMPLETED
+                    },
+                    currentState = { sm.currentState },
+                    onTtsFinished = {
+                        finishedCount.incrementAndGet()
+                        sm.dispatch(PttEvent.TtsFinished)
+                        finishedLatch.countDown()
+                    },
+                    onError = { msg, auth -> sm.dispatch(PttEvent.Error(msg, isAuthExpired = auth)) },
+                    nextAutoSpeakItem = controller::nextItemToAutoSpeak,
+                    nextUnreadItem = controller::nextUnreadItem,
+                    itemsForManualReadAloud = controller::itemsForManualReadAloud,
+                    findResponseById = controller::findResponseById,
+                    markItemHeard = controller::markItemHeard,
+                )
 
-                    coordinator.enqueueDrainAutoReplies(srv.id, baseUrl, pinned)
-                    assertTrue(a1Started.await(10, TimeUnit.SECONDS))
+                coordinator.enqueueDrainAutoReplies(srv.id, baseUrl, pinned)
+                assertTrue(a1Started.await(10, TimeUnit.SECONDS))
 
-                    // Pause while speaking a1
-                    sm.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
-                    val bookmark = coordinator.pauseSpeech {
-                        a1PausedGate.complete(Unit)
-                        TtsResumeBookmark(
-                            serverUrl = baseUrl,
-                            messageId = "a1",
-                            rawText = "First reply.",
-                            spokenText = "First reply.",
-                            role = VoiceRole.AGENT,
-                            sessionLabel = "Payments",
-                            inputMode = TtsInputMode.RAW,
-                            kind = AgentTurnRunner.TTS_KIND_REPLY,
-                            notifySpokenSummary = true,
-                            isManualRead = false,
-                            engine = TtsEngine.GEMINI_BRIDGE,
-                            voiceId = "Kore",
-                            kokoroSpeakerId = 0,
-                            positionMs = 450L,
-                            durationMs = 1_000L,
-                        )
-                    }
-                    // Drain single-thread FIFO speechDispatcher so runWorkerLoop exits after PAUSED deterministically
-                    withContext(speechDispatcher) {}
-
-                    assertEquals(PttState.PAUSED_TTS, sm.currentState)
-                    assertEquals(0, finishedCount.get())
-                    assertNull(store.getReplyCursor(sessionKey)?.lastHeardMessageId)
-
-                    // Resume a1 -> finishes a1, marks a1 heard, drains trailing a2, then triggers onTtsFinished!
-                    sm.dispatch(PttEvent.ResumePlayback)
-                    coordinator.preemptWithResume(
-                        serverId = srv.id,
+                // Pause while speaking a1
+                sm.dispatch(PttEvent.PausePlayback(byTransientFocusLoss = false))
+                val bookmark = coordinator.pauseSpeech {
+                    a1PausedGate.complete(Unit)
+                    TtsResumeBookmark(
                         serverUrl = baseUrl,
-                        pinnedSession = pinned,
-                        bookmark = bookmark!!,
-                        defaultDrainTrailingAutoItems = true,
+                        messageId = "a1",
+                        rawText = "First reply.",
+                        spokenText = "First reply.",
+                        role = VoiceRole.AGENT,
+                        sessionLabel = "Payments",
+                        inputMode = TtsInputMode.RAW,
+                        kind = AgentTurnRunner.TTS_KIND_REPLY,
+                        notifySpokenSummary = true,
+                        isManualRead = false,
+                        engine = TtsEngine.GEMINI_BRIDGE,
+                        voiceId = "Kore",
+                        kokoroSpeakerId = 0,
+                        positionMs = 450L,
+                        durationMs = 1_000L,
                     )
-                    assertTrue(finishedLatch.await(10, TimeUnit.SECONDS))
-                    assertEquals(listOf("a1"), resumedMessages.toList())
-                    assertEquals(listOf("a2"), completedMessages.toList())
-                    assertEquals("a2", store.getReplyCursor(sessionKey)?.lastHeardMessageId)
-                    assertEquals(1, finishedCount.get())
-                    assertEquals(PttState.ARMED_IDLE, sm.currentState)
-                } finally {
-                    speechDispatcher.close()
-                    speechExec.shutdownNow()
                 }
+                withTimeout(10_000L) {
+                    coordinator.awaitWorkerIdle()
+                }
+
+                assertEquals(PttState.PAUSED_TTS, sm.currentState)
+                assertEquals(0, finishedCount.get())
+                assertNull(store.getReplyCursor(sessionKey)?.lastHeardMessageId)
+
+                // Resume a1 -> finishes a1, marks a1 heard, drains trailing a2, then triggers onTtsFinished!
+                sm.dispatch(PttEvent.ResumePlayback)
+                coordinator.preemptWithResume(
+                    serverId = srv.id,
+                    serverUrl = baseUrl,
+                    pinnedSession = pinned,
+                    bookmark = bookmark!!,
+                    defaultDrainTrailingAutoItems = true,
+                )
+                assertTrue(finishedLatch.await(10, TimeUnit.SECONDS))
+                assertEquals(listOf("a1"), resumedMessages.toList())
+                assertEquals(listOf("a2"), completedMessages.toList())
+                assertEquals("a2", store.getReplyCursor(sessionKey)?.lastHeardMessageId)
+                assertEquals(1, finishedCount.get())
+                assertEquals(PttState.ARMED_IDLE, sm.currentState)
             } finally {
                 scope.cancel()
             }
@@ -2984,8 +3036,8 @@ class AgentTurnRunnerTest {
                     onError = { _, _ -> },
                     onPostPermissionAlertNotification = {},
                     onCancelPermissionAlertNotification = {},
-                    observeTurnEvents = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    observeTurnEvents = { _, _ ->
+                        eventsFlow.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                     syncForPromptTurnCompletion = { _, _ ->
                         if (pollCount.incrementAndGet() >= 2) {
@@ -3081,8 +3133,8 @@ class AgentTurnRunnerTest {
                     },
                     onPostPermissionAlertNotification = {},
                     onCancelPermissionAlertNotification = {},
-                    observeTurnEvents = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    observeTurnEvents = { _, _ ->
+                        eventsFlow.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                     syncForPromptTurnCompletion = { _, _ ->
                         nowElapsedMs += 25_000L
@@ -3129,8 +3181,8 @@ class AgentTurnRunnerTest {
                 val sm = PttStateMachine(initialState = PttState.WAITING_AGENT)
                 val httpClient = OpenChamberHttp.createClient()
 
-                // Part A: StreamDisconnected emitted immediately before onReady triggers fast 5s polling (not 15s)
-                // and retries FlushLagRetryNeeded inline to settle immediately.
+                // Part A: Initial StreamDisconnected from an armed stream unblocks pre-send wait immediately,
+                // triggers fast disconnected polling (not 15s heartbeat), and retries FlushLagRetryNeeded inline.
                 val pollCalls = AtomicInteger(0)
                 val settledLatch = CountDownLatch(1)
                 val runnerA = AgentTurnRunner(
@@ -3164,10 +3216,9 @@ class AgentTurnRunnerTest {
                     onError = { _, _ -> },
                     onPostPermissionAlertNotification = {},
                     onCancelPermissionAlertNotification = {},
-                    observeTurnEvents = { _, _, onReady ->
+                    observeTurnEvents = { _, _ ->
                         flow {
                             emit(TurnEvent.StreamDisconnected)
-                            onReady()
                             awaitCancellation()
                         }
                     },
@@ -3225,10 +3276,9 @@ class AgentTurnRunnerTest {
                     onError = { _, _ -> errorLatch.countDown() },
                     onPostPermissionAlertNotification = {},
                     onCancelPermissionAlertNotification = {},
-                    observeTurnEvents = { _, _, onReady ->
+                    observeTurnEvents = { _, _ ->
                         flow {
                             emit(TurnEvent.StreamConnected)
-                            onReady()
                             awaitCancellation()
                         }
                     },
@@ -3255,12 +3305,11 @@ class AgentTurnRunnerTest {
     fun `WAITING_AGENT ignores initial StreamConnected without spurious poll and reconciles immediately on real mid-turn reconnect`() =
         runBlocking<Unit> {
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val singleExec = Executors.newSingleThreadExecutor()
-            val singleDispatcher = singleExec.asCoroutineDispatcher()
             try {
                 val baseUrl = server.url("/").toString().trimEnd('/')
                 val eventsFlow = MutableSharedFlow<TurnEvent>(extraBufferCapacity = 8)
                 val promptSentLatch = CountDownLatch(1)
+                val duplicateConnectedDrainedLatch = CountDownLatch(1)
                 val reconcileCount = AtomicInteger(0)
                 val settledLatch = CountDownLatch(1)
 
@@ -3312,33 +3361,31 @@ class AgentTurnRunnerTest {
                     onTtsFinished = {},
                     onError = { _, _ -> },
                     onPostPermissionAlertNotification = {},
-                    onCancelPermissionAlertNotification = {},
-                    observeTurnEvents = { _, _, onReady ->
-                        eventsFlow.onSubscription { onReady() }
+                    onCancelPermissionAlertNotification = { duplicateConnectedDrainedLatch.countDown() },
+                    observeTurnEvents = { _, _ ->
+                        eventsFlow.onSubscription { emit(TurnEvent.StreamConnected) }
                     },
                     syncForPromptTurnCompletion = { _, _ ->
                         reconcileCount.incrementAndGet()
                         PromptTurnSettlement.ReadyToSpeak
                     },
                     clockElapsedMs = { System.currentTimeMillis() },
-                    ioDispatcher = singleDispatcher,
                     disconnectedPollIntervalMs = 30_000L,
                     connectedHeartbeatPollIntervalMs = 30_000L,
                     maxContinuousUnreachableMs = 45_000L,
                 )
 
-                val turnJob = launch(singleDispatcher) {
+                val turnJob = launch(Dispatchers.IO) {
                     runner.runAgentTurn(srv.id, baseUrl, pinned, "hello", fromStagedDraft = false)
                 }
                 assertTrue(promptSentLatch.await(10, TimeUnit.SECONDS))
-                // Wait until turnJob finishes sendPrompt HTTP handling and parks at turnEvents.receiveCatching()
-                withContext(singleDispatcher) {}
 
                 // Duplicate StreamConnected while already connected must NOT trigger ws_reconnect reconciliation.
-                // Two FIFO hops on singleDispatcher drain eventCollectorJob -> turnEvents -> handleTurnEvent(StreamConnected).
+                // Follow immediately with PermissionResolved and await onCancelPermissionAlertNotification as a
+                // causal FIFO sentinel proving the single-writer loop processed duplicate StreamConnected first.
                 eventsFlow.emit(TurnEvent.StreamConnected)
-                withContext(singleDispatcher) {}
-                withContext(singleDispatcher) {}
+                eventsFlow.emit(TurnEvent.PermissionResolved)
+                assertTrue(duplicateConnectedDrainedLatch.await(10, TimeUnit.SECONDS))
                 assertEquals(0, reconcileCount.get())
 
                 // Real disconnect -> reconnect MUST immediately trigger ws_reconnect reconciliation
@@ -3349,8 +3396,6 @@ class AgentTurnRunnerTest {
                 turnJob.join()
             } finally {
                 scope.cancel()
-                singleDispatcher.close()
-                singleExec.shutdownNow()
             }
         }
 }

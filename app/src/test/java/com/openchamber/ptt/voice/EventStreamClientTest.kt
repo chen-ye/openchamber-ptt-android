@@ -2,9 +2,13 @@ package com.openchamber.ptt.voice
 
 import com.openchamber.ptt.network.OpenChamberHttp
 import com.openchamber.ptt.session.SessionApiException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -13,11 +17,19 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class EventStreamClientTest {
+    @get:Rule
+    val globalTimeout: Timeout = Timeout.seconds(30)
+
     private lateinit var server: MockWebServer
 
     @Before
@@ -303,5 +315,97 @@ class EventStreamClientTest {
             events,
         )
         assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `emits StreamConnected once per socket strictly on ready frame and honors replayReset`() = runBlocking {
+        val firstOpened = CountDownLatch(1)
+        val releaseReady = CountDownLatch(1)
+
+        // Socket 1: holds ready frame until subscriber checks TCP-open silence, sends duplicate ready + event, then closes
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        firstOpened.countDown()
+                        Thread {
+                            if (releaseReady.await(10, TimeUnit.SECONDS)) {
+                                webSocket.send("""{"type":"ready","scope":"global"}""")
+                                webSocket.send("""{"type":"ready","scope":"global"}""")
+                                webSocket.send(
+                                    """{"type":"event","eventId":"evt-99","payload":{"id":"evt-99","type":"session.text.delta","data":{"sessionID":"ses_other","delta":"x"}}}""",
+                                )
+                                webSocket.close(1011, "restart1")
+                            }
+                        }.start()
+                    }
+                },
+            ),
+        )
+        // Socket 2: receives ?lastEventId=evt-99, returns replayReset=true, then closes without new events
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send("""{"type":"ready","scope":"global","replayReset":true}""")
+                        webSocket.close(1011, "restart2")
+                    }
+                },
+            ),
+        )
+        // Socket 3: must omit ?lastEventId because replayReset cleared it
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send("""{"type":"ready","scope":"global"}""")
+                        webSocket.send(
+                            """{"type":"event","eventId":"evt-100","payload":{"id":"evt-100","type":"session.execution.succeeded","data":{"sessionID":"ses_target"}}}""",
+                        )
+                    }
+                },
+            ),
+        )
+
+        val streamClient = EventStreamClient(
+            httpClient = OpenChamberHttp.createClient(tokenProvider = { "oc_ready_test" }),
+            initialReconnectDelayMs = 10L,
+            maxReconnectDelayMs = 30L,
+        )
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        val seenEvents = java.util.concurrent.CopyOnWriteArrayList<TurnEvent>()
+        val allSixCollected = async(Dispatchers.IO) {
+            streamClient.observeTurnEvents(serverUrl = baseUrl, targetSessionId = "ses_target")
+                .take(6)
+                .collect { event -> seenEvents += event }
+        }
+        try {
+            assertTrue(firstOpened.await(10, TimeUnit.SECONDS))
+            assertTrue("Must not emit StreamConnected on TCP open before ready frame", seenEvents.isEmpty())
+            releaseReady.countDown()
+
+            withTimeout(10_000L) {
+                allSixCollected.await()
+            }
+            assertEquals(
+                listOf(
+                    TurnEvent.StreamConnected,
+                    TurnEvent.StreamDisconnected,
+                    TurnEvent.StreamConnected,
+                    TurnEvent.StreamDisconnected,
+                    TurnEvent.StreamConnected,
+                    TurnEvent.Completed,
+                ),
+                seenEvents.toList(),
+            )
+
+            assertEquals("/api/global/event/ws", server.takeRequest().path)
+            assertEquals("/api/global/event/ws?lastEventId=evt-99", server.takeRequest().path)
+            assertEquals("/api/global/event/ws", server.takeRequest().path)
+        } finally {
+            releaseReady.countDown()
+            allSixCollected.cancel()
+        }
     }
 }

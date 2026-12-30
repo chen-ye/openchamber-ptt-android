@@ -27,16 +27,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ChannelResult
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicReference
 
 internal class AgentTurnRunner(
     private val scope: CoroutineScope,
@@ -74,13 +69,8 @@ internal class AgentTurnRunner(
     private val onError: (message: String?, isAuthExpired: Boolean) -> Unit,
     private val onPostPermissionAlertNotification: (tool: String) -> Unit,
     private val onCancelPermissionAlertNotification: () -> Unit,
-    private val observeTurnEvents: (serverUrl: String, sessionId: String, onReady: () -> Unit) -> Flow<TurnEvent> = { url, sid, ready ->
-        eventStreamClient.observeTurnEvents(
-            serverUrl = url,
-            targetSessionId = sid,
-            onReady = ready,
-        )
-    },
+    private val observeTurnEvents: (serverUrl: String, sessionId: String) -> Flow<TurnEvent> =
+        eventStreamClient::observeTurnEvents,
     private val buildVoiceReplyContext: () -> VoiceReplyContext = {
         VoiceReplyContext(focusedReply = currentLastReply())
     },
@@ -102,6 +92,7 @@ internal class AgentTurnRunner(
     private val clockElapsedMs: () -> Long = { defaultElapsedMs() },
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val timerDispatcher: CoroutineDispatcher = ioDispatcher,
     private val permissionAlertDelayMs: Long = PttForegroundService.PERMISSION_ALERT_DELAY_MS,
     private val eventStreamReadyTimeoutMs: Long = EVENT_STREAM_READY_TIMEOUT_MS,
     private val onPlayCue: (CueEvent) -> Unit = {},
@@ -112,6 +103,17 @@ internal class AgentTurnRunner(
     private val connectedHeartbeatPollIntervalMs: Long = DEFAULT_CONNECTED_HEARTBEAT_POLL_INTERVAL_MS,
     private val maxContinuousUnreachableMs: Long = DEFAULT_MAX_CONTINUOUS_UNREACHABLE_MS,
 ) {
+    private sealed interface TurnLoopEvent {
+        data class External(val event: TurnEvent) : TurnLoopEvent
+        data class PermissionAlertDue(val token: Long) : TurnLoopEvent
+        data class StillWorkingDue(val token: Long) : TurnLoopEvent
+    }
+
+    private sealed interface NextTurnEventResult {
+        data class Received(val event: TurnEvent) : NextTurnEventResult
+        data object Closed : NextTurnEventResult
+    }
+
     private val turnLock = Any()
     private var activeTurnJob: Job? = null
     private var organizeJob: Job? = null
@@ -377,59 +379,113 @@ internal class AgentTurnRunner(
             coroutineScope {
                 val wsReady = CompletableDeferred<Unit>()
                 val streamLock = Any()
-                var preAcceptSawConnectionEvent = false
                 var preAcceptConnected = false
                 var acceptingEvents = false
-                val turnEvents = Channel<TurnEvent>(Channel.UNLIMITED)
+                val turnLoopEvents = Channel<TurnLoopEvent>(Channel.UNLIMITED)
                 val eventCollectorJob = launch(ioDispatcher) {
                     try {
                         observeTurnEvents(
                             serverUrl,
                             pinnedSession.sessionId,
-                        ) {
-                            wsReady.complete(Unit)
-                        }.collect { event ->
+                        ).collect { event ->
+                            var completeHandshake = false
                             synchronized(streamLock) {
                                 if (acceptingEvents) {
-                                    turnEvents.trySend(event)
+                                    turnLoopEvents.trySend(TurnLoopEvent.External(event))
                                 } else {
                                     when (event) {
                                         TurnEvent.StreamConnected -> {
-                                            preAcceptSawConnectionEvent = true
                                             preAcceptConnected = true
+                                            completeHandshake = true
                                         }
                                         TurnEvent.StreamDisconnected -> {
-                                            preAcceptSawConnectionEvent = true
                                             preAcceptConnected = false
+                                            if (syncForPromptTurnCompletion != null) {
+                                                completeHandshake = true
+                                            }
                                         }
                                         else -> Unit
                                     }
                                 }
                             }
+                            if (completeHandshake) {
+                                wsReady.complete(Unit)
+                            }
                         }
                     } finally {
-                        turnEvents.close()
+                        wsReady.complete(Unit)
+                        turnLoopEvents.close()
                     }
                 }
 
-                val permissionMutex = Mutex()
-                val activePermissionToken = AtomicReference<Any?>(null)
+                var nextTimerToken = 0L
+                var activePermissionToken = 0L
+                var activePermissionTool: String? = null
                 var permissionDelayJob: Job? = null
+                var activeStillWorkingToken = 0L
                 var stillWorkingJob: Job? = null
 
-                suspend fun clearActivePermissionAlert(transitionResolvedState: Boolean) {
-                    val delayJobToCancel = permissionMutex.withLock {
-                        activePermissionToken.set(null)
-                        val prev = permissionDelayJob
-                        permissionDelayJob = null
-                        onCancelPermissionAlertNotification()
-                        if (transitionResolvedState && currentState() == PttState.PERMISSION_BLOCKED) {
-                            onPermissionResolved()
-                        }
-                        speechCoordinator.cancelPermissionAlert()
-                        prev
+                fun cancelStillWorkingTimer() {
+                    activeStillWorkingToken = 0L
+                    stillWorkingJob?.cancel()
+                    stillWorkingJob = null
+                }
+
+                fun clearActivePermissionAlert(transitionResolvedState: Boolean) {
+                    activePermissionToken = 0L
+                    activePermissionTool = null
+                    permissionDelayJob?.cancel()
+                    permissionDelayJob = null
+                    onCancelPermissionAlertNotification()
+                    if (transitionResolvedState && currentState() == PttState.PERMISSION_BLOCKED) {
+                        onPermissionResolved()
                     }
-                    delayJobToCancel?.cancel()
+                    speechCoordinator.cancelPermissionAlert()
+                }
+
+                fun handlePermissionAlertDue(due: TurnLoopEvent.PermissionAlertDue) {
+                    val tool = activePermissionTool
+                    if (due.token == activePermissionToken && tool != null) {
+                        activePermissionToken = 0L
+                        activePermissionTool = null
+                        permissionDelayJob = null
+                        onPermissionAsked(tool)
+                        onPostPermissionAlertNotification(tool)
+                        speechCoordinator.enqueuePermissionAlert(
+                            serverId = serverId,
+                            serverUrl = serverUrl,
+                            toolName = tool,
+                        )
+                    }
+                }
+
+                fun handleStillWorkingDue(due: TurnLoopEvent.StillWorkingDue) {
+                    if (due.token == activeStillWorkingToken) {
+                        activeStillWorkingToken = 0L
+                        stillWorkingJob = null
+                        if (currentState() == PttState.WAITING_AGENT) {
+                            onPlayCue(CueEvent.STILL_WORKING)
+                        }
+                    }
+                }
+
+                suspend fun receiveNextTurnEvent(): NextTurnEventResult {
+                    while (true) {
+                        val res = turnLoopEvents.receiveCatching()
+                        if (res.isClosed) {
+                            return NextTurnEventResult.Closed
+                        }
+                        when (val item = res.getOrNull()) {
+                            null -> return NextTurnEventResult.Closed
+                            is TurnLoopEvent.PermissionAlertDue -> handlePermissionAlertDue(item)
+                            is TurnLoopEvent.StillWorkingDue -> handleStillWorkingDue(item)
+                            is TurnLoopEvent.External -> {
+                                if (item.event !is TurnEvent.SyntheticArrived) {
+                                    return NextTurnEventResult.Received(item.event)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 try {
@@ -438,11 +494,7 @@ internal class AgentTurnRunner(
                     }
                     var wsConnected: Boolean
                     synchronized(streamLock) {
-                        wsConnected = if (preAcceptSawConnectionEvent) {
-                            preAcceptConnected
-                        } else {
-                            wsReady.isCompleted
-                        }
+                        wsConnected = preAcceptConnected
                         acceptingEvents = true
                     }
                     setActivePromptTurn(true)
@@ -460,16 +512,15 @@ internal class AgentTurnRunner(
                         voiceUxLogger.log(VoiceUxLogger.CAT_DRAFT, "committed", sessionKey)
                     }
 
-                    stillWorkingJob = launch(ioDispatcher) {
+                    val stillWorkingToken = ++nextTimerToken
+                    activeStillWorkingToken = stillWorkingToken
+                    stillWorkingJob = launch(timerDispatcher) {
                         delay(stillWorkingCueDelayMs)
-                        if (currentState() == PttState.WAITING_AGENT) {
-                            onPlayCue(CueEvent.STILL_WORKING)
-                        }
+                        turnLoopEvents.trySend(TurnLoopEvent.StillWorkingDue(stillWorkingToken))
                     }
 
                     suspend fun settleReadyToSpeak(): Boolean {
-                        stillWorkingJob?.cancel()
-                        stillWorkingJob = null
+                        cancelStillWorkingTimer()
                         clearActivePermissionAlert(transitionResolvedState = false)
                         voiceUxLogger.log(
                             category = VoiceUxLogger.CAT_TURN,
@@ -493,9 +544,8 @@ internal class AgentTurnRunner(
                         return true
                     }
 
-                    suspend fun settleNoSpeech(settlement: PromptTurnSettlement): Boolean {
-                        stillWorkingJob?.cancel()
-                        stillWorkingJob = null
+                    fun settleNoSpeech(settlement: PromptTurnSettlement): Boolean {
+                        cancelStillWorkingTimer()
                         clearActivePermissionAlert(transitionResolvedState = false)
                         voiceUxLogger.log(
                             category = VoiceUxLogger.CAT_TURN,
@@ -548,8 +598,7 @@ internal class AgentTurnRunner(
                                 unreachableSinceElapsedMs = it
                             }
                             if (nowElapsed - since >= maxContinuousUnreachableMs) {
-                                stillWorkingJob?.cancel()
-                                stillWorkingJob = null
+                                cancelStillWorkingTimer()
                                 clearActivePermissionAlert(transitionResolvedState = false)
                                 voiceUxLogger.log(
                                     category = VoiceUxLogger.CAT_TURN,
@@ -597,30 +646,15 @@ internal class AgentTurnRunner(
                         }
 
                         is TurnEvent.PermissionAsked -> {
-                            stillWorkingJob?.cancel()
-                            stillWorkingJob = null
-                            val token = Any()
-                            val prevDelayJob = permissionMutex.withLock {
-                                activePermissionToken.set(token)
-                                val prev = permissionDelayJob
-                                permissionDelayJob = this@coroutineScope.launch(ioDispatcher) {
-                                    delay(permissionAlertDelayMs)
-                                    permissionMutex.withLock {
-                                        if (!isActive || activePermissionToken.get() !== token) {
-                                            return@withLock
-                                        }
-                                        onPermissionAsked(turnEvent.tool)
-                                        onPostPermissionAlertNotification(turnEvent.tool)
-                                        speechCoordinator.enqueuePermissionAlert(
-                                            serverId = serverId,
-                                            serverUrl = serverUrl,
-                                            toolName = turnEvent.tool,
-                                        )
-                                    }
-                                }
-                                prev
+                            cancelStillWorkingTimer()
+                            permissionDelayJob?.cancel()
+                            val token = ++nextTimerToken
+                            activePermissionToken = token
+                            activePermissionTool = turnEvent.tool
+                            permissionDelayJob = this@coroutineScope.launch(timerDispatcher) {
+                                delay(permissionAlertDelayMs)
+                                turnLoopEvents.trySend(TurnLoopEvent.PermissionAlertDue(token))
                             }
-                            prevDelayJob?.cancel()
                             false
                         }
 
@@ -637,38 +671,28 @@ internal class AgentTurnRunner(
 
                                 when (settlement) {
                                     PromptTurnSettlement.TurnStillRunning -> {
-                                        val nextEventResult: ChannelResult<TurnEvent>? =
+                                        val nextEventResult: NextTurnEventResult? =
                                             withTimeoutOrNull(FLUSH_LAG_RETRY_1_MS) {
-                                                var matched: ChannelResult<TurnEvent>? = null
-                                                while (matched == null) {
-                                                    val res = turnEvents.receiveCatching()
-                                                    if (res.isClosed || res.getOrNull() !is TurnEvent.SyntheticArrived) {
-                                                        matched = res
-                                                    }
+                                                receiveNextTurnEvent()
+                                            }
+                                        when (nextEventResult) {
+                                            null -> {
+                                                val rechecked = syncForPromptTurnCompletion.invoke(
+                                                    sentUserMessageId,
+                                                    preSendLatestRecordId,
+                                                )
+                                                when (rechecked) {
+                                                    PromptTurnSettlement.ReadyToSpeak -> settleReadyToSpeak()
+                                                    PromptTurnSettlement.SettledNoSpeech -> settleNoSpeech(rechecked)
+                                                    PromptTurnSettlement.TurnStillRunning,
+                                                    PromptTurnSettlement.FlushLagRetryNeeded,
+                                                    -> false
                                                 }
-                                                matched
                                             }
-                                        if (nextEventResult == null) {
-                                            val rechecked = syncForPromptTurnCompletion.invoke(
-                                                sentUserMessageId,
-                                                preSendLatestRecordId,
-                                            )
-                                            when (rechecked) {
-                                                PromptTurnSettlement.ReadyToSpeak -> settleReadyToSpeak()
-                                                PromptTurnSettlement.SettledNoSpeech -> settleNoSpeech(rechecked)
-                                                PromptTurnSettlement.TurnStillRunning,
-                                                PromptTurnSettlement.FlushLagRetryNeeded,
-                                                -> false
-                                            }
-                                        } else if (nextEventResult.isClosed) {
-                                            true
-                                        } else {
-                                            val nextEvent = nextEventResult.getOrNull()
-                                            if (nextEvent != null) {
-                                                pendingEvent = nextEvent
+                                            NextTurnEventResult.Closed -> true
+                                            is NextTurnEventResult.Received -> {
+                                                pendingEvent = nextEventResult.event
                                                 false
-                                            } else {
-                                                true
                                             }
                                         }
                                     }
@@ -680,8 +704,7 @@ internal class AgentTurnRunner(
                                     -> settleNoSpeech(settlement)
                                 }
                             } else {
-                                stillWorkingJob?.cancel()
-                                stillWorkingJob = null
+                                cancelStillWorkingTimer()
                                 clearActivePermissionAlert(transitionResolvedState = false)
 
                                 val afterWindow = sessionClient.fetchTurnsWindow(
@@ -744,8 +767,7 @@ internal class AgentTurnRunner(
                         }
 
                         is TurnEvent.Failed -> {
-                            stillWorkingJob?.cancel()
-                            stillWorkingJob = null
+                            cancelStillWorkingTimer()
                             clearActivePermissionAlert(transitionResolvedState = false)
                             voiceUxLogger.log(
                                 category = VoiceUxLogger.CAT_TURN,
@@ -758,8 +780,7 @@ internal class AgentTurnRunner(
                         }
 
                         is TurnEvent.Interrupted -> {
-                            stillWorkingJob?.cancel()
-                            stillWorkingJob = null
+                            cancelStillWorkingTimer()
                             clearActivePermissionAlert(transitionResolvedState = false)
                             updateStatusText("Turn interrupted (${turnEvent.reason})")
                             voiceUxLogger.log(
@@ -788,30 +809,35 @@ internal class AgentTurnRunner(
                                 disconnectedPollIntervalMs
                             }
                             val timed = withTimeoutOrNull(pollMs) {
-                                turnEvents.receiveCatching()
+                                receiveNextTurnEvent()
                             }
-                            if (timed == null) {
-                                val reason = if (wsConnected) "heartbeat" else "disconnected_poll"
-                                if (tryReconcileSettlement(reason)) break
-                                continue
+                            when (timed) {
+                                null -> {
+                                    val reason = if (wsConnected) "heartbeat" else "disconnected_poll"
+                                    if (tryReconcileSettlement(reason)) break
+                                    continue
+                                }
+                                NextTurnEventResult.Closed -> break
+                                is NextTurnEventResult.Received -> timed.event
                             }
-                            if (timed.isClosed) break
-                            timed.getOrNull() ?: break
                         } else {
-                            val received = turnEvents.receiveCatching()
-                            if (received.isClosed) break
-                            received.getOrNull() ?: break
+                            when (val received = receiveNextTurnEvent()) {
+                                NextTurnEventResult.Closed -> break
+                                is NextTurnEventResult.Received -> received.event
+                            }
                         }
                         if (handleTurnEvent(turnEvent)) break
                     }
                 } finally {
-                    activePermissionToken.set(null)
+                    activePermissionToken = 0L
+                    activePermissionTool = null
+                    activeStillWorkingToken = 0L
                     setActivePromptTurn(false)
                     stillWorkingJob?.cancel()
                     permissionDelayJob?.cancel()
                     speechCoordinator.cancelPermissionAlert()
                     eventCollectorJob.cancel()
-                    turnEvents.close()
+                    turnLoopEvents.close()
                 }
             }
         } catch (ce: CancellationException) {
@@ -1120,6 +1146,10 @@ internal class AgentTurnRunner(
 
     fun cancelSpeechJobs() {
         speechCoordinator.abortAllSpeech()
+    }
+
+    internal suspend fun awaitSpeechIdle() {
+        speechCoordinator.awaitWorkerIdle()
     }
 
     fun cancelActiveTurnAndReadReply(reason: String) {

@@ -16,6 +16,7 @@ import com.openchamber.ptt.voice.ResponseFeedState
 import com.openchamber.ptt.voice.SessionClient
 import com.openchamber.ptt.voice.SessionTurnProjection
 import com.openchamber.ptt.voice.TurnEvent
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.isActive
@@ -217,18 +219,10 @@ class SessionResponseControllerTest {
                 ctrl.setArmed(true)
                 assertTrue(wsSubscribedLatch.await(10, TimeUnit.SECONDS))
                 // Wait deterministically until controller's WS collector finishes processing ready frame
-                val activeTurnReady = CountDownLatch(1)
-                ctrl.observeEventsForActiveTurn(baseUrl, "ses_1") {
-                    activeTurnReady.countDown()
+                withTimeout(10_000L) {
+                    ctrl.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .first { it === TurnEvent.StreamConnected }
                 }
-                val collector = async(Dispatchers.IO) {
-                    ctrl.observeEventsForActiveTurn(baseUrl, "ses_1") { activeTurnReady.countDown() }
-                        .filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
-                        .take(1)
-                        .toList()
-                }
-                assertTrue(activeTurnReady.await(10, TimeUnit.SECONDS))
-                collector.cancel()
 
                 // Async synthetic result arrives, then finishes
                 currentBody.set(
@@ -322,14 +316,10 @@ class SessionResponseControllerTest {
                 controller.syncSessionTurns("arm")
                 controller.setArmed(true)
                 assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
-                val readyFence = CountDownLatch(1)
-                val readyJob = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
-                        .take(1)
-                        .toList()
+                withTimeout(10_000L) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .first { it === TurnEvent.StreamConnected }
                 }
-                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
-                readyJob.cancel()
 
                 val ws = wsSocketRef.get()!!
 
@@ -761,16 +751,16 @@ class SessionResponseControllerTest {
                 assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
 
                 // Active turn observation reuses the armed WS without opening a second connection
-                val readyCalled = CountDownLatch(1)
+                val streamReady = CompletableDeferred<Unit>()
                 controller.setActivePromptTurn(true)
                 val collected = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
-                        readyCalled.countDown()
-                    }.filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .onEach { if (it === TurnEvent.StreamConnected) streamReady.complete(Unit) }
+                        .filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                         .take(1)
                         .toList()
                 }
-                assertTrue(readyCalled.await(10, TimeUnit.SECONDS))
+                withTimeout(10_000L) { streamReady.await() }
                 wsSocketRef.get()!!.send("""{"type":"event","eventId":"e9","payload":{"type":"session.execution.succeeded","data":{"sessionID":"ses_1"}}}""")
                 assertEquals(listOf(TurnEvent.Completed), collected.await())
                 assertEquals(1, wsUpgradeCount.get())
@@ -1256,14 +1246,10 @@ class SessionResponseControllerTest {
 
                 controller.setArmed(true)
                 assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
-                val readyFence = CountDownLatch(1)
-                val readyJob = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
-                        .take(1)
-                        .toList()
+                withTimeout(10_000L) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .first { it === TurnEvent.StreamConnected }
                 }
-                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
-                readyJob.cancel()
 
                 // Live WS Completed arrives while watermark is Uninitialized and cursor is null
                 wsSocketRef.get()!!.send(
@@ -1349,22 +1335,19 @@ class SessionResponseControllerTest {
 
                 controller.setArmed(true)
                 assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
-                val readyFence = CountDownLatch(1)
-                val readyJob = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
-                        .take(1)
-                        .toList()
+                withTimeout(10_000L) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .first { it === TurnEvent.StreamConnected }
                 }
-                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
-                readyJob.cancel()
 
                 // Start GET #1 ("arm") with fetchLiveSeq == 0
-                val ready = CountDownLatch(1)
+                val streamReady = CompletableDeferred<Unit>()
                 val eventObserved = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { ready.countDown() }
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .onEach { if (it === TurnEvent.StreamConnected) streamReady.complete(Unit) }
                         .first { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                 }
-                assertTrue(ready.await(10, TimeUnit.SECONDS))
+                withTimeout(10_000L) { streamReady.await() }
 
                 val sync1 = async(Dispatchers.IO) {
                     controller.syncSessionTurns("arm", triggerAutoSpeak = false)
@@ -1467,14 +1450,15 @@ class SessionResponseControllerTest {
 
                 controller.setArmed(true)
                 assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
-                val readyFence = CountDownLatch(1)
+                val streamReady = CompletableDeferred<Unit>()
                 val twoEvents = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .onEach { if (it === TurnEvent.StreamConnected) streamReady.complete(Unit) }
                         .filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                         .take(2)
                         .toList()
                 }
-                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
+                withTimeout(10_000L) { streamReady.await() }
 
                 // Hold initial arm GET #1 while BOTH SyntheticArrived and Completed arrive in Uninitialized state.
                 val armSync = async(Dispatchers.IO) {
@@ -1785,14 +1769,10 @@ class SessionResponseControllerTest {
                 controller.setArmed(true)
                 controller.syncSessionTurns("arm")
                 assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
-                val readyFence = CountDownLatch(1)
-                val readyJob = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
-                        .take(1)
-                        .toList()
+                withTimeout(10_000L) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .first { it === TurnEvent.StreamConnected }
                 }
-                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
-                readyJob.cancel()
 
                 // Even while activePromptTurn == true and state == ARMED_IDLE, WS SyntheticArrived still syncs feed
                 // without triggering auto-speak until activePromptTurn resets to false.
@@ -1908,14 +1888,15 @@ class SessionResponseControllerTest {
 
                 controller.setArmed(true)
                 assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
-                val readyFence = CountDownLatch(1)
+                val streamReady = CompletableDeferred<Unit>()
                 val threeCompleted = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") { readyFence.countDown() }
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .onEach { if (it === TurnEvent.StreamConnected) streamReady.complete(Unit) }
                         .filter { it !== TurnEvent.StreamConnected && it !== TurnEvent.StreamDisconnected }
                         .take(3)
                         .toList()
                 }
-                assertTrue(readyFence.await(10, TimeUnit.SECONDS))
+                withTimeout(10_000L) { streamReady.await() }
 
                 val armSync = async(Dispatchers.IO) {
                     controller.syncSessionTurns("arm", triggerAutoSpeak = false)
@@ -2270,7 +2251,7 @@ class SessionResponseControllerTest {
         }
 
     @Test
-    fun `observeEventsForActiveTurn emits StreamDisconnected and does not invoke stale onReady after armed WS drops`() =
+    fun `observeEventsForActiveTurn emits StreamDisconnected without stale StreamConnected after armed WS drops`() =
         runBlocking {
             val wsSocketRef = AtomicReference<WebSocket?>(null)
             val wsReadyLatch = CountDownLatch(1)
@@ -2310,35 +2291,32 @@ class SessionResponseControllerTest {
                 assertTrue(wsReadyLatch.await(10, TimeUnit.SECONDS))
 
                 // First confirm armed stream is live
-                val initialReady = CountDownLatch(1)
-                val firstEvent = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
-                        initialReady.countDown()
-                    }.first()
+                val firstEvent = withTimeout(10_000L) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1").first()
                 }
-                assertEquals(TurnEvent.StreamConnected, firstEvent.await())
-                assertTrue(initialReady.await(10, TimeUnit.SECONDS))
+                assertEquals(TurnEvent.StreamConnected, firstEvent)
 
-                // Drop the armed socket and wait briefly for StreamDisconnected propagation
-                val dropped = CountDownLatch(1)
+                // Drop the armed socket and wait deterministically for StreamDisconnected propagation
+                val dropped = CompletableDeferred<Unit>()
+                val subscribedBeforeClose = CompletableDeferred<Unit>()
                 val dropWatch = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") {}
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1")
+                        .onEach { event ->
+                            if (event === TurnEvent.StreamConnected) subscribedBeforeClose.complete(Unit)
+                        }
                         .first { it === TurnEvent.StreamDisconnected }
-                    dropped.countDown()
+                    dropped.complete(Unit)
                 }
+                withTimeout(10_000L) { subscribedBeforeClose.await() }
                 wsSocketRef.get()!!.close(1011, "drop")
-                assertTrue(dropped.await(10, TimeUnit.SECONDS))
+                withTimeout(10_000L) { dropped.await() }
                 dropWatch.await()
 
-                // New subscriber while disconnected MUST observe StreamDisconnected and MUST NOT get stale onReady()
-                val staleReadyCalled = AtomicInteger(0)
-                val postDropEvent = async(Dispatchers.IO) {
-                    controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
-                        staleReadyCalled.incrementAndGet()
-                    }.first()
+                // New subscriber while disconnected MUST observe StreamDisconnected immediately (never stale StreamConnected)
+                val postDropEvent = withTimeout(10_000L) {
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1").first()
                 }
-                assertEquals(TurnEvent.StreamDisconnected, postDropEvent.await())
-                assertEquals(0, staleReadyCalled.get())
+                assertEquals(TurnEvent.StreamDisconnected, postDropEvent)
             } finally {
                 scope.cancel()
             }
@@ -2488,7 +2466,7 @@ class SessionResponseControllerTest {
         }
 
     @Test
-    fun `observeEventsForActiveTurn during in-flight initial handshake awaits ready without premature StreamDisconnected and invokes onReady before StreamConnected`() =
+    fun `observeEventsForActiveTurn during in-flight initial handshake awaits ready without premature StreamDisconnected or early TCP-open StreamConnected`() =
         runBlocking {
             val wsOpened = CountDownLatch(1)
             val releaseServerReady = CountDownLatch(1)
@@ -2524,23 +2502,20 @@ class SessionResponseControllerTest {
                 controller.setArmed(true)
                 assertTrue(wsOpened.await(10, TimeUnit.SECONDS))
 
-                // Subscribe BEFORE server sends {"type":"ready"}: must NOT emit premature StreamDisconnected,
-                // and onReady MUST have fired by the time .first() receives StreamConnected!
+                // Subscribe BEFORE server sends {"type":"ready"}: must emit neither premature StreamDisconnected
+                // nor early TCP-open StreamConnected until {"type":"ready"} arrives.
                 // Unconfined + UNDISPATCHED guarantees channelFlow snapshots ArmedStreamPhase.CONNECTING
                 // and registers its activeTurnEvents collector strictly before releaseServerReady.countDown().
-                val onReadyFired = java.util.concurrent.atomic.AtomicBoolean(false)
-                val readyObservedBeforeEvent = java.util.concurrent.atomic.AtomicBoolean(false)
                 val firstEventJob = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-                    val first = controller.observeEventsForActiveTurn(baseUrl, "ses_1") {
-                        onReadyFired.set(true)
-                    }.first()
-                    readyObservedBeforeEvent.set(onReadyFired.get())
-                    first
+                    controller.observeEventsForActiveTurn(baseUrl, "ses_1").first()
                 }
+                assertFalse(
+                    "Must not emit StreamDisconnected or early StreamConnected before ready frame",
+                    firstEventJob.isCompleted,
+                )
                 releaseServerReady.countDown()
 
-                assertEquals(TurnEvent.StreamConnected, firstEventJob.await())
-                assertTrue("onReady must execute strictly before StreamConnected completes .first()", readyObservedBeforeEvent.get())
+                assertEquals(TurnEvent.StreamConnected, withTimeout(10_000L) { firstEventJob.await() })
             } finally {
                 releaseServerReady.countDown()
                 scope.cancel()
