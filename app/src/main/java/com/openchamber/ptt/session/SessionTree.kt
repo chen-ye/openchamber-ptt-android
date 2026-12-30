@@ -23,6 +23,9 @@ internal data class FilteredSessionRootNode(
 
 private val WHITESPACE_REGEX = Regex("\\s+")
 
+internal val SessionSummary.isHiddenByDefault: Boolean
+    get() = isArchived || isCompletedSquad || isSessionlessRun
+
 internal fun buildSessionTree(sessions: List<SessionSummary>): List<SessionRootNode> {
     if (sessions.isEmpty()) return emptyList()
 
@@ -67,15 +70,32 @@ internal fun buildSessionTree(sessions: List<SessionSummary>): List<SessionRootN
                 visited.add(child.id)
                 emittedIds.add(child.id)
                 val inheritsDir = child.directory.isBlank() && parent.directory.isNotBlank()
-                val resolvedChild = if (!inheritsDir) {
+                val inheritedArchived = child.isArchived || parent.isArchived
+                val inheritedCompletedSquad = child.isCompletedSquad || parent.isCompletedSquad
+                val needsCopy = inheritsDir ||
+                    inheritedArchived != child.isArchived ||
+                    inheritedCompletedSquad != child.isCompletedSquad
+                val resolvedChild = if (!needsCopy) {
                     child
                 } else {
                     child.copy(
-                        directory = parent.directory,
-                        nodeId = child.nodeId ?: parent.nodeId,
-                        machineName = child.machineName ?: parent.machineName,
-                        machineReach = child.machineReach ?: parent.machineReach,
-                        displayDirectory = child.displayDirectory.ifBlank { parent.displayDirectory },
+                        directory = if (inheritsDir) parent.directory else child.directory,
+                        nodeId = if (inheritsDir) child.nodeId ?: parent.nodeId else child.nodeId,
+                        machineName = if (inheritsDir) child.machineName ?: parent.machineName else child.machineName,
+                        machineReach = if (inheritsDir) child.machineReach ?: parent.machineReach else child.machineReach,
+                        displayDirectory = if (inheritsDir) {
+                            child.displayDirectory.ifBlank { parent.displayDirectory }
+                        } else {
+                            child.displayDirectory
+                        },
+                        isArchived = inheritedArchived,
+                        isCompletedSquad = inheritedCompletedSquad,
+                        isUnread = if (inheritedArchived || inheritedCompletedSquad) false else child.isUnread,
+                        isUnreadWithError = if (inheritedArchived || inheritedCompletedSquad) {
+                            false
+                        } else {
+                            child.isUnreadWithError
+                        },
                     )
                 }
                 flattenedChildren.add(
@@ -96,7 +116,12 @@ internal fun buildSessionTree(sessions: List<SessionSummary>): List<SessionRootN
             depth = 1,
         )
 
-        val latestChildActivity = flattenedChildren.maxOfOrNull { it.session.updatedAtMs }
+        val relevantChildren = if (rootSession.isHiddenByDefault) {
+            flattenedChildren
+        } else {
+            flattenedChildren.filterNot { it.session.isHiddenByDefault }
+        }
+        val latestChildActivity = relevantChildren.maxOfOrNull { it.session.updatedAtMs }
         val latestActivityAtMs = if (latestChildActivity != null) {
             maxOf(rootSession.updatedAtMs, latestChildActivity)
         } else {
@@ -128,16 +153,49 @@ internal fun buildSessionTree(sessions: List<SessionSummary>): List<SessionRootN
     return rootNodes.sortedByDescending { it.latestActivityAtMs }
 }
 
+internal fun countArchivedOrCompletedSessions(roots: List<SessionRootNode>): Int {
+    var count = 0
+    for (rootNode in roots) {
+        if (rootNode.root.isHiddenByDefault) {
+            count += 1
+        } else {
+            count += rootNode.children.count { it.session.isHiddenByDefault }
+        }
+    }
+    return count
+}
+
 internal fun filterSessionTree(
     roots: List<SessionRootNode>,
     query: String,
     unreadOnly: Boolean,
+    showArchivedOrCompleted: Boolean = false,
 ): List<FilteredSessionRootNode> {
-    val unreadFiltered = if (unreadOnly) {
-        roots.filter { it.root.isUnread }
-    } else {
+    val visibilityScoped = if (showArchivedOrCompleted) {
         roots
+    } else {
+        roots.filterNot { it.root.isHiddenByDefault }
     }
+    val unreadFiltered = if (unreadOnly) {
+        visibilityScoped.filter { it.root.isUnread }
+    } else {
+        visibilityScoped
+    }
+
+    val candidates = unreadFiltered.map { rootNode ->
+        val eligibleChildren = if (showArchivedOrCompleted) {
+            rootNode.children
+        } else {
+            rootNode.children.filterNot { it.session.isHiddenByDefault }
+        }
+        val latestChildActivity = eligibleChildren.maxOfOrNull { it.session.updatedAtMs }
+        val effectiveActivityAtMs = if (latestChildActivity != null) {
+            maxOf(rootNode.root.updatedAtMs, latestChildActivity)
+        } else {
+            rootNode.root.updatedAtMs
+        }
+        Triple(rootNode, eligibleChildren, effectiveActivityAtMs)
+    }.sortedByDescending { it.third }
 
     val trimmedQuery = query.trim()
     val tokens = if (trimmedQuery.isEmpty()) {
@@ -147,19 +205,19 @@ internal fun filterSessionTree(
     }
 
     if (tokens.isEmpty()) {
-        return unreadFiltered.map { root ->
+        return candidates.map { (rootNode, eligibleChildren, _) ->
             FilteredSessionRootNode(
-                node = root,
-                visibleChildren = root.children,
+                node = rootNode,
+                visibleChildren = eligibleChildren,
                 autoExpand = false,
             )
         }
     }
 
-    return unreadFiltered.mapNotNull { rootNode ->
+    return candidates.mapNotNull { (rootNode, eligibleChildren, _) ->
         val unmatchedRootTokens = tokens.filterNot { matchesSingleToken(rootNode.root, it) }
         val rootMatches = unmatchedRootTokens.isEmpty()
-        val matchingChildren = rootNode.children.filter { childNode ->
+        val matchingChildren = eligibleChildren.filter { childNode ->
             val child = childNode.session
             if (!rootMatches) {
                 unmatchedRootTokens.all { matchesSingleToken(child, it) }
@@ -173,7 +231,7 @@ internal fun filterSessionTree(
         } else {
             FilteredSessionRootNode(
                 node = rootNode,
-                visibleChildren = matchingChildren.ifEmpty { rootNode.children },
+                visibleChildren = matchingChildren.ifEmpty { eligibleChildren },
                 autoExpand = matchingChildren.isNotEmpty(),
             )
         }
@@ -255,7 +313,11 @@ internal fun findRootIdForSession(
 }
 
 internal fun resolveAutoPinCandidate(roots: List<SessionRootNode>): SessionSummary? =
-    roots.singleOrNull()?.root?.takeIf { it.parentId.isNullOrBlank() }
+    roots
+        .filterNot { it.root.isHiddenByDefault }
+        .singleOrNull()
+        ?.root
+        ?.takeIf { it.parentId.isNullOrBlank() }
 
 internal fun mergeRefreshedServerGroups(
     previousGroups: List<ServerSessionsResult>,

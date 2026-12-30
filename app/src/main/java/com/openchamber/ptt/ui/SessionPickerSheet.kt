@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -61,6 +63,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDirection
@@ -69,9 +73,12 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.openchamber.ptt.R
 import com.openchamber.ptt.session.ServerSessionsResult
+import com.openchamber.ptt.session.SessionKind
 import com.openchamber.ptt.session.SessionSummary
+import com.openchamber.ptt.session.countArchivedOrCompletedSessions
 import com.openchamber.ptt.session.filterSessionTree
 import com.openchamber.ptt.session.findRootIdForSession
+import com.openchamber.ptt.session.isHiddenByDefault
 import com.openchamber.ptt.storage.PinnedSession
 import com.openchamber.ptt.storage.ServerProfile
 import java.util.Locale
@@ -94,7 +101,7 @@ private val booleanMapSaver = listSaver<Map<String, Boolean>, String>(
     },
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun SessionPickerSheet(
     serverGroups: List<ServerSessionsResult>,
@@ -111,6 +118,7 @@ internal fun SessionPickerSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var unreadOnly by rememberSaveable { mutableStateOf(false) }
+    var showArchivedOrCompleted by rememberSaveable { mutableStateOf(false) }
     var selectedServerFilterId by rememberSaveable { mutableStateOf<String?>(null) }
     val normalizedSearchQuery = remember(searchQuery) {
         searchQuery.trim().lowercase(Locale.ROOT)
@@ -137,21 +145,40 @@ internal fun SessionPickerSheet(
     val treeByServerId = remember(serverGroups) {
         serverGroups.associate { it.server.id to it.roots }
     }
-    val totalRootCount = remember(treeByServerId) {
-        treeByServerId.values.sumOf { it.size }
-    }
-    val totalUnreadCount = remember(treeByServerId) {
-        treeByServerId.values.sumOf { roots -> roots.count { it.root.isUnread } }
+    val totalRootCount = remember(treeByServerId, showArchivedOrCompleted) {
+        treeByServerId.values.sumOf { roots ->
+            if (showArchivedOrCompleted) {
+                roots.size
+            } else {
+                roots.count { !it.root.isHiddenByDefault }
+            }
+        }
     }
     val scopedUnreadCount = remember(visibleGroups, treeByServerId) {
         visibleGroups.sumOf { group ->
-            treeByServerId[group.server.id].orEmpty().count { it.root.isUnread }
+            treeByServerId[group.server.id].orEmpty().count { !it.root.isHiddenByDefault && it.root.isUnread }
         }
     }
-    val filteredTreeByServerId = remember(visibleGroups, treeByServerId, normalizedSearchQuery, unreadOnly) {
+    val scopedArchivedOrCompletedCount = remember(visibleGroups, treeByServerId) {
+        visibleGroups.sumOf { group ->
+            countArchivedOrCompletedSessions(treeByServerId[group.server.id].orEmpty())
+        }
+    }
+    val filteredTreeByServerId = remember(
+        visibleGroups,
+        treeByServerId,
+        normalizedSearchQuery,
+        unreadOnly,
+        showArchivedOrCompleted,
+    ) {
         visibleGroups.associate { group ->
             val roots = treeByServerId[group.server.id].orEmpty()
-            group.server.id to filterSessionTree(roots, normalizedSearchQuery, unreadOnly)
+            group.server.id to filterSessionTree(
+                roots = roots,
+                query = normalizedSearchQuery,
+                unreadOnly = unreadOnly,
+                showArchivedOrCompleted = showArchivedOrCompleted,
+            )
         }
     }
     val activeAncestorRootKey = remember(treeByServerId, activeServerId, pinnedSession?.sessionId) {
@@ -294,22 +321,27 @@ internal fun SessionPickerSheet(
                     keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
                 )
 
-                if (serverGroups.size > 1 || totalUnreadCount > 0 || unreadOnly) {
+                if (
+                    serverGroups.size > 1 ||
+                    scopedUnreadCount > 0 ||
+                    unreadOnly ||
+                    scopedArchivedOrCompletedCount > 0 ||
+                    showArchivedOrCompleted
+                ) {
                     val tonalChipColors = tonalSelectedChipColors()
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    val filterChips: @Composable () -> Unit = {
                         if (serverGroups.size > 1) {
                             val allSelected = activeServerFilterId == null
                             FilterChip(
                                 selected = allSelected,
                                 onClick = { selectedServerFilterId = null },
-                                label = { Text("All ($totalRootCount)") },
+                                label = {
+                                    Text(
+                                        text = "All ($totalRootCount)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 colors = tonalChipColors,
                                 border = tonalSelectedChipBorder(allSelected),
                                 modifier = Modifier.heightIn(min = 48.dp),
@@ -325,7 +357,13 @@ internal fun SessionPickerSheet(
                                             group.server.id
                                         }
                                     },
-                                    label = { Text(group.server.displayLabel) },
+                                    label = {
+                                        Text(
+                                            text = group.server.displayLabel,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
                                     colors = tonalChipColors,
                                     border = tonalSelectedChipBorder(srvSelected),
                                     modifier = Modifier.heightIn(min = 48.dp),
@@ -336,7 +374,13 @@ internal fun SessionPickerSheet(
                             FilterChip(
                                 selected = unreadOnly,
                                 onClick = { unreadOnly = !unreadOnly },
-                                label = { Text("Unread ($scopedUnreadCount)") },
+                                label = {
+                                    Text(
+                                        text = "Unread ($scopedUnreadCount)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 colors = tonalChipColors,
                                 border = tonalSelectedChipBorder(unreadOnly),
                                 leadingIcon = if (unreadOnly) {
@@ -366,6 +410,53 @@ internal fun SessionPickerSheet(
                                 modifier = Modifier.heightIn(min = 48.dp),
                             )
                         }
+                        if (scopedArchivedOrCompletedCount > 0 || showArchivedOrCompleted) {
+                            FilterChip(
+                                selected = showArchivedOrCompleted,
+                                onClick = { showArchivedOrCompleted = !showArchivedOrCompleted },
+                                label = {
+                                    Text(
+                                        text = "Archived / Completed",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                colors = tonalChipColors,
+                                border = tonalSelectedChipBorder(showArchivedOrCompleted),
+                                leadingIcon = if (showArchivedOrCompleted) {
+                                    {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_check),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(FilterChipDefaults.IconSize),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            )
+                        }
+                    }
+
+                    if (isCompactHeight) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            filterChips()
+                        }
+                    } else {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            filterChips()
+                        }
                     }
                 }
 
@@ -388,6 +479,9 @@ internal fun SessionPickerSheet(
                         CircularProgressIndicator()
                     }
                 } else if (!hasAnyVisibleContent) {
+                    val onlyHiddenSessionsExist = !hasActiveFilters &&
+                        scopedArchivedOrCompletedCount > 0 &&
+                        !showArchivedOrCompleted
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -401,6 +495,7 @@ internal fun SessionPickerSheet(
                         Text(
                             text = when {
                                 hasActiveFilters -> "No matching sessions"
+                                onlyHiddenSessionsExist -> "No active sessions"
                                 activeServerFilterId != null -> "No sessions on this server"
                                 else -> "No OpenCode sessions found"
                             },
@@ -416,6 +511,13 @@ internal fun SessionPickerSheet(
                                 modifier = Modifier.heightIn(min = 48.dp),
                             ) {
                                 Text("Clear filters")
+                            }
+                        } else if (onlyHiddenSessionsExist) {
+                            TextButton(
+                                onClick = { showArchivedOrCompleted = true },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("Show archived / completed")
                             }
                         } else {
                             TextButton(
@@ -524,9 +626,15 @@ internal fun SessionPickerSheet(
                             }
 
                             if (!hasActiveFilters && filteredRoots.isEmpty() && !isLoading && group.error.isNullOrBlank()) {
+                                val groupHasHidden = !showArchivedOrCompleted &&
+                                    countArchivedOrCompletedSessions(treeByServerId[group.server.id].orEmpty()) > 0
                                 item(key = "empty_${group.server.id}") {
                                     Text(
-                                        text = "No sessions on this server",
+                                        text = if (groupHasHidden) {
+                                            "No active sessions on this server"
+                                        } else {
+                                            "No sessions on this server"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(vertical = 4.dp),
@@ -538,6 +646,13 @@ internal fun SessionPickerSheet(
                                     val rootKey = "${group.server.id}:${root.id}"
                                     val selected = isGroupActiveServer && pinnedSession?.sessionId == root.id
                                     val hasChildren = filteredRoot.visibleChildren.isNotEmpty()
+                                    val childCountDescription = if (hasChildren) {
+                                        formatNestedChildrenDescription(
+                                            filteredRoot.visibleChildren.map { it.session },
+                                        )
+                                    } else {
+                                        ""
+                                    }
                                     val isExpanded = if (normalizedSearchQuery.isNotEmpty()) {
                                         searchToggleOverrides[rootKey] ?: filteredRoot.autoExpand
                                     } else {
@@ -550,6 +665,7 @@ internal fun SessionPickerSheet(
                                             selected = selected,
                                             hasChildren = hasChildren,
                                             childCount = filteredRoot.visibleChildren.size,
+                                            childCountDescription = childCountDescription,
                                             isExpanded = isExpanded,
                                             compactTitle = isCompactHeight,
                                             compactWidth = isCompactMetadataWidth,
@@ -622,6 +738,7 @@ private fun SessionRootRow(
     selected: Boolean,
     hasChildren: Boolean,
     childCount: Int,
+    childCountDescription: String,
     isExpanded: Boolean,
     compactTitle: Boolean,
     compactWidth: Boolean,
@@ -639,6 +756,7 @@ private fun SessionRootRow(
     } else {
         null
     }
+    val rootStatusLabel = formatSessionRootStatusLabel(root)
 
     Surface(
         color = containerColor,
@@ -668,6 +786,7 @@ private fun SessionRootRow(
                             isUnread = root.isUnread,
                             isUnreadWithError = root.isUnreadWithError,
                             reachIssueLabel = formatHubReachIssue(root.machineReach)?.label,
+                            statusLabel = rootStatusLabel?.takeUnless { root.isUnreadWithError },
                         )
                         if (desc != null) {
                             stateDescription = desc
@@ -701,7 +820,7 @@ private fun SessionRootRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                     val stackMachineRow = reachIssue != null ||
-                        (machineName != null && (compactWidth || root.isUnreadWithError))
+                        (machineName != null && (compactWidth || rootStatusLabel != null))
                     if (stackMachineRow) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -722,9 +841,9 @@ private fun SessionRootRow(
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (root.isUnreadWithError) {
+                            if (rootStatusLabel != null) {
                                 Text(
-                                    text = "Failed · ",
+                                    text = "$rootStatusLabel · ",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -750,9 +869,9 @@ private fun SessionRootRow(
                         }
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (root.isUnreadWithError) {
+                            if (rootStatusLabel != null) {
                                 Text(
-                                    text = "Failed · ",
+                                    text = "$rootStatusLabel · ",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -814,7 +933,6 @@ private fun SessionRootRow(
             }
 
             if (hasChildren) {
-                val noun = if (childCount == 1) "subagent" else "subagents"
                 val toggleAction = if (isExpanded) "collapse" else "expand"
                 Box(
                     modifier = Modifier
@@ -832,7 +950,7 @@ private fun SessionRootRow(
                             onClick = onToggleExpand,
                         )
                         .semantics(mergeDescendants = true) {
-                            contentDescription = "$childCount $noun"
+                            contentDescription = childCountDescription
                             stateDescription = if (isExpanded) "Expanded" else "Collapsed"
                         }
                         .padding(horizontal = 12.dp),
@@ -883,6 +1001,8 @@ private fun SessionChildRow(
     } else {
         null
     }
+    val kindLabel = formatSessionChildKindLabel(child)
+    val childStatusForAccessibility = if (child.isArchived || child.isCompletedSquad) kindLabel else null
 
     Row(
         modifier = Modifier
@@ -916,7 +1036,19 @@ private fun SessionChildRow(
                     selected = selected,
                     role = Role.RadioButton,
                     onClick = onSelect,
-                ),
+                )
+                .semantics {
+                    val desc = formatSessionRowStateDescription(
+                        selected = selected,
+                        isUnread = false,
+                        isUnreadWithError = false,
+                        reachIssueLabel = null,
+                        statusLabel = childStatusForAccessibility,
+                    )
+                    if (desc != null) {
+                        stateDescription = desc
+                    }
+                },
         ) {
             Row(
                 modifier = Modifier
@@ -925,7 +1057,10 @@ private fun SessionChildRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     Text(
                         text = child.title.ifBlank { "Untitled session" },
                         style = MaterialTheme.typography.bodyMedium,
@@ -939,26 +1074,54 @@ private fun SessionChildRow(
                     val distinctChildMachine = child.machineName?.trim()?.takeIf {
                         it.isNotEmpty() && it != rootMachineName?.trim()
                     }
-                    Text(
-                        text = when {
-                            hasDistinctChildDir && distinctChildMachine != null ->
-                                "$distinctChildMachine · $cleanChildDir"
-                            hasDistinctChildDir -> cleanChildDir
-                            else -> "Subagent · ${child.id.takeLast(8)}"
-                        },
-                        style = if (hasDistinctChildDir) {
-                            MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr)
-                        } else {
-                            MaterialTheme.typography.bodySmall
-                        },
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = if (hasDistinctChildDir && distinctChildMachine == null) {
-                            TextOverflow.StartEllipsis
-                        } else {
-                            TextOverflow.Ellipsis
-                        },
-                    )
+                    if (hasDistinctChildDir) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "$kindLabel · ",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = if (distinctChildMachine != null) {
+                                    "$distinctChildMachine · $cleanChildDir"
+                                } else {
+                                    cleanChildDir
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = if (distinctChildMachine == null) {
+                                    TextOverflow.StartEllipsis
+                                } else {
+                                    TextOverflow.Ellipsis
+                                },
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                    } else {
+                        val subtitleText = formatSessionChildSubtitle(child)
+                        val styledSubtitle = remember(subtitleText, kindLabel) {
+                            buildAnnotatedString {
+                                append(subtitleText)
+                                if (subtitleText.startsWith(kindLabel)) {
+                                    addStyle(
+                                        style = SpanStyle(fontWeight = FontWeight.Medium),
+                                        start = 0,
+                                        end = kindLabel.length,
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = styledSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (selected) {
                     Icon(
@@ -985,17 +1148,57 @@ internal fun formatHubReachIssue(reach: String?): HubReachIssue? = when (reach?.
     else -> null
 }
 
+internal fun formatSessionRootStatusLabel(root: SessionSummary): String? = when {
+    root.isArchived -> "Archived"
+    root.isSessionlessRun && root.kind == SessionKind.SQUAD_WORKER -> "Squad run"
+    root.isSessionlessRun -> "Workflow run"
+    root.isCompletedSquad -> "Completed squad"
+    root.isUnreadWithError -> "Failed"
+    else -> null
+}
+
+internal fun formatSessionChildKindLabel(child: SessionSummary): String = when {
+    child.isArchived -> "Archived"
+    child.isCompletedSquad -> "Completed squad"
+    child.kind == SessionKind.SQUAD_WORKER -> "Squad"
+    child.kind == SessionKind.WORKFLOW_AGENT -> "Workflow"
+    child.kind == SessionKind.OWN_WORK -> "Child"
+    child.kind == SessionKind.SUBAGENT -> "Subagent"
+    else -> "Nested"
+}
+
+internal fun formatSessionChildSubtitle(child: SessionSummary): String =
+    "${formatSessionChildKindLabel(child)} · ${child.id.takeLast(8)}"
+
+internal fun formatNestedChildrenDescription(children: List<SessionSummary>): String {
+    val count = children.size
+    if (count <= 0) return "0 nested"
+    val distinctKinds = children.map { it.kind }.toSet()
+    if (distinctKinds.size == 1) {
+        return when (distinctKinds.single()) {
+            SessionKind.SUBAGENT -> if (count == 1) "1 subagent" else "$count subagents"
+            SessionKind.SQUAD_WORKER -> if (count == 1) "1 squad worker" else "$count squad workers"
+            SessionKind.WORKFLOW_AGENT -> if (count == 1) "1 workflow agent" else "$count workflow agents"
+            SessionKind.OWN_WORK -> if (count == 1) "1 child session" else "$count child sessions"
+            SessionKind.STANDARD -> "$count nested"
+        }
+    }
+    return "$count nested"
+}
+
 internal fun formatSessionRowStateDescription(
     selected: Boolean,
     isUnread: Boolean,
     isUnreadWithError: Boolean,
     reachIssueLabel: String?,
+    statusLabel: String? = null,
 ): String? {
-    if (!isUnread && reachIssueLabel == null) return null
+    if (!isUnread && reachIssueLabel == null && statusLabel.isNullOrBlank()) return null
     return buildList {
         add(if (selected) "Selected" else "Not selected")
         if (isUnread) add("unread")
         if (isUnread && isUnreadWithError) add("failed")
+        if (!statusLabel.isNullOrBlank()) add(statusLabel.lowercase(Locale.ROOT))
         if (!reachIssueLabel.isNullOrBlank()) add(reachIssueLabel.lowercase(Locale.ROOT))
     }.joinToString(", ")
 }

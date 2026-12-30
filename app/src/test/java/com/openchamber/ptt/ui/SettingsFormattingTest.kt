@@ -2,6 +2,8 @@ package com.openchamber.ptt.ui
 
 import com.openchamber.ptt.audio.CuePackWarmState
 import com.openchamber.ptt.network.BridgeReadiness
+import com.openchamber.ptt.session.SessionKind
+import com.openchamber.ptt.session.SessionSummary
 import com.openchamber.ptt.tts.TtsCacheStats
 import com.openchamber.ptt.tts.TtsEngine
 import org.junit.Assert.assertEquals
@@ -169,5 +171,48 @@ class SettingsFormattingTest {
             "Not selected, needs update",
             formatSessionRowStateDescription(selected = false, isUnread = false, isUnreadWithError = false, reachIssueLabel = "Needs update"),
         )
+        assertEquals(
+            "Not selected, archived",
+            formatSessionRowStateDescription(
+                selected = false,
+                isUnread = false,
+                isUnreadWithError = false,
+                reachIssueLabel = null,
+                statusLabel = "Archived",
+            ),
+        )
+    }
+
+    @Test
+    fun `session picker child kinds, root status labels, and nested count descriptions format accurately`() {
+        val sub = SessionSummary(id = "ses_12345678", title = "Sub", directory = "/repo", kind = SessionKind.SUBAGENT)
+        val squad = SessionSummary(id = "ses_abcdef12", title = "Squad", directory = "/repo", kind = SessionKind.SQUAD_WORKER)
+        val doneSquad = squad.copy(id = "ses_done1234", isCompletedSquad = true)
+        val ownWork = SessionSummary(id = "ses_own12345", title = "Own", directory = "/repo", kind = SessionKind.OWN_WORK)
+        val workflow = SessionSummary(id = "ses_wf123456", title = "WF", directory = "/repo", kind = SessionKind.WORKFLOW_AGENT)
+        val archivedChild = sub.copy(id = "ses_arch1234", isArchived = true)
+
+        assertEquals("Subagent · 12345678", formatSessionChildSubtitle(sub))
+        assertEquals("Squad · abcdef12", formatSessionChildSubtitle(squad))
+        assertEquals("Completed squad · done1234", formatSessionChildSubtitle(doneSquad))
+        assertEquals("Child · own12345", formatSessionChildSubtitle(ownWork))
+        assertEquals("Workflow · wf123456", formatSessionChildSubtitle(workflow))
+        assertEquals("Archived · arch1234", formatSessionChildSubtitle(archivedChild))
+
+        assertEquals("1 subagent", formatNestedChildrenDescription(listOf(sub)))
+        assertEquals("2 subagents", formatNestedChildrenDescription(listOf(sub, sub)))
+        assertEquals("1 squad worker", formatNestedChildrenDescription(listOf(squad)))
+        assertEquals("2 squad workers", formatNestedChildrenDescription(listOf(squad, doneSquad)))
+        assertEquals("1 child session", formatNestedChildrenDescription(listOf(ownWork)))
+        assertEquals("2 child sessions", formatNestedChildrenDescription(listOf(ownWork, ownWork)))
+        assertEquals("1 workflow agent", formatNestedChildrenDescription(listOf(workflow)))
+        assertEquals("3 nested", formatNestedChildrenDescription(listOf(squad, ownWork, sub)))
+
+        assertNull(formatSessionRootStatusLabel(SessionSummary(id = "r1", title = "Normal", directory = "/repo")))
+        assertEquals("Failed", formatSessionRootStatusLabel(SessionSummary(id = "r2", title = "Fail", directory = "/repo", isUnread = true, isUnreadWithError = true)))
+        assertEquals("Archived", formatSessionRootStatusLabel(SessionSummary(id = "r3", title = "Arch", directory = "/repo", isArchived = true)))
+        assertEquals("Squad run", formatSessionRootStatusLabel(SessionSummary(id = "r4", title = "Run", directory = "/repo", kind = SessionKind.SQUAD_WORKER, isSessionlessRun = true)))
+        assertEquals("Workflow run", formatSessionRootStatusLabel(SessionSummary(id = "r5", title = "Run", directory = "/repo", kind = SessionKind.WORKFLOW_AGENT, isSessionlessRun = true)))
+        assertEquals("Completed squad", formatSessionRootStatusLabel(SessionSummary(id = "r6", title = "Done", directory = "/repo", kind = SessionKind.SQUAD_WORKER, isCompletedSquad = true)))
     }
 }

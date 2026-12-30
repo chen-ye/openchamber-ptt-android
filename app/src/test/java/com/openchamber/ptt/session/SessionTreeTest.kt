@@ -484,4 +484,189 @@ class SessionTreeTest {
         assertEquals("studio-mac", inheritedChild.machineName)
         assertEquals("direct", inheritedChild.machineReach)
     }
+
+    @Test
+    fun `filterSessionTree default OFF hides archived roots, completed squads, and run-linked workers and suppresses empty chevrons`() {
+        val roots = buildSessionTree(
+            listOf(
+                SessionSummary(
+                    id = "lead_mixed",
+                    title = "Lead Mixed",
+                    directory = "/repo/app",
+                    updatedAtMs = 400L,
+                ),
+                SessionSummary(
+                    id = "squad_active",
+                    title = "Active Squad Worker",
+                    directory = "/repo/app",
+                    parentId = "lead_mixed",
+                    updatedAtMs = 450L,
+                    kind = SessionKind.SQUAD_WORKER,
+                    poolId = "pool_active",
+                ),
+                SessionSummary(
+                    id = "squad_done",
+                    title = "Completed Squad Worker",
+                    directory = "/repo/app",
+                    parentId = "lead_mixed",
+                    updatedAtMs = 460L,
+                    kind = SessionKind.SQUAD_WORKER,
+                    poolId = "pool_done",
+                    isCompletedSquad = true,
+                ),
+                SessionSummary(
+                    id = "squad_done_sub",
+                    title = "Subagent Of Done Worker",
+                    directory = "/repo/app",
+                    parentId = "squad_done",
+                    updatedAtMs = 465L,
+                    kind = SessionKind.SUBAGENT,
+                ),
+                SessionSummary(
+                    id = "ownwork_child",
+                    title = "OwnWork Child",
+                    directory = "/repo/app",
+                    parentId = "lead_mixed",
+                    updatedAtMs = 420L,
+                    kind = SessionKind.OWN_WORK,
+                ),
+                SessionSummary(
+                    id = "lead_only_done",
+                    title = "Lead Only Completed Squad",
+                    directory = "/repo/app",
+                    updatedAtMs = 300L,
+                ),
+                SessionSummary(
+                    id = "only_done_worker",
+                    title = "Old Done Worker",
+                    directory = "/repo/app",
+                    parentId = "lead_only_done",
+                    updatedAtMs = 900L,
+                    kind = SessionKind.SQUAD_WORKER,
+                    poolId = "pool_old",
+                    isCompletedSquad = true,
+                ),
+                SessionSummary(
+                    id = "arch_root",
+                    title = "Archived Session",
+                    directory = "/repo/old",
+                    updatedAtMs = 800L,
+                    isArchived = true,
+                ),
+                SessionSummary(
+                    id = "arch_child",
+                    title = "Child Of Archived",
+                    directory = "/repo/old",
+                    parentId = "arch_root",
+                    updatedAtMs = 810L,
+                    kind = SessionKind.SUBAGENT,
+                ),
+                SessionSummary(
+                    id = "run_worker",
+                    title = "Nightly Run",
+                    directory = "/repo/app",
+                    updatedAtMs = 700L,
+                    kind = SessionKind.SQUAD_WORKER,
+                    poolId = "pool_nightly",
+                    isSessionlessRun = true,
+                ),
+            ),
+        )
+
+        // Default OFF: hides archived root, run-linked worker, completed squad workers (+ their subagents)
+        val defaultFiltered = filterSessionTree(roots, query = "", unreadOnly = false)
+        assertEquals(listOf("lead_mixed", "lead_only_done"), defaultFiltered.map { it.node.root.id })
+        assertEquals(
+            listOf("squad_active", "ownwork_child"),
+            defaultFiltered[0].visibleChildren.map { it.session.id },
+        )
+        // Empty-chevron suppression: lead_only_done has NO visible children when default OFF
+        assertTrue(defaultFiltered[1].visibleChildren.isEmpty())
+        // Hidden count: squad_done + squad_done_sub + only_done_worker + arch_root + run_worker = 5
+        assertEquals(5, countArchivedOrCompletedSessions(roots))
+
+        // Toggled ON: reveals archived root (with child), run worker, and completed squad workers
+        // and re-sorts by full activity (lead_only_done's completed worker at 900L rises to top)
+        val revealed = filterSessionTree(roots, query = "", unreadOnly = false, showArchivedOrCompleted = true)
+        assertEquals(
+            listOf("lead_only_done", "arch_root", "run_worker", "lead_mixed"),
+            revealed.map { it.node.root.id },
+        )
+        assertEquals(listOf("only_done_worker"), revealed[0].visibleChildren.map { it.session.id })
+        assertEquals(listOf("arch_child"), revealed[1].visibleChildren.map { it.session.id })
+        assertTrue(revealed[1].visibleChildren[0].session.isArchived)
+        assertEquals(
+            listOf("squad_done", "squad_done_sub", "squad_active", "ownwork_child"),
+            revealed[3].visibleChildren.map { it.session.id },
+        )
+        assertTrue(revealed[3].visibleChildren[1].session.isCompletedSquad)
+    }
+
+    @Test
+    fun `filterSessionTree search respects showArchivedOrCompleted flag`() {
+        val roots = buildSessionTree(
+            listOf(
+                SessionSummary(id = "lead_1", title = "Main Lead", directory = "/repo/main", updatedAtMs = 500L),
+                SessionSummary(
+                    id = "w_active",
+                    title = "Active Audio Worker",
+                    directory = "/repo/main",
+                    parentId = "lead_1",
+                    updatedAtMs = 490L,
+                    kind = SessionKind.SQUAD_WORKER,
+                    poolId = "pool_a",
+                ),
+                SessionSummary(
+                    id = "w_done",
+                    title = "Done Telemetry Worker",
+                    directory = "/repo/main",
+                    parentId = "lead_1",
+                    updatedAtMs = 480L,
+                    kind = SessionKind.SQUAD_WORKER,
+                    poolId = "pool_b",
+                    isCompletedSquad = true,
+                ),
+                SessionSummary(
+                    id = "arch_1",
+                    title = "Legacy Telemetry Archive",
+                    directory = "/repo/legacy",
+                    updatedAtMs = 400L,
+                    isArchived = true,
+                ),
+            ),
+        )
+
+        // Searching hidden items while default OFF returns empty
+        assertTrue(filterSessionTree(roots, query = "telemetry", unreadOnly = false).isEmpty())
+
+        // Searching Lead while default OFF only exposes active children
+        val leadMatchOff = filterSessionTree(roots, query = "main lead", unreadOnly = false)
+        assertEquals(1, leadMatchOff.size)
+        assertEquals(listOf("w_active"), leadMatchOff[0].visibleChildren.map { it.session.id })
+
+        // Searching with showArchivedOrCompleted = true finds both completed worker (autoExpanded) and archived root
+        val telemetryOn = filterSessionTree(roots, query = "telemetry", unreadOnly = false, showArchivedOrCompleted = true)
+        assertEquals(listOf("lead_1", "arch_1"), telemetryOn.map { it.node.root.id })
+        assertTrue(telemetryOn[0].autoExpand)
+        assertEquals(listOf("w_done"), telemetryOn[0].visibleChildren.map { it.session.id })
+    }
+
+    @Test
+    fun `resolveAutoPinCandidate ignores archived and sessionless roots`() {
+        val oneActivePlusArchived = buildSessionTree(
+            listOf(
+                SessionSummary(id = "active_1", title = "Active", directory = "/repo/1", updatedAtMs = 200L),
+                SessionSummary(id = "arch_1", title = "Archived", directory = "/repo/old", updatedAtMs = 300L, isArchived = true),
+                SessionSummary(id = "run_1", title = "Run", directory = "/repo/run", updatedAtMs = 400L, isSessionlessRun = true),
+            ),
+        )
+        assertEquals("active_1", resolveAutoPinCandidate(oneActivePlusArchived)?.id)
+
+        val onlyArchived = buildSessionTree(
+            listOf(
+                SessionSummary(id = "arch_1", title = "Archived", directory = "/repo/old", updatedAtMs = 300L, isArchived = true),
+            ),
+        )
+        assertNull(resolveAutoPinCandidate(onlyArchived))
+    }
 }

@@ -110,6 +110,90 @@ const PRIMARY_HUB_NODES = [
 function buildPrimarySessions() {
   return [
     {
+      id: "ses_lead_squad_1",
+      title: "Session switcher Squad lead",
+      location: { directory: "/home/dev/Projects/openchamber-ptt-android" },
+      outcome: "succeeded",
+      time: {
+        created: now - 2_400_000,
+        updated: now - 10_000,
+        idle: now - 10_000,
+        viewed: now - 300_000,
+      },
+    },
+    {
+      id: "ses_squad_active_1",
+      title: "Implement Squad nesting",
+      location: { directory: "/home/dev/Projects/openchamber-ptt-android" },
+      metadata: {
+        openchamber: {
+          kind: "workflow-agent",
+          parentID: "ses_lead_squad_1",
+          poolId: "pool_active",
+        },
+      },
+      time: { created: now - 180_000, updated: now - 12_000, idle: now - 12_000 },
+    },
+    {
+      id: "ses_ownwork_1",
+      title: "Draft emulator QA checklist",
+      location: { directory: "/home/dev/Projects/openchamber-ptt-android" },
+      metadata: {
+        openchamber: {
+          kind: "operator-child",
+          parentID: "ses_lead_squad_1",
+        },
+      },
+      time: { created: now - 240_000, updated: now - 18_000, idle: now - 18_000 },
+    },
+    {
+      id: "ses_lead_sub_1",
+      parentID: "ses_lead_squad_1",
+      title: "Check Compose chip wrapping",
+      location: { directory: "/home/dev/Projects/openchamber-ptt-android" },
+      time: { created: now - 210_000, updated: now - 22_000, idle: now - 22_000 },
+    },
+    {
+      id: "ses_squad_done_1",
+      title: "Audit SessionTree edge cases",
+      location: { directory: "/home/dev/Projects/openchamber-ptt-android" },
+      metadata: {
+        openchamber: {
+          kind: "workflow-agent",
+          parentID: "ses_lead_squad_1",
+          poolId: "pool_done",
+        },
+      },
+      time: { created: now - 900_000, updated: now - 350_000, idle: now - 350_000 },
+    },
+    {
+      id: "ses_squad_done_2",
+      title: "Verify lead.overview contract",
+      location: { directory: "/home/dev/Projects/openchamber-ptt-android" },
+      metadata: {
+        openchamber: {
+          kind: "workflow-agent",
+          parentID: "ses_lead_squad_1",
+          poolId: "pool_done",
+        },
+      },
+      time: { created: now - 850_000, updated: now - 400_000, idle: now - 400_000 },
+    },
+    {
+      id: "ses_run_worker_1",
+      title: "Nightly benchmark run",
+      location: { directory: "/home/dev/Projects/openchamber-ptt-android" },
+      metadata: {
+        openchamber: {
+          kind: "workflow-agent",
+          parentKind: "run",
+          parentID: "pool_nightly_1",
+          poolId: "pool_nightly_1",
+        },
+      },
+      time: { created: now - 500_000, updated: now - 28_000, idle: now - 28_000 },
+    },
+    {
       id: "ses_root_unread_1",
       title: "Voice cockpit PR review",
       location: { directory: "/home/dev/Projects/openchamber-ptt-android" },
@@ -220,17 +304,43 @@ function buildPrimarySessions() {
       id: "ses_archived_root",
       title: "Archived parent fixture",
       location: { directory: "/home/dev/Projects/legacy" },
-      time: { created: now - 40_000_000, updated: now - 30_000_000, archived: now - 10_000_000 },
+      time: { created: now - 40_000_000, updated: now - 25_000, archived: now - 10_000_000 },
     },
     {
       id: "ses_archived_stray_child",
       parentID: "ses_archived_root",
       title: "Stray child of archived parent",
       location: { directory: "/home/dev/Projects/legacy" },
-      time: { created: now - 35_000_000, updated: now - 29_000_000 },
+      time: { created: now - 35_000_000, updated: now - 26_000 },
     },
   ];
 }
+
+const PRIMARY_LEAD_POOLS = {
+  ses_lead_squad_1: [
+    {
+      poolId: "pool_active",
+      goal: "Implement Squad nesting in session switcher",
+      state: "running",
+      revision: 2,
+      total: 1,
+      done: 0,
+      running: 1,
+      blocked: 0,
+    },
+    {
+      poolId: "pool_done",
+      goal: "Audit SessionTree and lead.overview contract",
+      state: "done",
+      revision: 4,
+      closedAt: now - 350_000,
+      total: 2,
+      done: 2,
+      running: 0,
+      blocked: 0,
+    },
+  ],
+};
 
 function buildSecondarySessions(index) {
   return [
@@ -480,6 +590,7 @@ function isHostOnlyPath(pathname) {
     pathname.startsWith("/api/tts/") ||
     pathname.startsWith("/api/dictation/") ||
     pathname.startsWith("/api/small-model/") ||
+    pathname === "/api/openchamber/control" ||
     pathname === "/api/global/event/ws" ||
     pathname === "/api/dictation/ws"
   );
@@ -498,6 +609,7 @@ const servers = ports.map((port, idx) => {
   const label = `srv${idx + 1}`;
   const sessions = idx === 0 ? buildPrimarySessions() : buildSecondarySessions(idx + 1);
   const hubNodes = idx === 0 ? PRIMARY_HUB_NODES : [];
+  const leadPoolsBySessionId = idx === 0 ? PRIMARY_LEAD_POOLS : {};
   const sessionsById = new Map(sessions.map((s) => [s.id, s]));
   const messagesBySessionId = buildInitialMessagesMap(sessions);
   const wsClients = new Set();
@@ -763,6 +875,23 @@ const servers = ports.map((port, idx) => {
             cursor: {},
             ...(hubNodes.length > 0 ? { nodes: hubNodes } : {}),
           });
+        }
+
+        if (url.pathname === "/api/openchamber/control" && req.method === "POST") {
+          if (unauthorizedPort !== null && port === unauthorizedPort) {
+            return Response.json({ error: "Unauthorized" }, { status: 401 });
+          }
+          const body = await req.json().catch(() => ({}));
+          const action = typeof body?.action === "string" ? body.action.trim() : "";
+          const input = body?.input && typeof body.input === "object" ? body.input : {};
+          if (action === "lead.overview") {
+            const sessionId = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
+            const pools = sessionId && Object.prototype.hasOwnProperty.call(leadPoolsBySessionId, sessionId)
+              ? leadPoolsBySessionId[sessionId]
+              : [];
+            return Response.json({ sessionId, pools });
+          }
+          return Response.json({ error: `Unknown control action: ${action}` }, { status: 404 });
         }
 
         const msgMatch = url.pathname.match(/^\/api\/session\/([^/]+)\/message$/);
